@@ -11,6 +11,7 @@
 !MBIS !Calculate MBIS charges, including interface
 !EEM !Calculate EEM charges, including interface
 !gasteiger !Gasteiger (PEOE) charges
+!QEq !Calculate Charge Equilibration (QEq) charges, including interface
     
     
 !----------- Interface of various population analyses methods
@@ -64,6 +65,7 @@ else
         write(*,*) "21 Constrained MBIS (cMBIS)"
         write(*,*) "22 Elliptical Minimal Basis Iterative Stockholder (EMBIS)"
         write(*,*) "23 Asymmetric Elliptical Minimal Basis Iterative Stockholder (AEMBIS)"
+        write(*,*) "24 Charge Equilibration (QEq) and EQEq atomic charges"
 		!write(*,*) "50 Generate input file of uESE code"
 		read(*,*) ipopsel
 		
@@ -275,6 +277,8 @@ else
 			else !Isolated system
 				call MBIS_wrapper(1,0,2)
 			end if
+		else if (ipopsel==24) then !QEq
+			call QEq
 		end if
 		if (imodwfnold==1.and.(ipopsel==1.or.ipopsel==2.or.ipopsel==6.or.ipopsel==11)) then !1,2,6,11 are the methods need to reload the initial wavefunction
 			write(*,"(a)") " Note: The wavefunction file has been reloaded, your previous modifications on occupation number will be ignored"
@@ -315,6 +319,92 @@ do while(.true.)
 	write(*,"(' Electrostatic interaction energy:',f12.2,' kJ/mol',f12.2,' kcal/mol',/)") eleint*au2kJ,eleint*au2kcal
 end do
 end subroutine
+
+
+
+
+!!-------- Normalize inputted atomic charges
+!Normalization makes sum of atomic populations equal to actual number of electrons. Correct a%charge and nelec must be available
+!This is mainly used for getting rid of integration inaccuracy of the atomic charges derived by real space integration
+subroutine normalize_atmchg(charge)
+use defvar
+implicit real*8 (a-h,o-z)
+real*8 charge(ncenter)
+write(*,*)
+write(*,*) "Normalize sum of atomic populations to actual number of electrons..."
+totnumelec=sum(a%charge-charge)
+facnorm=nelec/totnumelec
+do iatm=1,ncenter
+	charge(iatm)=a(iatm)%charge-facnorm*(a(iatm)%charge-charge(iatm))
+end do
+end subroutine
+
+
+!---- Print atomic charges on screen
+subroutine printatmchg(charge)
+use defvar
+real*8 charge(ncenter)
+write(*,*)
+write(*,*) "Final atomic charges:"
+do iatm=1,ncenter
+	write(*,"(' Atom',i5,'(',a2,')',': ',f14.8)") iatm,a(iatm)%name,charge(iatm)
+end do
+end subroutine
+
+
+
+!!------- Output atomic charges to a .chg file
+!ifileid is the file id that can be used in this subroutine
+subroutine outatmchg(ifileid,charge)
+use defvar
+use util
+integer ifileid,i
+real*8 charge(ncenter)
+character selectyn,chgfilename*200
+
+call path2filename(firstfilename,chgfilename)
+write(*,"(/,a)") " If outputting atom coordinates with charges to "//trim(chgfilename)//".chg in current folder? (y/n)"
+read(*,*) selectyn
+if (selectyn=="y".or.selectyn=="Y") then
+	open(ifileid,file=trim(chgfilename)//".chg",status="replace")
+	do i=1,ncenter
+		write(ifileid,"(a,3f12.6,f15.10)") a(i)%name,a(i)%x*b2a,a(i)%y*b2a,a(i)%z*b2a,charge(i)
+	end do
+	close(ifileid)
+	write(*,"(a)") " Result have been saved to "//trim(chgfilename)//".chg in current folder"
+	write(*,"(a)") " Columns 1 to 5 are name,X,Y,Z,charge respectively, coordinates are in Angstrom"
+end if
+end subroutine
+
+
+
+!!------- Output all calculated charges (including additional fitting centers) to a .chg file
+!ifileid is the file id that can be used in this routine
+subroutine outallchg(ifileid,charge,fitcen,nfitcen)
+use defvar
+use util
+integer ifileid,i,nfitcen
+real*8 charge(nfitcen),fitcen(3,nfitcen)
+character selectyn,chgfilename*200
+call path2filename(firstfilename,chgfilename)
+write(*,"(a)") " If outputting coordinates of all fitting centers with their charges to "//trim(chgfilename)//".chg in current folder? (y/n)"
+read(*,*) selectyn
+if (selectyn=="y".or.selectyn=="Y") then
+	open(ifileid,file=trim(chgfilename)//".chg",status="replace")
+    do icen=1,nfitcen
+		if (icen<=ncenter) then
+			write(10,"(a,3f12.6,f15.10)") a(icen)%name,fitcen(:,icen)*b2a,charge(icen)
+		else
+			write(10,"(a,3f12.6,f15.10)") "X ",fitcen(:,icen)*b2a,charge(icen)
+		end if
+	end do
+	close(ifileid)
+	write(*,"(a)") " Result have been saved to "//trim(chgfilename)//".chg in current folder"
+	write(*,"(a)") " Columns 1 to 5 are name,X,Y,Z,charge respectively, unit is Angstrom"
+    write(*,*) "X correspond to additional fitting centers"
+end if
+end subroutine
+
 
 
 
@@ -5205,22 +5295,38 @@ use util
 implicit real*8 (a-h,o-z)
 integer,parameter :: maxBO=3 !Maximum of possible bond order
 character c200tmp*200
-real*8 EEMmat(ncenter+1,ncenter+1),EEMarr(ncenter+1),qarr(ncenter+1)
+real*8 xyz_bohr(3,ncenter),atmA(ncenter),atmB(ncenter),qarr(ncenter),cellv(3,3),dipvec(3),tvec_tmp(3)
 real*8 kappa,Aparm(nelesupp,maxBO),Bparm(nelesupp,maxBO) !If parameter is -1, means undefined parameter
-real*8 :: chgnet=0
+real*8 chgnet,chieq,dipnorm,tmpchg,rself,rselfmin
+integer iele,ierr,nlim1,nlim2,nlim3,n1,n2,n3
 
 if (ifiletype/=11.and.ifiletype/=13) then
 	write(*,"(/,a)") " Warning: Commonly MDL Molfile (.mol) or .mol2 file should be used as input file, &
-	&because it contains bond information, which is needed by present function. If you want to let Multiwfn guess interatomic connectivity &
-	&and then calculate EEM charges, you can input ""g"", however bond multiplicity cannot be determined in this way, and thus &
-	&the EEM charges may be problematic if the employed EEM parameters explicitly involve bond multiplicity"
+	&because it contains bond information, which is needed by present function. If you want to let Multiwfn &
+	&guess interatomic connectivity and then calculate EEM charges, you can input ""g"", however bond &
+	&multiplicity cannot be determined in this way, and thus the EEM charges may be problematic if the &
+	&employed EEM parameters explicitly involve bond multiplicity"
 	write(*,*) "If you simply want to return, press ENTER button"
 	read(*,"(a)") c200tmp
-	if (index(c200tmp,'g')/=0) then
-		call genconnmat(1,0)
+	if (index(c200tmp,'g')/=0.or.index(c200tmp,'G')/=0) then
+		call genconnmat(1,1)
 	else
 		return
 	end if
+end if
+
+!Determine default net charge from loaded file information if available
+if (loadcharge/=-99) then
+	chgnet=dble(loadcharge)
+else if (nelec>0D0) then
+	tmpchg=sum(a(:)%charge)-nelec
+	if (abs(tmpchg-nint(tmpchg))<1D-3) then
+		chgnet=dble(nint(tmpchg))
+	else
+		chgnet=tmpchg
+	end if
+else
+	chgnet=0D0
 end if
 
 iparmset=2
@@ -5233,7 +5339,7 @@ EEMcyc: do while(.true.)
 	write(*,*) "-1 Return"
 	write(*,*) "0 Start calculation"
 	write(*,*) "1 Choose EEM parameters"
-	write(*,"(a,f4.1)") " 2 Set net charge, current:",chgnet
+	write(*,"(a,f8.3)") " 2 Set net charge, current:",chgnet
 	read(*,*) isel
 	if (isel==-1) then
 		return
@@ -5245,7 +5351,8 @@ EEMcyc: do while(.true.)
 				write(*,"(' kappa',f12.6)") kappa
 				do iele=1,nelesupp
 					do imulti=1,maxBO
-						if (Aparm(iele,imulti)/=-1) write(*,"(1x,a,'  Multiplicity:',i2,'    A:',f9.5, '    B:',f9.5)") ind2name(iele),imulti,Aparm(iele,imulti),Bparm(iele,imulti)
+						if (Aparm(iele,imulti)/=-1) write(*,"(1x,a,'  Multiplicity:',i2,'    A:',f9.5, '    B:',f9.5)") &
+						ind2name(iele),imulti,Aparm(iele,imulti),Bparm(iele,imulti)
 					end do
 				end do
 			end if
@@ -5303,53 +5410,243 @@ EEMcyc: do while(.true.)
 	else if (isel==0) then
 		write(*,*) "Calculating..."
 		write(*,*)
-		!Construct EEM array
-		EEMarr(ncenter+1)=chgnet
+		!Assign per-atom EEM parameters and coordinates
 		do iatm=1,ncenter
+			iele=a(iatm)%index
+			if (iele<1.or.iele>nelesupp) then
+				write(*,"(' Error: Atom',i6,'(',a2,') is not a supported element (index=',i4,')!')") &
+				iatm,a(iatm)%name,iele
+				cycle EEMcyc
+			end if
 			imulti=maxval(connmat(iatm,:))
+			if (imulti==0.and.ifPBC>0) then
+				nlim1=1
+				if (ifPBC>=2) then
+					nlim2=1
+				else
+					nlim2=0
+				end if
+				if (ifPBC==3) then
+					nlim3=1
+				else
+					nlim3=0
+				end if
+				rselfmin=1D99
+				do n1=-nlim1,nlim1
+					do n2=-nlim2,nlim2
+						do n3=-nlim3,nlim3
+							if (n1==0.and.n2==0.and.n3==0) cycle
+							tvec_tmp=dble(n1)*cellv1(:)+dble(n2)*cellv2(:)+dble(n3)*cellv3(:)
+							rself=sqrt(sum(tvec_tmp**2))
+							if (rself<rselfmin) rselfmin=rself
+						end do
+					end do
+				end do
+				if (rselfmin<bondcrit*2D0*covr(iele)) imulti=1
+			end if
 			if (imulti>maxBO) then
 				write(*,"(' Error: Multiplicity of atom',i5,' (',i2,') exceeded upper limit (',i2,')!')") iatm,imulti,maxBO
-                write(*,"(a)") " The present EEM parameters do not support such bonding status, or connectivity in your input file is wrong"
+                write(*,"(a)") " The present EEM parameters do not support such bonding status, &
+                &or connectivity in your input file is wrong"
 				cycle EEMcyc
-            else if (imulti==0) then
+            else if (imulti<=0) then
 				write(*,"(' Error: Atom',i5,'(',a,') is not bonded to any atom!')") iatm,a(iatm)%name
-                write(*,"(a)") " The present EEM parameters do not support such bonding status, or connectivity in your input file is wrong"
+                write(*,"(a)") " The present EEM parameters do not support such bonding status, &
+                &or connectivity in your input file is wrong"
 				cycle EEMcyc
 			end if
-			tmpval=Aparm(a(iatm)%index,imulti)
-			if (tmpval==-1) then
+			if (Aparm(iele,imulti)==-1D0.or.Bparm(iele,imulti)==-1D0) then
 				write(*,"(' Error: Parameter for atom',i5,'(',a,') is unavailable!')") iatm,a(iatm)%name
 				cycle EEMcyc
-			else
-				EEMarr(iatm)=-tmpval
 			end if
+			atmA(iatm)=Aparm(iele,imulti)
+			atmB(iatm)=Bparm(iele,imulti)
+			xyz_bohr(1,iatm)=a(iatm)%x
+			xyz_bohr(2,iatm)=a(iatm)%y
+			xyz_bohr(3,iatm)=a(iatm)%z
 		end do
 
-		!Construct EEM matrix
-		EEMmat=0
-		EEMmat(ncenter+1,1:ncenter)=1
-		EEMmat(1:ncenter,ncenter+1)=-1
-		do i=1,ncenter
-			imulti=maxval(connmat(i,:))
-			do j=1,ncenter
-				if (i==j) then
-					EEMmat(i,j)=Bparm(a(i)%index,imulti)
-				else
-					EEMmat(i,j)=kappa/(atomdist(i,j,1)*b2a)
-				end if
-			end do
-		end do
-		
-		!Solve EEM equation
-		qarr=matmul(invmat(EEMmat,ncenter+1),EEMarr)
+		cellv(:,1)=cellv1(:)
+		cellv(:,2)=cellv2(:)
+		cellv(:,3)=cellv3(:)
+
+		if (ifPBC==3) then
+			write(*,"(/,a)") " 3D periodic boundary condition is enabled (Ewald summation)"
+		else if (ifPBC==2) then
+			write(*,"(/,a)") " 2D periodic boundary condition is enabled (2D-corrected Ewald summation)"
+		else if (ifPBC==1) then
+			write(*,"(/,a)") " 1D periodic boundary condition is enabled (1D periodic lattice summation)"
+		end if
+		if ((ifPBC==1.or.ifPBC==2).and.abs(chgnet)>1D-6) then
+			write(*,"(a)") " Warning: Net charge is non-zero under 1D/2D PBC; periodic EEM assumes neutral cells."
+		end if
+
+		call calcEEM_core(ncenter,xyz_bohr,atmA,atmB,kappa,chgnet,ifPBC,cellv,&
+		b2a,nthreads,qarr,chieq,ierr)
+		if (ierr==2) then
+			write(*,*) "Error: Overlapping atoms detected (interatomic distance < 1E-6 Bohr)!"
+			cycle EEMcyc
+		else if (ierr==3) then
+			write(*,*) "Error: Linear system solver (DGESV) failed (singular matrix)!"
+			cycle EEMcyc
+		else if (ierr==5) then
+			write(*,*) "Error: Invalid or degenerate periodic cell vectors!"
+			cycle EEMcyc
+		end if
+
 		do iatm=1,ncenter
 			write(*,"(' EEM charge of atom',i8,'(',a,'):',f15.10)") iatm,a(iatm)%name,qarr(iatm)
 		end do
-		write(*,"(' Electronegativity:',f12.6)") qarr(ncenter+1)
+		write(*,"(/,' Sum of atomic charges:',f14.8)") sum(qarr(:))
+		write(*,"(' Electronegativity:',f12.6)") chieq
+		if (ifPBC==0.and.abs(chgnet)<1D-6) then
+			dipvec(1)=sum(qarr(:)*xyz_bohr(1,:))
+			dipvec(2)=sum(qarr(:)*xyz_bohr(2,:))
+			dipvec(3)=sum(qarr(:)*xyz_bohr(3,:))
+			dipnorm=sqrt(sum(dipvec(:)**2))*au2debye
+			write(*,"(' Dipole moment (X/Y/Z):',3f10.4,' Debye   Total:',f10.4,' Debye')") &
+			dipvec(:)*au2debye,dipnorm
+		end if
+		if (allocated(frag1)) then
+			write(*,"(' Fragment charge:',f14.8)") sum(qarr(frag1))
+		end if
         call outatmchg(10,qarr(:))
 	end if
 
 end do EEMcyc
+end subroutine
+
+!!---- Core computational engine for EEM atomic charges
+!! Supports isolated (ifpbc_in=0) and 1D/2D/3D periodic systems (ifpbc_in=1,2,3).
+!! ierr=0: success; 2: overlapping atoms; 3: singular linear system;
+!!      5: invalid or degenerate periodic cell vectors
+subroutine calcEEM_core(natm,xyz_bohr,atmA,atmB,kappa,chgnet,ifpbc_in,cellv,&
+b2a_val,nthr,qarr,chieq,ierr)
+implicit none
+integer,intent(in) :: natm,ifpbc_in,nthr
+real*8,intent(in) :: xyz_bohr(3,natm),atmA(natm),atmB(natm),kappa,chgnet,cellv(3,3),b2a_val
+real*8,intent(out) :: qarr(natm),chieq
+integer,intent(out) :: ierr
+
+integer i,j,noverlap,nclamped,isolerr
+real*8,allocatable :: Jmat(:,:),J_LR(:,:)
+real*8 atmqmin(natm),atmqmax(natm),cellv_eff(3,3),Hinv(3,3),hperp(3)
+real*8 a1(3),a2(3),c12(3),z_axis(3)
+real*8 r2,r_ang,k_ang,area,zmin,zmax,zval,al1,al2,Lz,alen,rcut_ewald
+logical clamped(natm)
+
+ierr=0
+qarr=0D0
+chieq=0D0
+atmqmin=-14D0
+atmqmax=14D0
+k_ang=kappa/b2a_val
+
+if (ifpbc_in==0) then
+    if (natm==1) then
+        qarr(1)=chgnet
+        chieq=atmA(1)+atmB(1)*qarr(1)
+        return
+    end if
+
+    allocate(Jmat(natm,natm))
+    Jmat=0D0
+    do i=1,natm
+        Jmat(i,i)=atmB(i)
+    end do
+
+    noverlap=0
+    !$OMP parallel do shared(Jmat,xyz_bohr,natm,b2a_val,kappa) &
+    !$OMP private(i,j,r2,r_ang) reduction(+:noverlap) schedule(dynamic) num_threads(nthr)
+    do i=1,natm-1
+        do j=i+1,natm
+            r2=(xyz_bohr(1,i)-xyz_bohr(1,j))**2+(xyz_bohr(2,i)-xyz_bohr(2,j))**2+&
+               (xyz_bohr(3,i)-xyz_bohr(3,j))**2
+            if (r2<1D-12) then
+                noverlap=noverlap+1
+                cycle
+            end if
+            r_ang=sqrt(r2)*b2a_val
+            Jmat(i,j)=kappa/r_ang
+            Jmat(j,i)=Jmat(i,j)
+        end do
+    end do
+    !$OMP end parallel do
+    if (noverlap>0) then
+        deallocate(Jmat)
+        ierr=2
+        return
+    end if
+else
+    allocate(J_LR(natm,natm),Jmat(natm,natm))
+    J_LR=0D0
+    Jmat=0D0
+    cellv_eff=0D0
+    Hinv=0D0
+    hperp=1D0
+
+    if (ifpbc_in==3) then
+        cellv_eff=cellv
+        z_axis=0D0
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.false.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==2) then
+        a1=cellv(:,1)
+        a2=cellv(:,2)
+        c12(1)=a1(2)*a2(3)-a1(3)*a2(2)
+        c12(2)=a1(3)*a2(1)-a1(1)*a2(3)
+        c12(3)=a1(1)*a2(2)-a1(2)*a2(1)
+        area=sqrt(sum(c12**2))
+        if (area<1D-8) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        z_axis=c12/area
+        zmin=dot_product(xyz_bohr(:,1),z_axis)
+        zmax=zmin
+        do i=2,natm
+            zval=dot_product(xyz_bohr(:,i),z_axis)
+            if (zval<zmin) zmin=zval
+            if (zval>zmax) zmax=zval
+        end do
+        al1=sqrt(sum(a1**2))
+        al2=sqrt(sum(a2**2))
+        Lz=max(3D0*(zmax-zmin)+40D0,3D0*max(al1,al2))
+        cellv_eff(:,1)=a1
+        cellv_eff(:,2)=a2
+        cellv_eff(:,3)=Lz*z_axis
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.true.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==1) then
+        alen=sqrt(sum(cellv(:,1)**2))
+        if (alen<1D-6) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        call build_qeq_pbc1d(natm,xyz_bohr,cellv(:,1),nthr,J_LR,ierr)
+    else
+        deallocate(J_LR,Jmat)
+        ierr=5
+        return
+    end if
+
+    if (ierr/=0) then
+        deallocate(J_LR,Jmat)
+        return
+    end if
+
+    do j=1,natm
+        do i=1,natm
+            Jmat(i,j)=k_ang*J_LR(i,j)
+        end do
+        Jmat(j,j)=Jmat(j,j)+atmB(j)
+    end do
+    deallocate(J_LR)
+end if
+
+call solve_QEq_system(natm,Jmat,atmA,atmqmin,atmqmax,chgnet,0,qarr,chieq,clamped,nclamped,isolerr)
+if (isolerr/=0) ierr=3
+deallocate(Jmat)
 end subroutine
 
 !---- Generate EEM parameters
@@ -5825,84 +6122,2066 @@ end subroutine
 
 
 
-!------ Normalize inputted atomic charges
-!Normalization makes sum of atomic populations equal to actual number of electrons. Correct a%charge and nelec must be available
-!This is mainly used for getting rid of integration inaccuracy of the atomic charges derived by real space integration
-subroutine normalize_atmchg(charge)
+!!--------- Calculate Charge Equilibration (QEq) atomic charges ---------
+!! Reference: A. K. Rappe, W. A. Goddard III, J. Phys. Chem., 95, 3358-3363 (1991)
+!! Parameters for elements beyond Table I (up to Lr, Z=103) use the generalized
+!! Mulliken-Pauling (GMP) / UFF QEq parameter set (Rappe et al., JACS 114, 10024, 1992).
+!! Two-center shielded Coulomb integrals J_AB(R) are evaluated analytically and exactly
+!! over normalized valence ns Slater-type orbitals (STOs).
+!!-----------------------------------------------------------------------
+subroutine QEq
 use defvar
+use util
 implicit real*8 (a-h,o-z)
-real*8 charge(ncenter)
+integer nparm(nelesupp),eleidx(ncenter)
+real*8 chiparm(nelesupp),Jparm(nelesupp),Rparm(nelesupp)
+real*8 qminparm(nelesupp),qmaxparm(nelesupp)
+real*8 chiparm_eq(nelesupp),Jparm_eq(nelesupp)
+real*8 xyz_bohr(3,ncenter),qarr(ncenter),dipvec(3),cellv(3,3)
+logical clamped(ncenter)
+real*8 chgnet,flambda,jhh_scale,convcrit,chieq,dipnorm,tmpchg
+integer iqeqimpl,ihydscf,ichgbound,maxcyc,ncyc,nclamped,ierr
+integer isel,isel2,iatm,iele,ifound
+
 write(*,*)
-write(*,*) "Normalize sum of atomic populations to actual number of electrons..."
-totnumelec=sum(a%charge-charge)
-facnorm=nelec/totnumelec
+write(*,"(a)") " Citation of QEq method:  A. K. Rappe, W. A. Goddard III, J. Phys. Chem., 95, 3358-3363 (1991)"
+write(*,"(a)") " Citation of EQEq method: C. E. Wilmer, K. C. Kim, R. Q. Snurr, J. Phys. Chem. Lett., 3, 2506-2511 (2012)"
+
+!Determine default net charge from loaded file information if available
+if (loadcharge/=-99) then
+    chgnet=dble(loadcharge)
+else if (nelec>0D0) then
+    tmpchg=sum(a(:)%charge)-nelec
+    if (abs(tmpchg-nint(tmpchg))<1D-3) then
+        chgnet=dble(nint(tmpchg))
+    else
+        chgnet=tmpchg
+    end if
+else
+    chgnet=0D0
+end if
+
+iqeqimpl=1 !1: Original QEq (1991); 2: QEq^HF (1991, eq. 24); 3: Gaussian =OldQEq
+flambda=0.5D0
+jhh_scale=1D0
+ihydscf=1
+ichgbound=1
+convcrit=1D-6
+maxcyc=200
+
+call genQEqparm(1,nparm,chiparm,Jparm,Rparm,qminparm,qmaxparm)
+call genEQeqparm(chiparm_eq,Jparm_eq)
+
 do iatm=1,ncenter
-	charge(iatm)=a(iatm)%charge-facnorm*(a(iatm)%charge-charge(iatm))
+    eleidx(iatm)=a(iatm)%index
+    xyz_bohr(1,iatm)=a(iatm)%x
+    xyz_bohr(2,iatm)=a(iatm)%y
+    xyz_bohr(3,iatm)=a(iatm)%z
 end do
+
+QEqcyc: do while(.true.)
+    write(*,*)
+    call menutitle("Charge Equilibration (QEq / EQEq)",15,1)
+    write(*,*) "-1 Return"
+    write(*,"(a,f8.3)") "  0 Set net charge of system, current:",chgnet
+    write(*,*) " 1 Start QEq calculation"
+    if (iqeqimpl==1) then
+        write(*,*) " 2 Choose QEq implementation, current: Original QEq (Rappe & Goddard, 1991)"
+    else if (iqeqimpl==2) then
+        write(*,*) " 2 Choose QEq implementation, current: QEq^HF (Rappe & Goddard, 1991, HF-fitted H)"
+    else
+        write(*,*) " 2 Choose QEq implementation, current: Gaussian =OldQEq (G09 Rev. C / G16 OldQEq style)"
+    end if
+    write(*,*) " 3 Start EQEq calculation (Wilmer, Kim & Snurr, 2012)"
+    read(*,*) isel
+
+    if (isel==-1) then
+        return
+    else if (isel==0) then
+        write(*,*) "Input net charge of the system, e.g. 0 or -1"
+        read(*,*) chgnet
+    else if (isel==2) then
+        write(*,*) "Select QEq implementation:"
+        write(*,*) "1 Original QEq (Rappe & Goddard, J. Phys. Chem. 1991, 95, 3358) [Default]"
+        write(*,*) "2 QEq^HF (Rappe & Goddard 1991, HF ESP-fitted H parameters, eq. 24)"
+        write(*,*) "3 Gaussian =OldQEq (Rappe & Goddard 1991, G09 Rev. C / G16 OldQEq style)"
+        read(*,*) isel2
+        if (isel2==1) then
+            iqeqimpl=1
+            flambda=0.5D0
+            jhh_scale=1D0
+            call genQEqparm(1,nparm,chiparm,Jparm,Rparm,qminparm,qmaxparm)
+        else if (isel2==2) then
+            iqeqimpl=2
+            flambda=0.5D0
+            jhh_scale=1D0
+            call genQEqparm(2,nparm,chiparm,Jparm,Rparm,qminparm,qmaxparm)
+        else if (isel2==3) then
+            iqeqimpl=3
+            flambda=0.4913D0
+            jhh_scale=1D0/1.0698D0
+            call genQEqparm(1,nparm,chiparm,Jparm,Rparm,qminparm,qmaxparm)
+        else
+            write(*,*) "Error: Invalid choice! Keeping current implementation."
+        end if
+    else if (isel==1.or.isel==3) then
+        !Verify all atoms have valid parameters
+        ifound=1
+        do iatm=1,ncenter
+            iele=eleidx(iatm)
+            if (iele<1.or.iele>nelesupp) then
+                write(*,"(' Error: Atom',i6,'(',a2,') is not a supported element (index=',i4,')!')") &
+                iatm,a(iatm)%name,iele
+                ifound=0
+                exit
+            else if (isel==3) then
+                if (Jparm_eq(iele)<=0D0) then
+                    write(*,"(' Error: EQEq parameter for atom',i6,'(',a2,') is unavailable!')") &
+                    iatm,a(iatm)%name
+                    ifound=0
+                    exit
+                end if
+            else if (nparm(iele)<=0.or.Jparm(iele)<=0D0.or.Rparm(iele)<=0D0) then
+                write(*,"(' Error: QEq parameter for atom',i6,'(',a2,') is unavailable!')") &
+                iatm,a(iatm)%name
+                ifound=0
+                exit
+            end if
+        end do
+        if (ifound==0) cycle QEqcyc
+
+        cellv(:,1)=cellv1(:)
+        cellv(:,2)=cellv2(:)
+        cellv(:,3)=cellv3(:)
+
+        if (ifPBC==3) then
+            write(*,"(/,a)") " 3D periodic boundary condition is enabled (Ewald summation)"
+        else if (ifPBC==2) then
+            write(*,"(/,a)") " 2D periodic boundary condition is enabled (2D-corrected Ewald summation)"
+        else if (ifPBC==1) then
+            write(*,"(/,a)") " 1D periodic boundary condition is enabled (1D periodic lattice summation)"
+        end if
+        if ((ifPBC==1.or.ifPBC==2).and.abs(chgnet)>1D-6) then
+            write(*,"(a)") " Warning: Net charge is non-zero under 1D/2D PBC; periodic QEq/EQEq assumes neutral cells."
+        end if
+
+        if (isel==3) then
+            write(*,*) "Calculating EQEq charges..."
+            call calcEQeq_core(ncenter,eleidx,xyz_bohr,nelesupp,chiparm_eq,Jparm_eq,chgnet,&
+            ifPBC,cellv,b2a,nthreads,qarr,chieq,ierr)
+            ncyc=1
+            clamped=.false.
+            nclamped=0
+        else
+            write(*,*) "Calculating QEq charges..."
+            call calcQEq_core(ncenter,eleidx,xyz_bohr,nelesupp,nparm,chiparm,Jparm,Rparm,&
+            qminparm,qmaxparm,chgnet,flambda,jhh_scale,ihydscf,ichgbound,ifPBC,cellv,&
+            maxcyc,convcrit,b2a,au2eV,nthreads,outmedinfo,qarr,chieq,ncyc,clamped,nclamped,ierr)
+        end if
+
+        if (ierr==1) then
+            write(*,*) "Error: Total net charge lies outside feasible valence-shell charge bounds!"
+            cycle QEqcyc
+        else if (ierr==2) then
+            write(*,*) "Error: Overlapping atoms detected (interatomic distance < 1E-6 Bohr)!"
+            cycle QEqcyc
+        else if (ierr==3) then
+            write(*,*) "Error: Linear system solver (DGESV) failed (singular matrix)!"
+            cycle QEqcyc
+        else if (ierr==5) then
+            write(*,*) "Error: Invalid or degenerate periodic cell vectors!"
+            cycle QEqcyc
+        else if (ierr==4) then
+            write(*,"(' Warning: Hydrogen SCF did not fully converge within',i5,' cycles!')") maxcyc
+        else
+            if (ncyc>1) then
+                write(*,"(' Hydrogen SCF converged after',i4,' cycles')") ncyc
+            else
+                write(*,*) "Solved directly in 1 step"
+            end if
+        end if
+
+        if (nclamped>0) then
+            write(*,"(' Note:',i5,' atom(s) reached valence-shell charge bounds (marked with *)')") nclamped
+        end if
+
+        write(*,*)
+        if (isel==3) then
+            write(*,*) "   Atom       EQEq charge"
+        else
+            write(*,*) "   Atom        QEq charge"
+        end if
+        do iatm=1,ncenter
+            if (clamped(iatm)) then
+                write(*,"(i6,'(',a2,')',f15.8,' *')") iatm,a(iatm)%name,qarr(iatm)
+            else
+                write(*,"(i6,'(',a2,')',f15.8)") iatm,a(iatm)%name,qarr(iatm)
+            end if
+        end do
+        write(*,"(/,' Sum of atomic charges:',f14.8)") sum(qarr(:))
+        write(*,"(' Equilibrated electronegativity:',f12.6,' eV')") chieq
+        if (ifPBC==0.and.abs(chgnet)<1D-6) then
+            dipvec(1)=sum(qarr(:)*xyz_bohr(1,:))
+            dipvec(2)=sum(qarr(:)*xyz_bohr(2,:))
+            dipvec(3)=sum(qarr(:)*xyz_bohr(3,:))
+            dipnorm=sqrt(sum(dipvec(:)**2))*au2debye
+            write(*,"(' Dipole moment (X/Y/Z):',3f10.4,' Debye   Total:',f10.4,' Debye')") &
+            dipvec(:)*au2debye,dipnorm
+        end if
+        if (allocated(frag1)) then
+            write(*,"(' Fragment charge:',f14.8)") sum(qarr(frag1))
+        end if
+        call outatmchg(10,qarr(:))
+    end if
+end do QEqcyc
 end subroutine
 
 
-!---- Print atomic charges on screen
-subroutine printatmchg(charge)
+!!---- Generate built-in QEq parameters (Z = 1..103)
+!! iset=1: Original Rappe & Goddard QEq (J. Phys. Chem. 95, 3358, 1991; exptl H fit, eq. 22)
+!! iset=2: Rappe & Goddard QEq^HF (HF ESP-fitted H parameters, eq. 24)
+!! Elements beyond Table I use the Rappe-Goddard GMP/UFF parameter set through Lr (Z=103).
+subroutine genQEqparm(iset,nparm,chiparm,Jparm,Rparm,qminparm,qmaxparm)
 use defvar
-real*8 charge(ncenter)
-write(*,*)
-write(*,*) "Final atomic charges:"
-do iatm=1,ncenter
-	write(*,"(' Atom',i5,'(',a2,')',': ',f14.8)") iatm,a(iatm)%name,charge(iatm)
-end do
-end subroutine
+implicit none
+integer,intent(in) :: iset
+integer,intent(out) :: nparm(nelesupp)
+real*8,intent(out) :: chiparm(nelesupp),Jparm(nelesupp),Rparm(nelesupp)
+real*8,intent(out) :: qminparm(nelesupp),qmaxparm(nelesupp)
 
+integer,parameter :: n_init(103)=(/ &
+    1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3, &
+    4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4, &
+    5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5, &
+    6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6, &
+    6,6,6,6,6,6,6,6,6,6,6,6,6,6,7,7,7,7, &
+    7,7,7,7,7,7,7,7,7,7,7,7,7 /)
 
+real*8,parameter :: chi_init(103)=(/ &
+    4.5280D0, 9.6600D0, 3.0060D0, 4.8770D0, 5.1100D0, 5.3430D0, 6.8990D0, 8.7410D0, &
+   10.8740D0,11.0400D0, 2.8430D0, 3.9510D0, 4.0600D0, 4.1680D0, 5.4630D0, 6.9280D0, &
+    8.5640D0, 9.4650D0, 2.4210D0, 3.2310D0, 3.3950D0, 3.4700D0, 3.6500D0, 3.4150D0, &
+    3.3250D0, 3.7600D0, 4.1050D0, 4.4650D0, 4.2000D0, 5.1060D0, 3.6410D0, 4.0510D0, &
+    5.1880D0, 6.4280D0, 7.7900D0, 8.5050D0, 2.3310D0, 3.0240D0, 3.8300D0, 3.4000D0, &
+    3.5500D0, 3.4650D0, 3.2900D0, 3.5750D0, 3.9750D0, 4.3200D0, 4.4360D0, 5.0340D0, &
+    3.5060D0, 3.9870D0, 4.8990D0, 5.8160D0, 6.8220D0, 7.5950D0, 2.1830D0, 2.8140D0, &
+    2.8355D0, 2.7740D0, 2.8580D0, 2.8685D0, 2.8810D0, 2.9115D0, 2.8785D0, 3.1665D0, &
+    3.0180D0, 3.0555D0, 3.1270D0, 3.1865D0, 3.2514D0, 3.2889D0, 2.9629D0, 3.7000D0, &
+    5.1000D0, 4.6300D0, 3.9600D0, 5.1400D0, 5.0000D0, 4.7900D0, 4.8940D0, 6.2700D0, &
+    3.2000D0, 3.9000D0, 4.6900D0, 4.2100D0, 4.7500D0, 5.3700D0, 2.0000D0, 2.8430D0, &
+    2.8350D0, 3.1750D0, 2.9850D0, 3.3410D0, 3.5490D0, 3.2430D0, 2.9895D0, 2.8315D0, &
+    3.1935D0, 3.1970D0, 3.3330D0, 3.4000D0, 3.4700D0, 3.4750D0, 3.5000D0 /)
 
-!---- Output atomic charges to a .chg file
-!ifileid is the file id that can be used in this subroutine
-subroutine outatmchg(ifileid,charge)
-use defvar
-use util
-integer ifileid,i
-real*8 charge(ncenter)
-character selectyn,chgfilename*200
+real*8,parameter :: J_init(103)=(/ &
+   13.8904D0,29.8400D0, 4.7720D0, 8.8860D0, 9.5000D0,10.1260D0,11.7600D0,13.3640D0, &
+   14.9480D0,21.1000D0, 4.5920D0, 7.3860D0, 7.1800D0, 6.9740D0, 8.0000D0, 8.9720D0, &
+    9.8920D0,12.7100D0, 3.8400D0, 5.7600D0, 6.1600D0, 6.7600D0, 6.8200D0, 7.7300D0, &
+    8.2100D0, 8.2800D0, 8.3500D0, 8.4100D0, 8.4400D0, 8.5700D0, 6.3200D0, 6.8760D0, &
+    7.6180D0, 8.2620D0, 8.8500D0,11.4300D0, 3.6920D0, 4.8800D0, 5.6200D0, 7.1000D0, &
+    6.7600D0, 7.5100D0, 7.9800D0, 8.0300D0, 8.0100D0, 8.0000D0, 6.2680D0, 7.9140D0, &
+    5.7920D0, 6.2480D0, 6.6840D0, 7.0520D0, 7.5240D0, 9.9500D0, 3.4220D0, 4.7920D0, &
+    5.4830D0, 5.3840D0, 5.1280D0, 5.2410D0, 5.3460D0, 5.4390D0, 5.5750D0, 5.9490D0, &
+    5.6680D0, 5.7430D0, 5.7820D0, 5.8290D0, 5.8658D0, 5.9300D0, 4.9258D0, 6.8000D0, &
+    5.7000D0, 6.6200D0, 7.8400D0, 7.2600D0, 8.0000D0, 8.8600D0, 5.1720D0, 8.3200D0, &
+    5.8000D0, 7.0600D0, 7.4800D0, 8.4200D0, 9.5000D0,10.7400D0, 4.0000D0, 4.8680D0, &
+    5.6700D0, 5.8100D0, 5.8100D0, 5.7060D0, 5.4340D0, 5.6380D0, 6.0070D0, 6.3790D0, &
+    6.0710D0, 6.2020D0, 6.1780D0, 6.2000D0, 6.2200D0, 6.3500D0, 6.4000D0 /)
 
-call path2filename(firstfilename,chgfilename)
-write(*,"(/,a)") " If outputting atom coordinates with charges to "//trim(chgfilename)//".chg in current folder? (y/n)"
-read(*,*) selectyn
-if (selectyn=="y".or.selectyn=="Y") then
-	open(ifileid,file=trim(chgfilename)//".chg",status="replace")
-	do i=1,ncenter
-		write(ifileid,"(a,3f12.6,f15.10)") a(i)%name,a(i)%x*b2a,a(i)%y*b2a,a(i)%z*b2a,charge(i)
-	end do
-	close(ifileid)
-	write(*,"(a)") " Result have been saved to "//trim(chgfilename)//".chg in current folder"
-	write(*,"(a)") " Columns 1 to 5 are name,X,Y,Z,charge respectively, coordinates are in Angstrom"
+real*8,parameter :: R_init(103)=(/ &
+    0.371D0, 1.300D0, 1.557D0, 1.240D0, 0.822D0, 0.759D0, 0.715D0, 0.669D0, &
+    0.706D0, 1.768D0, 2.085D0, 1.500D0, 1.201D0, 1.176D0, 1.102D0, 1.047D0, &
+    0.994D0, 2.108D0, 2.586D0, 2.000D0, 1.750D0, 1.607D0, 1.470D0, 1.402D0, &
+    1.533D0, 1.393D0, 1.406D0, 1.398D0, 1.434D0, 1.400D0, 1.211D0, 1.189D0, &
+    1.204D0, 1.224D0, 1.141D0, 2.270D0, 2.770D0, 2.415D0, 1.998D0, 1.758D0, &
+    1.603D0, 1.530D0, 1.500D0, 1.500D0, 1.509D0, 1.544D0, 1.622D0, 1.600D0, &
+    1.404D0, 1.354D0, 1.404D0, 1.380D0, 1.333D0, 2.459D0, 2.984D0, 2.442D0, &
+    2.071D0, 1.925D0, 2.007D0, 2.007D0, 2.000D0, 1.978D0, 2.227D0, 1.968D0, &
+    1.954D0, 1.934D0, 1.925D0, 1.915D0, 2.000D0, 2.158D0, 1.896D0, 1.759D0, &
+    1.605D0, 1.538D0, 1.600D0, 1.700D0, 1.866D0, 1.557D0, 1.618D0, 1.600D0, &
+    1.530D0, 1.444D0, 1.514D0, 1.480D0, 1.470D0, 2.200D0, 2.300D0, 2.200D0, &
+    2.108D0, 2.018D0, 1.800D0, 1.713D0, 1.800D0, 1.840D0, 1.942D0, 1.900D0, &
+    1.900D0, 1.900D0, 1.900D0, 1.900D0, 1.900D0, 1.900D0, 1.900D0 /)
+
+real*8,parameter :: qmin_init(103)=(/ &
+   -1D0, 0D0,-7D0,-6D0,-5D0,-4D0,-3D0,-2D0,-1D0, 0D0,-7D0,-6D0,-5D0,-4D0,-3D0,-2D0, &
+   -1D0, 0D0,-7D0,-6D0,-15D0,-14D0,-13D0,-12D0,-11D0,-10D0,-9D0,-8D0,-7D0,-6D0,-5D0,-4D0, &
+   -3D0,-2D0,-1D0, 0D0,-7D0,-6D0,-15D0,-14D0,-13D0,-12D0,-11D0,-10D0,-9D0,-8D0,-7D0,-6D0, &
+   -5D0,-4D0,-3D0,-2D0,-1D0, 0D0,-7D0,-6D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0, &
+  -14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-13D0,-12D0,-11D0,-10D0,-9D0,-8D0,-7D0,-6D0, &
+   -5D0,-4D0,-3D0,-2D0,-1D0, 0D0,-7D0,-6D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0, &
+  -14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0 /)
+
+real*8,parameter :: qmax_init(103)=(/ &
+    1D0, 2D0, 1D0, 2D0, 3D0, 4D0, 5D0, 6D0, 7D0, 8D0, 1D0, 2D0, 3D0, 4D0, 5D0, 6D0, &
+    7D0, 8D0, 1D0, 2D0, 3D0, 4D0, 5D0, 6D0, 7D0, 8D0, 9D0,10D0,11D0,12D0, 3D0, 4D0, &
+    5D0, 6D0, 7D0, 8D0, 1D0, 2D0, 3D0, 4D0, 5D0, 6D0, 7D0, 8D0, 9D0,10D0,11D0,12D0, &
+    3D0, 4D0, 5D0, 6D0, 7D0, 8D0, 1D0, 2D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, &
+    6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 4D0, 5D0, 6D0, 7D0, 8D0, 9D0,10D0,11D0,12D0, &
+    3D0, 4D0, 5D0, 6D0, 7D0, 8D0, 1D0, 2D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, &
+    6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0 /)
+
+nparm=0
+chiparm=0D0
+Jparm=-1D0
+Rparm=-1D0
+qminparm=-14D0
+qmaxparm=14D0
+
+nparm(1:103)=n_init(1:103)
+chiparm(1:103)=chi_init(1:103)
+Jparm(1:103)=J_init(1:103)
+Rparm(1:103)=R_init(1:103)
+qminparm(1:103)=qmin_init(1:103)
+qmaxparm(1:103)=qmax_init(1:103)
+
+if (iset==2) then !QEq^HF: Hydrogen parameters fitted to HF ESP charges, eq. (24)
+    chiparm(1)=4.7174D0
+    Jparm(1)=13.4725D0
 end if
 end subroutine
 
 
-
-!---- Output all calculated charges (including additional fitting centers) to a .chg file
-!ifileid is the file id that can be used in this routine
-subroutine outallchg(ifileid,charge,fitcen,nfitcen)
+!!---- Generate built-in EQEq parameters (Z = 1..84) from Wilmer, Kim & Snurr (2012)
+!! Uses experimental electron affinities (Andersen 1999) and ionization potentials (Moore 1970)
+!! expanded around oxidation charge centers cc_init, with fitted H electron affinity hI0 = -2.0 eV.
+subroutine genEQeqparm(chiparm,Jparm)
 use defvar
-use util
-integer ifileid,i,nfitcen
-real*8 charge(nfitcen),fitcen(3,nfitcen)
-character selectyn,chgfilename*200
-call path2filename(firstfilename,chgfilename)
-write(*,"(a)") " If outputting coordinates of all fitting centers with their charges to "//trim(chgfilename)//".chg in current folder? (y/n)"
-read(*,*) selectyn
-if (selectyn=="y".or.selectyn=="Y") then
-	open(ifileid,file=trim(chgfilename)//".chg",status="replace")
-    do icen=1,nfitcen
-		if (icen<=ncenter) then
-			write(10,"(a,3f12.6,f15.10)") a(icen)%name,fitcen(:,icen)*b2a,charge(icen)
-		else
-			write(10,"(a,3f12.6,f15.10)") "X ",fitcen(:,icen)*b2a,charge(icen)
-		end if
-	end do
-	close(ifileid)
-	write(*,"(a)") " Result have been saved to "//trim(chgfilename)//".chg in current folder"
-	write(*,"(a)") " Columns 1 to 5 are name,X,Y,Z,charge respectively, unit is Angstrom"
-    write(*,*) "X correspond to additional fitting centers"
+implicit none
+real*8,intent(out) :: chiparm(nelesupp),Jparm(nelesupp)
+
+integer i
+integer,parameter :: cc_init(84)=(/ &
+     0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, &
+     0, 0, 0, 0, 1, 2, 3, 4, 4, 3, 2, 2, 2, 2, &
+     2, 2, 3, 0, 0, 0, 0, 0, 1, 2, 3, 4, 4, 4, &
+     2, 2, 2, 2, 1, 2, 3, 2, 0, 0, 0, 0, 1, 1, &
+     2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, &
+     1, 3, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 3, 0 /)
+real*8,parameter :: Ic_init(84)=(/ &
+    -2.00000D0,  0.00000D0,  5.39200D0, 18.21100D0,  0.27972D0,  1.26212D0, -0.07000D0, &
+     1.46111D0,  3.40119D0,  0.00000D0,  5.13900D0, 15.03500D0, 28.44700D0,  1.38952D0, &
+     0.74650D0,  2.07710D0,  3.61272D0,  0.00000D0,  4.34100D0, 11.87100D0, 24.76000D0, &
+    43.26600D0, 46.70700D0, 30.96000D0, 15.64000D0, 16.18000D0, 17.06000D0, 18.16800D0, &
+    20.29200D0, 17.96400D0, 30.71000D0,  1.23271D0,  0.81400D0,  2.02070D0,  3.36359D0, &
+     0.00000D0,  4.17700D0, 11.03000D0, 20.52000D0, 34.34000D0, 38.30000D0, 46.40000D0, &
+    15.26000D0, 16.76000D0, 18.08000D0, 19.43000D0,  7.57600D0, 16.90800D0, 28.03000D0, &
+    14.63200D0,  1.04740D0,  1.97088D0,  3.05904D0,  0.00000D0,  3.89400D0,  5.21200D0, &
+    11.06000D0, 20.20000D0, 21.62000D0,  5.49000D0,  5.55000D0,  5.63000D0,  5.67000D0, &
+     6.14000D0,  5.85000D0,  5.93000D0,  6.02000D0,  6.10000D0, 12.05000D0, 12.17000D0, &
+     5.42600D0, 23.30000D0,  0.32200D0,  0.81500D0,  0.01500D0,  1.07780D0,  1.56436D0, &
+     9.00000D0,  9.22500D0, 10.43700D0,  6.10800D0, 15.03200D0, 25.56000D0,  1.90000D0 /)
+real*8,parameter :: Ic1_init(84)=(/ &
+    13.59800D0, 24.58700D0, 75.63800D0,153.89300D0,  8.29800D0, 11.26000D0, 14.53400D0, &
+    13.61800D0, 17.42200D0, 21.56400D0, 47.28600D0, 80.14300D0,119.99000D0,  8.15100D0, &
+    10.45800D0, 10.36000D0, 12.96700D0, 15.75900D0, 31.62500D0, 50.90800D0, 73.47000D0, &
+    99.22000D0, 65.23000D0, 49.10000D0, 33.66700D0, 30.65100D0, 33.50000D0, 35.17000D0, &
+    36.83000D0, 39.72200D0, 64.00000D0,  7.89900D0,  9.81000D0,  9.75200D0, 11.81400D0, &
+    13.99900D0, 27.28000D0, 43.60000D0, 61.80000D0, 81.50000D0, 50.55000D0, 61.20000D0, &
+    29.54000D0, 28.47000D0, 31.06000D0, 32.93000D0, 21.49000D0, 37.48000D0, 54.00000D0, &
+    30.50200D0,  8.64100D0,  9.00900D0, 10.45100D0, 12.13000D0, 25.10000D0, 10.00400D0, &
+    19.17500D0, 36.72000D0, 38.95000D0, 10.72000D0, 10.90000D0, 11.07000D0, 11.25000D0, &
+    12.10000D0, 11.52000D0, 11.67000D0, 11.80000D0, 11.93000D0, 23.71000D0, 25.20000D0, &
+    13.90000D0, 33.30000D0,  7.89000D0,  7.98000D0,  7.88000D0,  8.70000D0,  9.10000D0, &
+    18.56300D0, 20.50000D0, 18.75600D0, 20.42800D0, 31.93700D0, 45.30000D0,  8.42000D0 /)
+
+chiparm=0D0
+Jparm=-1D0
+do i=1,84
+    Jparm(i)=Ic1_init(i)-Ic_init(i)
+    chiparm(i)=0.5D0*(Ic1_init(i)+Ic_init(i))-dble(cc_init(i))*Jparm(i)
+end do
+end subroutine
+
+
+!!---- Core computational engine for Charge Equilibration (QEq)
+!! Supports isolated (ifpbc_in=0) and 1D/2D/3D periodic systems (ifpbc_in=1,2,3).
+!! ierr=0: success; 1: infeasible charge bounds; 2: overlapping atoms;
+!!      3: singular linear system; 4: hydrogen SCF did not converge;
+!!      5: invalid or degenerate periodic cell vectors
+subroutine calcQEq_core(natm,eleidx,xyz_bohr,maxele,nparm,chiparm,Jparm,Rparm,&
+qminparm,qmaxparm,chgnet,flambda,jhh_scale,ihydscf,ichgbound,ifpbc_in,cellv,&
+maxcyc,convcrit,b2a_val,au2eV_val,nthr,ioutmed,qarr,chieq,ncyc,clamped,nclamped,ierr)
+implicit none
+integer,intent(in) :: natm,maxele,ihydscf,ichgbound,ifpbc_in,maxcyc,nthr,ioutmed
+integer,intent(in) :: eleidx(natm),nparm(maxele)
+real*8,intent(in) :: xyz_bohr(3,natm),cellv(3,3)
+real*8,intent(in) :: chiparm(maxele),Jparm(maxele),Rparm(maxele)
+real*8,intent(in) :: qminparm(maxele),qmaxparm(maxele)
+real*8,intent(in) :: chgnet,flambda,jhh_scale,convcrit,b2a_val,au2eV_val
+real*8,intent(out) :: qarr(natm),chieq
+integer,intent(out) :: ncyc,nclamped,ierr
+logical,intent(out) :: clamped(natm)
+
+real*8,external :: J_slater_ns,qeq_pbc_dJ_sto,qeq_pbc3d_Jpair
+integer i,j,icyc,iele,nhyd,isolerr,noverlap
+integer atmn(natm)
+real*8 atmchi(natm),atmJ0(natm),atmJ_self0(natm),atmz0(natm),atmz(natm),atmr2(natm)
+real*8 atmqmin(natm),atmqmax(natm)
+real*8 qold(natm),qnew(natm),dq(natm),prev_dq(natm)
+real*8,allocatable :: rmat(:,:),Jmat(:,:),J_LR(:,:),sfrac(:,:)
+real*8 cellv_eff(3,3),Hinv(3,3),hperp(3),a1(3),a2(3),c12(3),c23(3),z_axis(3),u1(3)
+real*8 b1(3),b2(3),b3(3),d0(3),ds(3),rij(3)
+real*8 vol,rdist,val,qheff,zheff,deltamax,prevdelta,fdamp,area,zmin,zmax,zval,Lz
+real*8 rcut_ewald,rcut_cap,dJval,alen,al2,al3
+real*8,parameter :: twopi=6.28318530717958647692D0
+logical do_scf
+
+ierr=0
+ncyc=0
+nclamped=0
+clamped=.false.
+qarr=0D0
+chieq=0D0
+
+!Assign per-atom parameters
+nhyd=0
+do i=1,natm
+    iele=eleidx(i)
+    atmn(i)=nparm(iele)
+    atmchi(i)=chiparm(iele)
+    atmJ0(i)=Jparm(iele)
+    if (iele==1) then
+        atmJ_self0(i)=atmJ0(i)*jhh_scale
+        nhyd=nhyd+1
+    else
+        atmJ_self0(i)=atmJ0(i)
+    end if
+    atmz0(i)=flambda*dble(2*atmn(i)+1)/(2D0*Rparm(iele)/b2a_val)
+    atmz(i)=atmz0(i)
+    atmr2(i)=dble((2*atmn(i)+1)*(2*atmn(i)+2))/(4D0*atmz(i)*atmz(i))
+    atmqmin(i)=qminparm(iele)
+    atmqmax(i)=qmaxparm(iele)
+end do
+
+if (ichgbound==1) then
+    if (chgnet<sum(atmqmin)-1D-8.or.chgnet>sum(atmqmax)+1D-8) then
+        ierr=1
+        return
+    end if
+end if
+
+do_scf=(ihydscf==1.and.nhyd>0)
+
+if (ifpbc_in==0) then
+    !Single atom non-periodic trivial case
+    if (natm==1) then
+        qarr(1)=chgnet
+        if (eleidx(1)==1.and.ihydscf==1) then
+            qheff=min(max(qarr(1),-1D0),1D0)
+            zheff=max(atmz0(1)+qheff,0.05D0)
+            chieq=atmchi(1)+atmJ_self0(1)*(zheff/atmz0(1))*qarr(1)
+        else
+            chieq=atmchi(1)+atmJ_self0(1)*qarr(1)
+        end if
+        ncyc=1
+        return
+    end if
+
+    allocate(rmat(natm,natm),Jmat(natm,natm))
+    rmat=0D0
+    Jmat=0D0
+
+    !Compute interatomic distance matrix (Bohr)
+    do i=1,natm
+        do j=i+1,natm
+            rdist=sqrt((xyz_bohr(1,i)-xyz_bohr(1,j))**2+&
+                       (xyz_bohr(2,i)-xyz_bohr(2,j))**2+&
+                       (xyz_bohr(3,i)-xyz_bohr(3,j))**2)
+            if (rdist<1D-6) then
+                deallocate(rmat,Jmat)
+                ierr=2
+                return
+            end if
+            rmat(i,j)=rdist
+            rmat(j,i)=rdist
+        end do
+    end do
+
+    !Precompute diagonal and initial off-diagonal Coulomb integrals J_AB (eV)
+    do i=1,natm
+        Jmat(i,i)=atmJ_self0(i)
+    end do
+
+    !$OMP parallel do shared(Jmat,rmat,atmn,atmz,natm,au2eV_val) private(i,j,val) schedule(dynamic) num_threads(nthr)
+    do i=1,natm-1
+        do j=i+1,natm
+            val=J_slater_ns(atmn(i),atmz(i),atmn(j),atmz(j),rmat(i,j))*au2eV_val
+            Jmat(i,j)=val
+            Jmat(j,i)=val
+        end do
+    end do
+    !$OMP end parallel do
+else
+    !Periodic system (ifpbc_in = 1, 2, or 3): build long-range 1/R lattice matrix + short-range STO shielding
+    allocate(J_LR(natm,natm),Jmat(natm,natm))
+    J_LR=0D0
+    Jmat=0D0
+    cellv_eff=0D0
+    Hinv=0D0
+    hperp=1D0
+    u1=0D0
+    vol=1D0
+    b1=0D0
+    b2=0D0
+    b3=0D0
+
+    if (ifpbc_in==3) then
+        cellv_eff=cellv
+        z_axis=0D0
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.false.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==2) then
+        a1=cellv(:,1)
+        a2=cellv(:,2)
+        c12(1)=a1(2)*a2(3)-a1(3)*a2(2)
+        c12(2)=a1(3)*a2(1)-a1(1)*a2(3)
+        c12(3)=a1(1)*a2(2)-a1(2)*a2(1)
+        area=sqrt(sum(c12**2))
+        if (area<1D-8) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        z_axis=c12/area
+        zmin=dot_product(xyz_bohr(:,1),z_axis)
+        zmax=zmin
+        do i=2,natm
+            zval=dot_product(xyz_bohr(:,i),z_axis)
+            if (zval<zmin) zmin=zval
+            if (zval>zmax) zmax=zval
+        end do
+        al2=sqrt(sum(a1**2))
+        al3=sqrt(sum(a2**2))
+        Lz=max(3D0*(zmax-zmin)+40D0,3D0*max(al2,al3))
+        cellv_eff(:,1)=a1
+        cellv_eff(:,2)=a2
+        cellv_eff(:,3)=Lz*z_axis
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.true.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==1) then
+        cellv_eff(:,1)=cellv(:,1)
+        alen=sqrt(sum(cellv(:,1)**2))
+        if (alen<1D-6) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        hperp(1)=alen
+        u1=cellv(:,1)/alen
+        call build_qeq_pbc1d(natm,xyz_bohr,cellv(:,1),nthr,J_LR,ierr)
+        rcut_ewald=40D0
+    else
+        deallocate(J_LR,Jmat)
+        ierr=5
+        return
+    end if
+
+    if (ierr/=0) then
+        deallocate(J_LR,Jmat)
+        return
+    end if
+
+    J_LR=J_LR*au2eV_val
+    if (ifpbc_in==3) then
+        b1=twopi*Hinv(1,:)
+        b2=twopi*Hinv(2,:)
+        b3=twopi*Hinv(3,:)
+        c23(1)=cellv_eff(2,2)*cellv_eff(3,3)-cellv_eff(3,2)*cellv_eff(2,3)
+        c23(2)=cellv_eff(3,2)*cellv_eff(1,3)-cellv_eff(1,2)*cellv_eff(3,3)
+        c23(3)=cellv_eff(1,2)*cellv_eff(2,3)-cellv_eff(2,2)*cellv_eff(1,3)
+        vol=abs(dot_product(cellv_eff(:,1),c23))
+        rcut_cap=max(80D0,2D0*rcut_ewald)
+    else if (ifpbc_in==2) then
+        rcut_cap=max(400D0,2D0*rcut_ewald)
+    else
+        rcut_cap=1000D0
+    end if
+
+    if (ifpbc_in>=2) then
+        allocate(sfrac(3,natm))
+        do i=1,natm
+            sfrac(:,i)=matmul(Hinv,xyz_bohr(:,i))
+        end do
+    end if
+
+    !Verify no same-atom periodic images overlap and compute initial full Coulomb matrix Jmat (eV)
+    noverlap=0
+    !$OMP parallel do shared(Jmat,J_LR,cellv_eff,b1,b2,b3,vol,hperp,sfrac,xyz_bohr,u1,atmn,atmz,atmr2,&
+    !$OMP atmJ_self0,natm,ifpbc_in,au2eV_val,rcut_cap) private(i,j,d0,ds,rij,dJval) reduction(+:noverlap) &
+    !$OMP schedule(dynamic) num_threads(nthr)
+    do i=1,natm
+        do j=i,natm
+            if (i==j) then
+                d0=0D0
+                if (hperp(1)<1D-6.and.ifpbc_in==1) noverlap=noverlap+1
+                if (ifpbc_in==3) then
+                    dJval=qeq_pbc3d_Jpair(cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),b1,b2,b3,hperp,vol,&
+                    d0,.true.,atmn(i),atmz(i),atmr2(i),atmn(i),atmz(i),atmr2(i),J_LR(i,i),au2eV_val)
+                    Jmat(i,i)=atmJ_self0(i)+dJval
+                else
+                    dJval=qeq_pbc_dJ_sto(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),hperp,&
+                    d0,.true.,atmn(i),atmz(i),atmn(i),atmz(i),rcut_cap)*au2eV_val
+                    Jmat(i,i)=atmJ_self0(i)+J_LR(i,i)+dJval
+                end if
+            else
+                if (ifpbc_in>=2) then
+                    ds=sfrac(:,j)-sfrac(:,i)
+                    ds(1)=ds(1)-dble(nint(ds(1)))
+                    ds(2)=ds(2)-dble(nint(ds(2)))
+                    if (ifpbc_in==3) ds(3)=ds(3)-dble(nint(ds(3)))
+                    d0=ds(1)*cellv_eff(:,1)+ds(2)*cellv_eff(:,2)+ds(3)*cellv_eff(:,3)
+                else
+                    rij=xyz_bohr(:,j)-xyz_bohr(:,i)
+                    d0=rij-dble(nint(dot_product(rij,u1)/hperp(1)))*cellv_eff(:,1)
+                end if
+                if (ifpbc_in==3) then
+                    dJval=qeq_pbc3d_Jpair(cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),b1,b2,b3,hperp,vol,&
+                    d0,.false.,atmn(i),atmz(i),atmr2(i),atmn(j),atmz(j),atmr2(j),J_LR(i,j),au2eV_val)
+                    Jmat(i,j)=dJval
+                else
+                    dJval=qeq_pbc_dJ_sto(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),hperp,&
+                    d0,.false.,atmn(i),atmz(i),atmn(j),atmz(j),rcut_cap)*au2eV_val
+                    Jmat(i,j)=J_LR(i,j)+dJval
+                end if
+                Jmat(j,i)=Jmat(i,j)
+            end if
+        end do
+    end do
+    !$OMP end parallel do
+    if (noverlap>0) then
+        if (allocated(sfrac)) deallocate(sfrac)
+        deallocate(J_LR,Jmat)
+        ierr=2
+        return
+    end if
+end if
+
+if (.not.do_scf) then
+    call solve_QEq_system(natm,Jmat,atmchi,atmqmin,atmqmax,chgnet,ichgbound,&
+    qarr,chieq,clamped,nclamped,isolerr)
+    if (isolerr/=0) then
+        ierr=3
+    else
+        ncyc=1
+    end if
+    if (allocated(rmat)) deallocate(rmat)
+    if (allocated(J_LR)) deallocate(J_LR)
+    if (allocated(sfrac)) deallocate(sfrac)
+    deallocate(Jmat)
+    return
+end if
+
+!Self-consistent iteration for charge-dependent hydrogen parameters (eqs. 20-21)
+qarr=0D0
+prev_dq=0D0
+fdamp=0.5D0
+prevdelta=1D99
+
+do icyc=1,maxcyc
+    qold=qarr
+    if (icyc>1) then
+        do i=1,natm
+            if (eleidx(i)==1) then
+                qheff=min(max(qarr(i),-1D0),1D0)
+                zheff=max(atmz0(i)+qheff,0.05D0)
+                atmz(i)=zheff
+                atmr2(i)=dble((2*atmn(i)+1)*(2*atmn(i)+2))/(4D0*zheff*zheff)
+                if (ifpbc_in==0) then
+                    Jmat(i,i)=atmJ_self0(i)*(zheff/atmz0(i))
+                end if
+            end if
+        end do
+
+        if (ifpbc_in==0) then
+            !Only recompute off-diagonal integrals involving at least one hydrogen atom
+            !$OMP parallel do shared(Jmat,rmat,eleidx,atmn,atmz,natm,au2eV_val) private(i,j,val) schedule(dynamic) num_threads(nthr)
+            do i=1,natm-1
+                do j=i+1,natm
+                    if (eleidx(i)==1.or.eleidx(j)==1) then
+                        val=J_slater_ns(atmn(i),atmz(i),atmn(j),atmz(j),rmat(i,j))*au2eV_val
+                        Jmat(i,j)=val
+                        Jmat(j,i)=val
+                    end if
+                end do
+            end do
+            !$OMP end parallel do
+        else
+            !Recompute periodic STO shielding only for pairs involving at least one H atom
+            !$OMP parallel do shared(Jmat,J_LR,cellv_eff,b1,b2,b3,vol,hperp,sfrac,xyz_bohr,u1,eleidx,atmn,&
+            !$OMP atmz,atmr2,atmz0,atmJ_self0,natm,ifpbc_in,au2eV_val,rcut_cap) private(i,j,d0,ds,rij,dJval) &
+            !$OMP schedule(dynamic) num_threads(nthr)
+            do i=1,natm
+                do j=i,natm
+                    if (eleidx(i)/=1.and.eleidx(j)/=1) cycle
+                    if (i==j) then
+                        d0=0D0
+                        if (ifpbc_in==3) then
+                            dJval=qeq_pbc3d_Jpair(cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),b1,b2,b3,&
+                            hperp,vol,d0,.true.,atmn(i),atmz(i),atmr2(i),atmn(i),atmz(i),atmr2(i),&
+                            J_LR(i,i),au2eV_val)
+                            Jmat(i,i)=atmJ_self0(i)*(atmz(i)/atmz0(i))+dJval
+                        else
+                            dJval=qeq_pbc_dJ_sto(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),hperp,&
+                            d0,.true.,atmn(i),atmz(i),atmn(i),atmz(i),rcut_cap)*au2eV_val
+                            Jmat(i,i)=atmJ_self0(i)*(atmz(i)/atmz0(i))+J_LR(i,i)+dJval
+                        end if
+                    else
+                        if (ifpbc_in>=2) then
+                            ds=sfrac(:,j)-sfrac(:,i)
+                            ds(1)=ds(1)-dble(nint(ds(1)))
+                            ds(2)=ds(2)-dble(nint(ds(2)))
+                            if (ifpbc_in==3) ds(3)=ds(3)-dble(nint(ds(3)))
+                            d0=ds(1)*cellv_eff(:,1)+ds(2)*cellv_eff(:,2)+ds(3)*cellv_eff(:,3)
+                        else
+                            rij=xyz_bohr(:,j)-xyz_bohr(:,i)
+                            d0=rij-dble(nint(dot_product(rij,u1)/hperp(1)))*cellv_eff(:,1)
+                        end if
+                        if (ifpbc_in==3) then
+                            dJval=qeq_pbc3d_Jpair(cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),b1,b2,b3,&
+                            hperp,vol,d0,.false.,atmn(i),atmz(i),atmr2(i),atmn(j),atmz(j),atmr2(j),&
+                            J_LR(i,j),au2eV_val)
+                            Jmat(i,j)=dJval
+                        else
+                            dJval=qeq_pbc_dJ_sto(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),hperp,&
+                            d0,.false.,atmn(i),atmz(i),atmn(j),atmz(j),rcut_cap)*au2eV_val
+                            Jmat(i,j)=J_LR(i,j)+dJval
+                        end if
+                        Jmat(j,i)=Jmat(i,j)
+                    end if
+                end do
+            end do
+            !$OMP end parallel do
+        end if
+    end if
+
+    call solve_QEq_system(natm,Jmat,atmchi,atmqmin,atmqmax,chgnet,ichgbound,&
+    qnew,chieq,clamped,nclamped,isolerr)
+    if (isolerr/=0) then
+        ierr=3
+        if (allocated(rmat)) deallocate(rmat)
+        if (allocated(J_LR)) deallocate(J_LR)
+        if (allocated(sfrac)) deallocate(sfrac)
+        deallocate(Jmat)
+        return
+    end if
+
+    dq=qnew-qold
+    deltamax=maxval(abs(dq))
+    if (ioutmed==1) then
+        write(*,"(' QEq SCF cycle',i4,'   Max |dQ|:',f12.8,'   damp:',f6.3,'   chi_eq:',f10.5,' eV')") &
+        icyc,deltamax,fdamp,chieq
+    end if
+
+    if (deltamax<convcrit) then
+        qarr=qnew
+        ncyc=icyc
+        if (allocated(rmat)) deallocate(rmat)
+        if (allocated(J_LR)) deallocate(J_LR)
+        if (allocated(sfrac)) deallocate(sfrac)
+        deallocate(Jmat)
+        return
+    end if
+
+    if (icyc>1) then
+        if (dot_product(dq,prev_dq)<0D0) then
+            fdamp=max(0.02D0,fdamp*0.5D0)
+        else if (deltamax>prevdelta*1.001D0) then
+            fdamp=max(0.10D0,fdamp*0.75D0)
+        else if (deltamax<prevdelta) then
+            fdamp=min(0.95D0,fdamp*1.2D0)
+        end if
+    end if
+    prev_dq=dq
+    prevdelta=deltamax
+
+    qarr=(1D0-fdamp)*qold+fdamp*qnew
+end do
+
+ncyc=maxcyc
+ierr=4
+if (allocated(rmat)) deallocate(rmat)
+if (allocated(J_LR)) deallocate(J_LR)
+if (allocated(sfrac)) deallocate(sfrac)
+deallocate(Jmat)
+end subroutine
+
+
+!!---- Core computational engine for Extended Charge Equilibration (EQEq)
+!! Implements Wilmer, Kim & Snurr (J. Phys. Chem. Lett. 3, 2506, 2012) for 0D and 1D/2D/3D PBC.
+subroutine calcEQeq_core(natm,eleidx,xyz_bohr,maxele,chiparm,Jparm,chgnet,ifpbc_in,cellv,&
+b2a_val,nthr,qarr,chieq,ierr)
+implicit none
+integer,intent(in) :: natm,maxele,ifpbc_in,nthr
+integer,intent(in) :: eleidx(natm)
+real*8,intent(in) :: xyz_bohr(3,natm),chiparm(maxele),Jparm(maxele),chgnet,cellv(3,3),b2a_val
+real*8,intent(out) :: qarr(natm),chieq
+integer,intent(out) :: ierr
+
+real*8,external :: eqeq_pbc_ovlp
+real*8,parameter :: k_eqeq=14.4D0,lam_eqeq=1.2D0
+integer i,j,nclamped,isolerr,noverlap
+real*8 atmchi(natm),atmJ(natm),atmqmin(natm),atmqmax(natm)
+real*8,allocatable :: Jmat(:,:),J_LR(:,:),sfrac(:,:)
+real*8 cellv_eff(3,3),Hinv(3,3),hperp(3),a1(3),a2(3),c12(3),z_axis(3),u1(3),d0(3),ds(3),rij(3)
+real*8 pref,r2,r_bohr,r_ang,a_ang,x,ovlp,rcut_ewald,area,zmin,zmax,zval,Lz,al1,al2,alen
+logical clamped(natm)
+
+ierr=0
+qarr=0D0
+chieq=0D0
+pref=0.5D0*lam_eqeq*k_eqeq
+atmqmin=-14D0
+atmqmax=14D0
+
+do i=1,natm
+    atmchi(i)=chiparm(eleidx(i))
+    atmJ(i)=Jparm(eleidx(i))
+end do
+
+if (ifpbc_in==0) then
+    if (natm==1) then
+        qarr(1)=chgnet
+        chieq=atmchi(1)+atmJ(1)*qarr(1)
+        return
+    end if
+
+    allocate(Jmat(natm,natm))
+    Jmat=0D0
+    do i=1,natm
+        Jmat(i,i)=atmJ(i)
+    end do
+
+    noverlap=0
+    !$OMP parallel do shared(Jmat,xyz_bohr,atmJ,natm,b2a_val,pref) &
+    !$OMP private(i,j,r2,r_bohr,r_ang,a_ang,x,ovlp) reduction(+:noverlap) schedule(dynamic) num_threads(nthr)
+    do i=1,natm-1
+        do j=i+1,natm
+            r2=(xyz_bohr(1,i)-xyz_bohr(1,j))**2+(xyz_bohr(2,i)-xyz_bohr(2,j))**2+&
+               (xyz_bohr(3,i)-xyz_bohr(3,j))**2
+            if (r2<1D-12) then
+                noverlap=noverlap+1
+                cycle
+            end if
+            r_bohr=sqrt(r2)
+            r_ang=r_bohr*b2a_val
+            a_ang=sqrt(atmJ(i)*atmJ(j))/k_eqeq
+            x=a_ang*r_ang
+            if (x<25D0) then
+                ovlp=-((x-1D0)**2/r_ang)*exp(-x*x)
+            else
+                ovlp=0D0
+            end if
+            Jmat(i,j)=pref*(1D0/r_ang+ovlp)
+            Jmat(j,i)=Jmat(i,j)
+        end do
+    end do
+    !$OMP end parallel do
+    if (noverlap>0) then
+        deallocate(Jmat)
+        ierr=2
+        return
+    end if
+else
+    allocate(J_LR(natm,natm),Jmat(natm,natm))
+    J_LR=0D0
+    Jmat=0D0
+    cellv_eff=0D0
+    Hinv=0D0
+    hperp=1D0
+    u1=0D0
+
+    if (ifpbc_in==3) then
+        cellv_eff=cellv
+        z_axis=0D0
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.false.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==2) then
+        a1=cellv(:,1)
+        a2=cellv(:,2)
+        c12(1)=a1(2)*a2(3)-a1(3)*a2(2)
+        c12(2)=a1(3)*a2(1)-a1(1)*a2(3)
+        c12(3)=a1(1)*a2(2)-a1(2)*a2(1)
+        area=sqrt(sum(c12**2))
+        if (area<1D-8) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        z_axis=c12/area
+        zmin=dot_product(xyz_bohr(:,1),z_axis)
+        zmax=zmin
+        do i=2,natm
+            zval=dot_product(xyz_bohr(:,i),z_axis)
+            if (zval<zmin) zmin=zval
+            if (zval>zmax) zmax=zval
+        end do
+        al1=sqrt(sum(a1**2))
+        al2=sqrt(sum(a2**2))
+        Lz=max(3D0*(zmax-zmin)+40D0,3D0*max(al1,al2))
+        cellv_eff(:,1)=a1
+        cellv_eff(:,2)=a2
+        cellv_eff(:,3)=Lz*z_axis
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.true.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==1) then
+        cellv_eff(:,1)=cellv(:,1)
+        alen=sqrt(sum(cellv(:,1)**2))
+        if (alen<1D-6) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        hperp(1)=alen
+        u1=cellv(:,1)/alen
+        call build_qeq_pbc1d(natm,xyz_bohr,cellv(:,1),nthr,J_LR,ierr)
+    else
+        deallocate(J_LR,Jmat)
+        ierr=5
+        return
+    end if
+
+    if (ierr/=0) then
+        deallocate(J_LR,Jmat)
+        return
+    end if
+
+    if (ifpbc_in>=2) then
+        allocate(sfrac(3,natm))
+        do i=1,natm
+            sfrac(:,i)=matmul(Hinv,xyz_bohr(:,i))
+        end do
+    end if
+
+    !$OMP parallel do shared(Jmat,J_LR,cellv_eff,hperp,sfrac,xyz_bohr,u1,atmJ,natm,&
+    !$OMP ifpbc_in,b2a_val,pref) private(i,j,a_ang,d0,ds,rij,ovlp) schedule(dynamic) num_threads(nthr)
+    do i=1,natm
+        do j=i,natm
+            a_ang=sqrt(atmJ(i)*atmJ(j))/k_eqeq
+            if (i==j) then
+                d0=0D0
+                ovlp=eqeq_pbc_ovlp(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),&
+                hperp,d0,.true.,a_ang,b2a_val)
+                Jmat(i,i)=atmJ(i)+pref*(J_LR(i,i)/b2a_val+ovlp)
+            else
+                if (ifpbc_in>=2) then
+                    ds=sfrac(:,j)-sfrac(:,i)
+                    ds(1)=ds(1)-dble(nint(ds(1)))
+                    ds(2)=ds(2)-dble(nint(ds(2)))
+                    if (ifpbc_in==3) ds(3)=ds(3)-dble(nint(ds(3)))
+                    d0=ds(1)*cellv_eff(:,1)+ds(2)*cellv_eff(:,2)+ds(3)*cellv_eff(:,3)
+                else
+                    rij=xyz_bohr(:,j)-xyz_bohr(:,i)
+                    d0=rij-dble(nint(dot_product(rij,u1)/hperp(1)))*cellv_eff(:,1)
+                end if
+                ovlp=eqeq_pbc_ovlp(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),&
+                hperp,d0,.false.,a_ang,b2a_val)
+                Jmat(i,j)=pref*(J_LR(i,j)/b2a_val+ovlp)
+                Jmat(j,i)=Jmat(i,j)
+            end if
+        end do
+    end do
+    !$OMP end parallel do
+end if
+
+call solve_QEq_system(natm,Jmat,atmchi,atmqmin,atmqmax,chgnet,0,qarr,chieq,clamped,nclamped,isolerr)
+if (isolerr/=0) ierr=3
+if (allocated(J_LR)) deallocate(J_LR)
+if (allocated(sfrac)) deallocate(sfrac)
+deallocate(Jmat)
+end subroutine
+
+
+!!---- Periodic short-range Gaussian overlap correction sum' E_0ij(R) (in Angstrom^-1) for EQEq
+real*8 function eqeq_pbc_ovlp(ifpbc_in,a1,a2,a3,hperp,d0_bohr,same_atom,a_ang,b2a_val)
+implicit none
+integer,intent(in) :: ifpbc_in
+real*8,intent(in) :: a1(3),a2(3),a3(3),hperp(3),d0_bohr(3),a_ang,b2a_val
+logical,intent(in) :: same_atom
+
+real*8 rcut_bohr,rcut2,dv(3),r2,r_ang,x,val
+integer m1,m2,m3,n1,n2,n3
+
+rcut_bohr=7D0/(a_ang*b2a_val)
+rcut2=rcut_bohr*rcut_bohr
+m1=ceiling(rcut_bohr/hperp(1)+0.5D0)
+if (ifpbc_in>=2) then
+    m2=ceiling(rcut_bohr/hperp(2)+0.5D0)
+else
+    m2=0
+end if
+if (ifpbc_in==3) then
+    m3=ceiling(rcut_bohr/hperp(3)+0.5D0)
+else
+    m3=0
+end if
+
+val=0D0
+do n1=-m1,m1
+    do n2=-m2,m2
+        do n3=-m3,m3
+            if (same_atom.and.n1==0.and.n2==0.and.n3==0) cycle
+            dv=d0_bohr+dble(n1)*a1+dble(n2)*a2+dble(n3)*a3
+            r2=sum(dv**2)
+            if (r2<=rcut2.and.r2>1D-12) then
+                r_ang=sqrt(r2)*b2a_val
+                x=a_ang*r_ang
+                val=val-((x-1D0)**2/r_ang)*exp(-x*x)
+            end if
+        end do
+    end do
+end do
+eqeq_pbc_ovlp=val
+end function
+
+
+!!---- Build 3D Ewald bare 1/R Coulomb matrix J_LR (in Hartree) for arbitrary triclinic cell
+!! Optionally applies Yeh-Berkowitz 2D dipole slab correction along z_axis when do_2d_dip is .true.
+subroutine build_qeq_ewald3d(natm,xyz_bohr,cellv,do_2d_dip,z_axis,nthr,J_LR,rcut_out,Hinv,hperp,ierr)
+implicit none
+integer,intent(in) :: natm,nthr
+real*8,intent(in) :: xyz_bohr(3,natm),cellv(3,3),z_axis(3)
+logical,intent(in) :: do_2d_dip
+real*8,intent(out) :: J_LR(natm,natm),rcut_out,Hinv(3,3),hperp(3)
+integer,intent(out) :: ierr
+
+real*8,parameter :: pi=3.14159265358979323846D0
+real*8,parameter :: twopi=6.28318530717958647692D0
+real*8,parameter :: ewald_p=5.5D0
+real*8 a1(3),a2(3),a3(3),c23(3),c31(3),c12(3),b1(3),b2(3),b3(3)
+real*8 dv(3),d0(3),ds(3),kv(3),s(3,natm),zvals(natm)
+real*8 detH,vol,eta,rcut,rcut2,rcutL,rcutL2,kcut,kcut2
+real*8 bg,jreal_self,self_const,r2,r,val,k2,sum_wk,kr,sw,recip,zmean,fac2d
+integer nr1,nr2,nr3,nk1,nk2,nk3,n1,n2,n3,m1,m2,m3,nL,iL,iL0,nk,ik,i,j,noverlap
+real*8,allocatable :: Lvec(:,:),klist(:,:),wk(:),ck(:,:),sk(:,:)
+
+ierr=0
+J_LR=0D0
+Hinv=0D0
+hperp=0D0
+rcut_out=0D0
+
+a1=cellv(:,1)
+a2=cellv(:,2)
+a3=cellv(:,3)
+c23(1)=a2(2)*a3(3)-a2(3)*a3(2)
+c23(2)=a2(3)*a3(1)-a2(1)*a3(3)
+c23(3)=a2(1)*a3(2)-a2(2)*a3(1)
+c31(1)=a3(2)*a1(3)-a3(3)*a1(2)
+c31(2)=a3(3)*a1(1)-a3(1)*a1(3)
+c31(3)=a3(1)*a1(2)-a3(2)*a1(1)
+c12(1)=a1(2)*a2(3)-a1(3)*a2(2)
+c12(2)=a1(3)*a2(1)-a1(1)*a2(3)
+c12(3)=a1(1)*a2(2)-a1(2)*a2(1)
+
+detH=dot_product(a1,c23)
+vol=abs(detH)
+if (vol<1D-8) then
+    ierr=5
+    return
+end if
+
+b1=(twopi/detH)*c23
+b2=(twopi/detH)*c31
+b3=(twopi/detH)*c12
+Hinv(1,:)=b1/twopi
+Hinv(2,:)=b2/twopi
+Hinv(3,:)=b3/twopi
+hperp(1)=twopi/sqrt(sum(b1**2))
+hperp(2)=twopi/sqrt(sum(b2**2))
+hperp(3)=twopi/sqrt(sum(b3**2))
+
+eta=2D0/(vol**(1D0/3D0))
+rcut=ewald_p/eta
+rcut2=rcut*rcut
+rcut_out=rcut
+kcut=2D0*ewald_p*eta
+kcut2=kcut*kcut
+
+do i=1,natm
+    s(:,i)=matmul(Hinv,xyz_bohr(:,i))
+end do
+
+nr1=ceiling(rcut/hperp(1)+0.5D0)
+nr2=ceiling(rcut/hperp(2)+0.5D0)
+nr3=ceiling(rcut/hperp(3)+0.5D0)
+rcutL=rcut+0.5D0*(sqrt(sum(a1**2))+sqrt(sum(a2**2))+sqrt(sum(a3**2)))
+rcutL2=rcutL*rcutL
+
+nL=0
+do n1=-nr1,nr1
+    do n2=-nr2,nr2
+        do n3=-nr3,nr3
+            dv=dble(n1)*a1+dble(n2)*a2+dble(n3)*a3
+            if (sum(dv**2)<=rcutL2) nL=nL+1
+        end do
+    end do
+end do
+allocate(Lvec(3,nL))
+iL=0
+iL0=0
+do n1=-nr1,nr1
+    do n2=-nr2,nr2
+        do n3=-nr3,nr3
+            dv=dble(n1)*a1+dble(n2)*a2+dble(n3)*a3
+            if (sum(dv**2)<=rcutL2) then
+                iL=iL+1
+                Lvec(:,iL)=dv
+                if (n1==0.and.n2==0.and.n3==0) iL0=iL
+            end if
+        end do
+    end do
+end do
+
+jreal_self=0D0
+do iL=1,nL
+    if (iL==iL0) cycle
+    r2=sum(Lvec(:,iL)**2)
+    if (r2<=rcut2.and.r2>1D-12) then
+        r=sqrt(r2)
+        jreal_self=jreal_self+erfc(eta*r)/r
+    end if
+end do
+
+bg=-pi/(eta*eta*vol)
+self_const=jreal_self-2D0*eta/sqrt(pi)+bg
+do i=1,natm
+    J_LR(i,i)=self_const
+end do
+
+noverlap=0
+!$OMP parallel do shared(J_LR,s,a1,a2,a3,Lvec,nL,natm,rcut2,eta,bg) &
+!$OMP private(i,j,iL,ds,d0,dv,r2,r,val) reduction(+:noverlap) schedule(dynamic) num_threads(nthr)
+do i=1,natm-1
+    do j=i+1,natm
+        ds=s(:,j)-s(:,i)
+        ds=ds-dble(nint(ds))
+        d0=ds(1)*a1+ds(2)*a2+ds(3)*a3
+        val=bg
+        do iL=1,nL
+            dv=d0+Lvec(:,iL)
+            r2=sum(dv**2)
+            if (r2<1D-12) then
+                noverlap=noverlap+1
+                cycle
+            end if
+            if (r2<=rcut2) then
+                r=sqrt(r2)
+                val=val+erfc(eta*r)/r
+            end if
+        end do
+        J_LR(i,j)=val
+        J_LR(j,i)=val
+    end do
+end do
+!$OMP end parallel do
+deallocate(Lvec)
+if (noverlap>0) then
+    ierr=2
+    return
+end if
+
+!Reciprocal-space sum using half-space k vectors
+nk1=ceiling(sqrt(sum(a1**2))*kcut/twopi)
+nk2=ceiling(sqrt(sum(a2**2))*kcut/twopi)
+nk3=ceiling(sqrt(sum(a3**2))*kcut/twopi)
+
+nk=0
+do m1=-nk1,nk1
+    do m2=-nk2,nk2
+        do m3=-nk3,nk3
+            if (.not.(m1>0.or.(m1==0.and.m2>0).or.(m1==0.and.m2==0.and.m3>0))) cycle
+            kv=dble(m1)*b1+dble(m2)*b2+dble(m3)*b3
+            k2=sum(kv**2)
+            if (k2>0D0.and.k2<=kcut2) nk=nk+1
+        end do
+    end do
+end do
+
+if (nk>0) then
+    allocate(klist(3,nk),wk(nk),ck(nk,natm),sk(nk,natm))
+    ik=0
+    do m1=-nk1,nk1
+        do m2=-nk2,nk2
+            do m3=-nk3,nk3
+                if (.not.(m1>0.or.(m1==0.and.m2>0).or.(m1==0.and.m2==0.and.m3>0))) cycle
+                kv=dble(m1)*b1+dble(m2)*b2+dble(m3)*b3
+                k2=sum(kv**2)
+                if (k2>0D0.and.k2<=kcut2) then
+                    ik=ik+1
+                    klist(:,ik)=kv
+                    wk(ik)=(8D0*pi/vol)*exp(-k2/(4D0*eta*eta))/k2
+                end if
+            end do
+        end do
+    end do
+    sum_wk=sum(wk)
+    do i=1,natm
+        J_LR(i,i)=J_LR(i,i)+sum_wk
+    end do
+
+    !$OMP parallel do shared(ck,sk,klist,wk,xyz_bohr,nk,natm) private(i,ik,kr,sw) num_threads(nthr)
+    do i=1,natm
+        do ik=1,nk
+            kr=dot_product(klist(:,ik),xyz_bohr(:,i))
+            sw=sqrt(wk(ik))
+            ck(ik,i)=sw*cos(kr)
+            sk(ik,i)=sw*sin(kr)
+        end do
+    end do
+    !$OMP end parallel do
+
+    !$OMP parallel do shared(J_LR,ck,sk,natm) private(i,j,recip) schedule(dynamic) num_threads(nthr)
+    do i=1,natm-1
+        do j=i+1,natm
+            recip=dot_product(ck(:,i),ck(:,j))+dot_product(sk(:,i),sk(:,j))
+            J_LR(i,j)=J_LR(i,j)+recip
+            J_LR(j,i)=J_LR(i,j)
+        end do
+    end do
+    !$OMP end parallel do
+    deallocate(klist,wk,ck,sk)
+end if
+
+!Yeh-Berkowitz 2D dipole correction (+4*pi/vol * z_i * z_j) removes inter-slab dipole coupling
+if (do_2d_dip) then
+    do i=1,natm
+        zvals(i)=dot_product(xyz_bohr(:,i),z_axis)
+    end do
+    zmean=sum(zvals)/dble(natm)
+    zvals=zvals-zmean
+    fac2d=4D0*pi/vol
+    do i=1,natm
+        do j=1,natm
+            J_LR(i,j)=J_LR(i,j)+fac2d*zvals(i)*zvals(j)
+        end do
+    end do
 end if
 end subroutine
+
+
+!!---- Build 1D periodic bare 1/R Coulomb matrix J_LR (in Hartree) along a1
+subroutine build_qeq_pbc1d(natm,xyz_bohr,a1,nthr,J_LR,ierr)
+implicit none
+integer,intent(in) :: natm,nthr
+real*8,intent(in) :: xyz_bohr(3,natm),a1(3)
+real*8,intent(out) :: J_LR(natm,natm)
+integer,intent(out) :: ierr
+
+real*8 u1(3),rij(3),alen,zraw,dperp2,z,r02,val,na,c3,c5,m2
+integer i,j,n,nmax,noverlap
+
+ierr=0
+J_LR=0D0
+alen=sqrt(sum(a1**2))
+if (alen<1D-6) then
+    ierr=5
+    return
+end if
+u1=a1/alen
+
+noverlap=0
+!$OMP parallel do shared(J_LR,xyz_bohr,u1,alen,natm) &
+!$OMP private(i,j,rij,zraw,dperp2,z,r02,val,nmax,n,na,c3,c5,m2) reduction(+:noverlap) schedule(dynamic) num_threads(nthr)
+do i=1,natm-1
+    do j=i+1,natm
+        rij=xyz_bohr(:,j)-xyz_bohr(:,i)
+        zraw=dot_product(rij,u1)
+        dperp2=max(0D0,dot_product(rij,rij)-zraw*zraw)
+        z=zraw-alen*dble(nint(zraw/alen))
+        r02=dperp2+z*z
+        if (r02<1D-12) then
+            noverlap=noverlap+1
+            cycle
+        end if
+        val=1D0/sqrt(r02)
+        nmax=max(100,int(10D0*sqrt(r02)/alen)+10)
+        do n=1,nmax
+            na=dble(n)*alen
+            val=val+1D0/sqrt(dperp2+(na+z)**2)+1D0/sqrt(dperp2+(na-z)**2)-2D0/na
+        end do
+        !Midpoint Euler-Maclaurin asymptotic tail for sum_{n>nmax} (c3/n^3 + c5/n^5)
+        c3=(2D0*z*z-dperp2)/(alen**3)
+        c5=(3D0*dperp2*dperp2-24D0*dperp2*z*z+8D0*z**4)/(4D0*alen**5)
+        m2=(dble(nmax)+0.5D0)**2
+        val=val+c3*(0.5D0/m2-1D0/(8D0*m2*m2))+c5*(0.25D0/(m2*m2))
+        J_LR(i,j)=val
+        J_LR(j,i)=val
+    end do
+end do
+!$OMP end parallel do
+if (noverlap>0) ierr=2
+end subroutine
+
+
+!!---- Periodic short-range Slater shielding correction sum' [J_AB^STO(r) - 1/r] (in Hartree)
+real*8 function qeq_pbc_dJ_sto(ifpbc_in,a1,a2,a3,hperp,d0,same_atom,nA,zA,nB,zB,rcut_cap)
+implicit none
+integer,intent(in) :: ifpbc_in,nA,nB
+real*8,intent(in) :: a1(3),a2(3),a3(3),hperp(3),d0(3),zA,zB,rcut_cap
+logical,intent(in) :: same_atom
+
+real*8,external :: J_slater_ns
+real*8 aR_cut,rshld,rshld2,dv(3),r2,r,val
+integer m1,m2,m3,n1,n2,n3
+
+aR_cut=28D0+4D0*dble(max(nA,nB))
+rshld=min(aR_cut/(2D0*min(zA,zB)),rcut_cap)
+rshld2=rshld*rshld
+
+m1=ceiling(rshld/hperp(1)+0.5D0)
+if (ifpbc_in>=2) then
+    m2=ceiling(rshld/hperp(2)+0.5D0)
+else
+    m2=0
+end if
+if (ifpbc_in==3) then
+    m3=ceiling(rshld/hperp(3)+0.5D0)
+else
+    m3=0
+end if
+
+val=0D0
+do n1=-m1,m1
+    do n2=-m2,m2
+        do n3=-m3,m3
+            if (same_atom.and.n1==0.and.n2==0.and.n3==0) cycle
+            dv=d0+dble(n1)*a1+dble(n2)*a2+dble(n3)*a3
+            r2=sum(dv**2)
+            if (r2<=rshld2.and.r2>1D-12) then
+                r=sqrt(r2)
+                val=val+(J_slater_ns(nA,zA,nB,zB,r)-1D0/r)
+            end if
+        end do
+    end do
+end do
+qeq_pbc_dJ_sto=val
+end function
+
+
+!!---- Exact 3D Fourier form factor of a normalized ns Slater-type orbital
+real*8 function qeq_sto_form_factor(n,z,k)
+implicit none
+integer,intent(in) :: n
+real*8,intent(in) :: z,k
+real*8 u
+
+u=k/(2D0*z)
+if (u<1D-5) then
+    qeq_sto_form_factor=1D0-dble((2*n+1)*(2*n+2))*u*u/6D0
+else if (n==1) then
+    qeq_sto_form_factor=1D0/((1D0+u*u)**2)
+else
+    qeq_sto_form_factor=sin(dble(2*n)*atan(u))/(dble(2*n)*u*((1D0+u*u)**n))
+end if
+end function
+
+
+!!---- Exact 3D periodic STO Coulomb integral in reciprocal space (zero k=0 convention, in Hartree)
+real*8 function qeq_pbc3d_sto_recip(a1,a2,a3,b1,b2,b3,vol,d0,same_atom,nA,zA,nB,zB,kcut)
+implicit none
+real*8,intent(in) :: a1(3),a2(3),a3(3),b1(3),b2(3),b3(3),vol,d0(3),zA,zB,kcut
+integer,intent(in) :: nA,nB
+logical,intent(in) :: same_atom
+
+real*8,external :: J_slater_ns,qeq_sto_form_factor
+real*8,parameter :: pi=3.14159265358979323846D0,twopi=6.28318530717958647692D0
+real*8 kcut2,kv(3),k2,kn,fA,fB,val
+integer nk1,nk2,nk3,m1,m2,m3
+
+kcut2=kcut*kcut
+nk1=ceiling(sqrt(sum(a1**2))*kcut/twopi)
+nk2=ceiling(sqrt(sum(a2**2))*kcut/twopi)
+nk3=ceiling(sqrt(sum(a3**2))*kcut/twopi)
+val=0D0
+do m1=-nk1,nk1
+    do m2=-nk2,nk2
+        do m3=-nk3,nk3
+            if (.not.(m1>0.or.(m1==0.and.m2>0).or.(m1==0.and.m2==0.and.m3>0))) cycle
+            kv=dble(m1)*b1+dble(m2)*b2+dble(m3)*b3
+            k2=sum(kv**2)
+            if (k2>0D0.and.k2<=kcut2) then
+                kn=sqrt(k2)
+                fA=qeq_sto_form_factor(nA,zA,kn)
+                if (same_atom) then
+                    val=val+(fA*fA)/k2
+                else
+                    fB=qeq_sto_form_factor(nB,zB,kn)
+                    val=val+(fA*fB*cos(dot_product(kv,d0)))/k2
+                end if
+            end if
+        end do
+    end do
+end do
+val=(8D0*pi/vol)*val
+if (same_atom) val=val-J_slater_ns(nA,zA,nA,zA,0D0)
+qeq_pbc3d_sto_recip=val
+end function
+
+
+!!---- Exact 3D periodic STO pair integral (minus J_self on diagonal, zero k=0 convention, in eV)
+!! Chooses between real-space Ewald + quadrupole-corrected STO shielding and reciprocal-space STO form factors
+real*8 function qeq_pbc3d_Jpair(a1,a2,a3,b1,b2,b3,hperp,vol,d0,same_atom,nA,zA,r2A,nB,zB,r2B,J_LR_eV,au2eV_val)
+implicit none
+real*8,intent(in) :: a1(3),a2(3),a3(3),b1(3),b2(3),b3(3),hperp(3),vol,d0(3)
+real*8,intent(in) :: zA,r2A,zB,r2B,J_LR_eV,au2eV_val
+integer,intent(in) :: nA,nB
+logical,intent(in) :: same_atom
+
+real*8,external :: qeq_pbc_dJ_sto,qeq_pbc3d_sto_recip
+real*8,parameter :: pi=3.14159265358979323846D0
+real*8 aR_cut,rshld,est_nL,a1s,a2s,log_kcut,kcut,est_nk,val_au
+integer ppow
+
+aR_cut=28D0+4D0*dble(max(nA,nB))
+rshld=aR_cut/(2D0*min(zA,zB))
+est_nL=(4D0*pi/3D0)*(rshld**3)/vol
+if (est_nL>4000D0) then
+    a1s=2D0*zA
+    a2s=2D0*zB
+    ppow=2*nA+2*nB+3
+    log_kcut=(log(2D11/(pi*dble(ppow)))+dble(2*nA+2)*log(a1s)+dble(2*nB+2)*log(a2s))/dble(ppow)
+    kcut=max(2.5D0*max(a1s,a2s),exp(log_kcut))
+    est_nk=(kcut**3*vol)/(12D0*pi*pi)
+    if (est_nk<est_nL) then
+        val_au=qeq_pbc3d_sto_recip(a1,a2,a3,b1,b2,b3,vol,d0,same_atom,nA,zA,nB,zB,kcut)
+        qeq_pbc3d_Jpair=val_au*au2eV_val
+        return
+    end if
+end if
+
+val_au=qeq_pbc_dJ_sto(3,a1,a2,a3,hperp,d0,same_atom,nA,zA,nB,zB,rshld+1D0)+&
+       (2D0*pi/(3D0*vol))*(r2A+r2B)
+qeq_pbc3d_Jpair=J_LR_eV+val_au*au2eV_val
+end function
+
+
+!!---- Solve QEq linear system with optional active-set valence-shell bounds (eqs. 5, 13)
+!! Solves: sum_j J_ij Q_j - chi_eq = -chi_i^0,  sum_j Q_j = Q_tot
+!! subject to qmin_i <= Q_i <= qmax_i when ichgbound == 1.
+subroutine solve_QEq_system(natm,Jmat,atmchi,atmqmin,atmqmax,chgnet,ichgbound,&
+qarr,chieq,clamped,nclamped,ierr)
+implicit none
+integer,intent(in) :: natm,ichgbound
+real*8,intent(in) :: Jmat(natm,natm),atmchi(natm),atmqmin(natm),atmqmax(natm),chgnet
+real*8,intent(out) :: qarr(natm),chieq
+logical,intent(out) :: clamped(natm)
+integer,intent(out) :: nclamped,ierr
+
+integer i,j,u,v,nfree,ndim,info,ias,maxas,iworst,irel,nlo,nhi
+integer freeidx(natm),btype(natm)
+integer,allocatable :: ipiv(:)
+real*8,allocatable :: Amat(:,:),rhs(:)
+real*8 qfixedsum,viol,maxviol,chii,kktviol,maxkkt,chi_lo,chi_hi
+logical is_pd
+real*8,parameter :: btol=1D-9
+
+ierr=0
+clamped=.false.
+btype=0 !0: free; -1: clamped at qmin; +1: clamped at qmax
+qarr=0D0
+chieq=0D0
+
+if (natm==1) then
+    qarr(1)=chgnet
+    chieq=atmchi(1)+Jmat(1,1)*qarr(1)
+    if (ichgbound==1.and.atmqmax(1)-atmqmin(1)>btol) then
+        if (qarr(1)<=atmqmin(1)+btol.or.qarr(1)>=atmqmax(1)-btol) clamped(1)=.true.
+    end if
+    nclamped=count(clamped)
+    return
+end if
+
+if (ichgbound==1) then
+    call qeq_solve_reduced_pd(natm,Jmat,atmchi,chgnet,is_pd,qarr)
+    if (.not.is_pd) then
+        call qeq_solve_indef_qp(natm,Jmat,atmchi,atmqmin,atmqmax,chgnet,qarr,chieq,clamped,nclamped)
+        return
+    end if
+    if (all(qarr>=atmqmin-btol.and.qarr<=atmqmax+btol)) then
+        chieq=sum(atmchi+matmul(Jmat,qarr))/dble(natm)
+        clamped=.false.
+        nclamped=0
+        return
+    end if
+    qarr=0D0
+end if
+
+maxas=max(20,4*natm)
+
+do ias=1,maxas
+    nfree=0
+    qfixedsum=0D0
+    do i=1,natm
+        if (.not.clamped(i)) then
+            nfree=nfree+1
+            freeidx(nfree)=i
+        else
+            qfixedsum=qfixedsum+qarr(i)
+        end if
+    end do
+
+    if (nfree==0) then
+        !All atoms clamped at boundaries; use KKT midpoint chemical potential before release check
+        chi_lo=-1D99
+        chi_hi=1D99
+        nlo=0
+        nhi=0
+        do i=1,natm
+            chii=atmchi(i)+dot_product(Jmat(i,:),qarr(:))
+            if (btype(i)==-1) then
+                nlo=nlo+1
+                if (chii<chi_hi) chi_hi=chii
+            else if (btype(i)==1) then
+                nhi=nhi+1
+                if (chii>chi_lo) chi_lo=chii
+            end if
+        end do
+        if (nlo>0.and.nhi>0) then
+            chieq=0.5D0*(chi_lo+chi_hi)
+        else
+            chieq=0D0
+            do i=1,natm
+                chieq=chieq+atmchi(i)+dot_product(Jmat(i,:),qarr(:))
+            end do
+            chieq=chieq/dble(natm)
+        end if
+    else
+        ndim=nfree+1
+        allocate(Amat(ndim,ndim),rhs(ndim),ipiv(ndim))
+        Amat=0D0
+        rhs=0D0
+
+        do u=1,nfree
+            i=freeidx(u)
+            do v=1,nfree
+                Amat(u,v)=Jmat(i,freeidx(v))
+            end do
+            Amat(u,ndim)=-1D0
+            Amat(ndim,u)=1D0
+            rhs(u)=-atmchi(i)
+            do j=1,natm
+                if (clamped(j)) rhs(u)=rhs(u)-Jmat(i,j)*qarr(j)
+            end do
+        end do
+        rhs(ndim)=chgnet-qfixedsum
+
+        call dgesv(ndim,1,Amat,ndim,ipiv,rhs,ndim,info)
+        if (info/=0) then
+            deallocate(Amat,rhs,ipiv)
+            ierr=info
+            return
+        end if
+
+        do u=1,nfree
+            qarr(freeidx(u))=rhs(u)
+        end do
+        chieq=rhs(ndim)
+        deallocate(Amat,rhs,ipiv)
+
+        if (ichgbound==0) exit
+
+        !Check if any free atom violates valence-shell charge bounds
+        iworst=0
+        maxviol=btol
+        do u=1,nfree
+            i=freeidx(u)
+            if (qarr(i)<atmqmin(i)-maxviol) then
+                maxviol=atmqmin(i)-qarr(i)
+                iworst=i
+            else if (qarr(i)>atmqmax(i)+maxviol) then
+                maxviol=qarr(i)-atmqmax(i)
+                iworst=i
+            end if
+        end do
+
+        if (iworst>0) then
+            clamped(iworst)=.true.
+            if (qarr(iworst)<atmqmin(iworst)) then
+                qarr(iworst)=atmqmin(iworst)
+                btype(iworst)=-1
+            else
+                qarr(iworst)=atmqmax(iworst)
+                btype(iworst)=1
+            end if
+            cycle
+        end if
+    end if
+
+    !All free atoms satisfy bounds; verify KKT optimality for clamped atoms
+    irel=0
+    maxkkt=1D-7
+    do i=1,natm
+        if (.not.clamped(i)) cycle
+        chii=atmchi(i)+dot_product(Jmat(i,:),qarr(:))
+        if (btype(i)==-1) then
+            !Optimal at lower bound iff chii >= chieq
+            kktviol=chieq-chii
+            if (kktviol>maxkkt) then
+                maxkkt=kktviol
+                irel=i
+            end if
+        else if (btype(i)==1) then
+            !Optimal at upper bound iff chii <= chieq
+            kktviol=chii-chieq
+            if (kktviol>maxkkt) then
+                maxkkt=kktviol
+                irel=i
+            end if
+        end if
+    end do
+
+    if (irel>0.and.ias<maxas-2) then
+        clamped(irel)=.false.
+        btype(irel)=0
+        cycle
+    end if
+
+    exit
+end do
+
+nclamped=count(clamped)
+end subroutine
+
+
+!!---- Test strict positive-definiteness of charge-conserving reduced QEq Hessian and solve if PD
+subroutine qeq_solve_reduced_pd(nf,Jsub,gsub,qtot_sub,is_pd,qsub)
+implicit none
+integer,intent(in) :: nf
+real*8,intent(in) :: Jsub(nf,nf),gsub(nf),qtot_sub
+logical,intent(out) :: is_pd
+real*8,intent(out) :: qsub(nf)
+
+real*8,allocatable :: Hred(:,:),u(:),p(:),w(:),g0(:),y(:)
+real*8 beta,alpha,s,qmean,mindiag
+integer i,j,m,info
+
+is_pd=.false.
+qsub=0D0
+if (nf==1) then
+    is_pd=.true.
+    qsub(1)=qtot_sub
+    return
+end if
+
+m=nf-1
+allocate(Hred(m,m),u(nf),p(nf),w(nf),g0(nf),y(m))
+u=1D0
+u(1)=1D0+sqrt(dble(nf))
+beta=1D0/(dble(nf)+sqrt(dble(nf)))
+p=beta*matmul(Jsub,u)
+alpha=0.5D0*beta*dot_product(u,p)
+w=p-alpha*u
+do j=1,m
+    do i=1,j
+        Hred(i,j)=Jsub(i+1,j+1)-w(i+1)-w(j+1)
+    end do
+end do
+
+call dpotrf('U',m,Hred,m,info)
+if (info/=0) then
+    deallocate(Hred,u,p,w,g0,y)
+    return
+end if
+mindiag=Hred(1,1)
+do i=2,m
+    if (Hred(i,i)<mindiag) mindiag=Hred(i,i)
+end do
+if (mindiag<1D-6) then
+    deallocate(Hred,u,p,w,g0,y)
+    return
+end if
+
+qmean=qtot_sub/dble(nf)
+g0=gsub+qmean*sum(Jsub,dim=2)
+s=beta*dot_product(u,g0)
+do i=1,m
+    y(i)=-(g0(i+1)-s)
+end do
+call dpotrs('U',m,1,Hred,m,y,m,info)
+if (info/=0) then
+    deallocate(Hred,u,p,w,g0,y)
+    return
+end if
+
+is_pd=.true.
+s=beta*sum(y)
+qsub(1)=qmean-s*u(1)
+do i=1,m
+    qsub(i+1)=qmean+y(i)-s
+end do
+deallocate(Hred,u,p,w,g0,y)
+end subroutine
+
+
+!!---- Exact Euclidean projection onto {q : sum(q) = qtot, l <= q <= u}
+!! Note: zin and qout must NOT alias the same actual array
+subroutine qeq_project_box_simplex(natm,zin,l,u,qtot,qout,mu)
+implicit none
+integer,intent(in) :: natm
+real*8,intent(in) :: zin(natm),l(natm),u(natm),qtot
+real*8,intent(out) :: qout(natm),mu
+
+real*8 mulo,muhi,s,munew,qi
+integer i,it,nact
+
+mulo=minval(zin-u)-1D0
+muhi=maxval(zin-l)+1D0
+mu=0.5D0*(mulo+muhi)
+do it=1,100
+    s=0D0
+    nact=0
+    do i=1,natm
+        qi=zin(i)-mu
+        if (qi<=l(i)) then
+            qout(i)=l(i)
+        else if (qi>=u(i)) then
+            qout(i)=u(i)
+        else
+            qout(i)=qi
+            nact=nact+1
+        end if
+        s=s+qout(i)
+    end do
+    if (abs(s-qtot)<=1D-14*max(1D0,abs(qtot))) exit
+    if (s>qtot) then
+        mulo=mu
+    else
+        muhi=mu
+    end if
+    if (muhi-mulo<=1D-14*max(1D0,abs(mu))) exit
+    if (nact>0) then
+        munew=mu+(s-qtot)/dble(nact)
+        if (munew>mulo.and.munew<muhi) then
+            mu=munew
+        else
+            mu=0.5D0*(mulo+muhi)
+        end if
+    else
+        mu=0.5D0*(mulo+muhi)
+    end if
+end do
+end subroutine
+
+
+!!---- Bound- and neutrality-constrained QEq energy minimizer for indefinite or nearly singular Hessians
+subroutine qeq_solve_indef_qp(natm,Jmat,atmchi,l,u,qtot,qarr,chieq,clamped,nclamped)
+implicit none
+integer,intent(in) :: natm
+real*8,intent(in) :: Jmat(natm,natm),atmchi(natm),l(natm),u(natm),qtot
+real*8,intent(out) :: qarr(natm),chieq
+logical,intent(out) :: clamped(natm)
+integer,intent(out) :: nclamped
+
+real*8,parameter :: btol=1D-9
+real*8 q(natm),qproj(natm),qnew(natm),qtmp(natm),g(natm),gnew(natm),d(natm),Jd(natm)
+real*8 z0(natm),svec(natm),yvec(natm)
+real*8 mu,alpha,L_est,gd,dJd,tmax,t,ss,sy,kkt_err,chi_lo,chi_hi,err_i,qfixedsum,tnew
+integer i,j,it,maxit,nfree,nlo,nhi,same_act,freeidx(natm)
+logical is_free(natm),prev_free(natm),sub_pd
+real*8,allocatable :: Jsub(:,:),gsub(:),qsub(:),dq(:)
+
+z0=0D0
+call qeq_project_box_simplex(natm,z0,l,u,qtot,q,mu)
+g=atmchi+matmul(Jmat,q)
+L_est=max(maxval(abs(Jmat)),1D0)
+alpha=1D0/L_est
+prev_free=.false.
+same_act=0
+chieq=0D0
+maxit=max(500,4*natm)
+
+do it=1,maxit
+    nfree=0
+    nlo=0
+    nhi=0
+    chi_lo=-1D99
+    chi_hi=1D99
+    is_free=.false.
+    do i=1,natm
+        if (u(i)-l(i)<=btol) then
+            !Fixed range variable
+        else if (q(i)<=l(i)+btol) then
+            nlo=nlo+1
+            if (g(i)<chi_hi) chi_hi=g(i)
+        else if (q(i)>=u(i)-btol) then
+            nhi=nhi+1
+            if (g(i)>chi_lo) chi_lo=g(i)
+        else
+            is_free(i)=.true.
+            nfree=nfree+1
+            freeidx(nfree)=i
+        end if
+    end do
+    if (nfree>0) then
+        chieq=0D0
+        do i=1,nfree
+            chieq=chieq+g(freeidx(i))
+        end do
+        chieq=chieq/dble(nfree)
+    else if (nlo>0.and.nhi>0) then
+        chieq=0.5D0*(chi_lo+chi_hi)
+    else
+        chieq=sum(g)/dble(natm)
+    end if
+
+    kkt_err=0D0
+    do i=1,natm
+        if (u(i)-l(i)<=btol) cycle
+        if (is_free(i)) then
+            err_i=abs(g(i)-chieq)
+        else if (q(i)<=l(i)+btol) then
+            err_i=max(0D0,chieq-g(i))
+        else
+            err_i=max(0D0,g(i)-chieq)
+        end if
+        if (err_i>kkt_err) kkt_err=err_i
+    end do
+    if (kkt_err<1D-10) exit
+
+    if (all(is_free.eqv.prev_free)) then
+        same_act=same_act+1
+    else
+        same_act=0
+        prev_free=is_free
+    end if
+
+    if (same_act>=2.and.nfree>=2) then
+        allocate(Jsub(nfree,nfree),gsub(nfree),qsub(nfree),dq(nfree))
+        qfixedsum=0D0
+        do i=1,natm
+            if (.not.is_free(i)) qfixedsum=qfixedsum+q(i)
+        end do
+        do i=1,nfree
+            gsub(i)=atmchi(freeidx(i))
+            do j=1,natm
+                if (.not.is_free(j)) gsub(i)=gsub(i)+Jmat(freeidx(i),j)*q(j)
+            end do
+            do j=1,nfree
+                Jsub(i,j)=Jmat(freeidx(i),freeidx(j))
+            end do
+        end do
+        call qeq_solve_reduced_pd(nfree,Jsub,gsub,qtot-qfixedsum,sub_pd,qsub)
+        if (sub_pd) then
+            do i=1,nfree
+                dq(i)=qsub(i)-q(freeidx(i))
+            end do
+            tnew=1D0
+            do i=1,nfree
+                j=freeidx(i)
+                if (dq(i)>1D-15) tnew=min(tnew,(u(j)-q(j))/dq(i))
+                if (dq(i)<-1D-15) tnew=min(tnew,(l(j)-q(j))/dq(i))
+            end do
+            tnew=max(0D0,min(1D0,tnew))
+            if (tnew>1D-12) then
+                do i=1,nfree
+                    j=freeidx(i)
+                    q(j)=min(max(q(j)+tnew*dq(i),l(j)),u(j))
+                end do
+                qtmp=q
+                call qeq_project_box_simplex(natm,qtmp,l,u,qtot,q,mu)
+                g=atmchi+matmul(Jmat,q)
+                same_act=0
+                deallocate(Jsub,gsub,qsub,dq)
+                cycle
+            end if
+        end if
+        deallocate(Jsub,gsub,qsub,dq)
+    end if
+
+    qtmp=q-alpha*g
+    call qeq_project_box_simplex(natm,qtmp,l,u,qtot,qproj,mu)
+    d=qproj-q
+    if (maxval(abs(d))<1D-14) then
+        qtmp=q-g
+        call qeq_project_box_simplex(natm,qtmp,l,u,qtot,qproj,mu)
+        d=qproj-q
+        if (maxval(abs(d))<1D-14) exit
+    end if
+    Jd=matmul(Jmat,d)
+    gd=dot_product(g,d)
+    dJd=dot_product(d,Jd)
+    tmax=1D30
+    do i=1,natm
+        if (d(i)>1D-15) tmax=min(tmax,(u(i)-q(i))/d(i))
+        if (d(i)<-1D-15) tmax=min(tmax,(l(i)-q(i))/d(i))
+    end do
+    tmax=max(1D0,tmax)
+    if (dJd<=1D-14*dot_product(d,d)) then
+        t=tmax
+    else
+        t=min(tmax,-gd/dJd)
+    end if
+    qnew=min(max(q+t*d,l),u)
+    if (mod(it,20)==0.or.abs(t-tmax)<1D-12) then
+        qtmp=qnew
+        call qeq_project_box_simplex(natm,qtmp,l,u,qtot,qnew,mu)
+        gnew=atmchi+matmul(Jmat,qnew)
+    else
+        gnew=g+t*Jd
+    end if
+    svec=qnew-q
+    yvec=gnew-g
+    ss=dot_product(svec,svec)
+    sy=dot_product(svec,yvec)
+    if (sy>1D-14*ss) then
+        alpha=min(max(ss/sy,1D-6),1D4)
+    else
+        alpha=min(max(alpha*2D0,1D0/L_est),1D4)
+    end if
+    q=qnew
+    g=gnew
+end do
+
+call qeq_project_box_simplex(natm,q,l,u,qtot,qarr,mu)
+clamped=.false.
+do i=1,natm
+    if (u(i)-l(i)>btol) then
+        if (qarr(i)<=l(i)+btol.or.qarr(i)>=u(i)-btol) clamped(i)=.true.
+    end if
+end do
+nclamped=count(clamped)
+end subroutine
+
+
+!!---- Exact two-center Coulomb integral J_AB(R) between normalized ns Slater-type orbitals
+!! Computes J_AB(R) = int int |phi_A(r1)|^2 * (1/|r1-r2|) * |phi_B(r2)|^2 dr1 dr2
+!! where phi_A(r) = N_A * r^(nA-1) * exp(-zA * r) is a normalized valence ns STO.
+!! Inputs: nA_in, nB_in (principal quantum numbers >= 1), zA_in, zB_in (Bohr^-1), R (Bohr).
+!! Output: J_AB in Hartree (atomic units).
+!! Uses analytical spherical convolution + peak-centered strictly-positive Kummer 1F1 series
+!! for full 15-16 digit accuracy across all n=1..7, all R >= 0, and equal/unequal exponents.
+real*8 function J_slater_ns(nA_in,zA_in,nB_in,zB_in,R)
+implicit none
+integer,intent(in) :: nA_in,nB_in
+real*8,intent(in) :: zA_in,zB_in,R
+
+real*8,external :: lnfact
+integer nA,nB,p,q,k,j,m,l,l0
+real*8 zA,zB,a,b,ab,aR,bR,t,loga,logb,logab,logR
+real*8 val,s,log_term,sum_vb,term,VB,exp_maR,exp_mbR
+real*8 I_plus,I_out,I_in,sj,log_c,log_pref,log_T0,base,s_rel,tr,wj
+real*8 w(0:30)
+
+!Order so that zA <= zB (hence a <= b and t = (b-a)*R >= 0)
+if (zA_in<=zB_in) then
+    nA=nA_in; zA=zA_in; nB=nB_in; zB=zB_in
+else
+    nA=nB_in; zA=zB_in; nB=nA_in; zB=zA_in
+end if
+
+p=2*nA
+q=2*nB
+a=2D0*zA
+b=2D0*zB
+ab=a+b
+loga=log(a)
+logb=log(b)
+logab=log(ab)
+
+!Short-distance limit R -> 0
+if (R<1D-10) then
+    val=b/dble(q)
+    s=0D0
+    do k=0,p-1
+        log_term=lnfact(q+k-1)-lnfact(k)-lnfact(q)&
+                 +dble(k)*loga+dble(q+1)*logb-dble(q+k)*logab
+        s=s+(dble(p-k)/dble(p))*exp(log_term)
+    end do
+    J_slater_ns=val-s
+    return
+end if
+
+aR=a*R
+!Long-range asymptotic limit (both aR > 80 and bR >= aR > 80: overlap < 1e-19/R for n <= 7)
+if (aR>80D0) then
+    J_slater_ns=1D0/R
+    return
+end if
+
+bR=b*R
+logR=log(R)
+
+!Electrostatic potential of orbital B at distance R: V_B(R)
+if (bR>80D0) then
+    VB=1D0/R
+else
+    sum_vb=0D0
+    term=1D0
+    do k=0,q-1
+        sum_vb=sum_vb+(dble(q-k)/dble(q))*term
+        term=term*bR/dble(k+1)
+    end do
+    VB=(1D0-exp(-bR)*sum_vb)/R
+end if
+
+do j=0,p-1
+    w(j)=dble((p-j)*(p-j+1))/dble(2*p)
+end do
+
+!I_plus = int_0^inf (P_B(r)/r) * G_A(R+r) dr
+exp_maR=exp(-aR)
+I_plus=0D0
+do j=0,p-1
+    sj=0D0
+    do m=0,j
+        log_c=lnfact(q+m-1)-lnfact(q)-lnfact(m)-lnfact(j-m)&
+              +dble(j)*loga+dble(q+1)*logb-dble(q+m)*logab+dble(j-m)*logR
+        sj=sj+exp(log_c)
+    end do
+    I_plus=I_plus+w(j)*sj
+end do
+I_plus=I_plus*exp_maR/a
+
+!I_out = int_R^inf (P_B(r)/r) * G_A(r-R) dr
+I_out=0D0
+if (bR<=80D0) then
+    exp_mbR=exp(-bR)
+    do j=0,p-1
+        sj=0D0
+        do m=0,q-1
+            log_c=lnfact(q-1)-lnfact(m)-lnfact(q-1-m)&
+                  +lnfact(m+j)-lnfact(q)-lnfact(j)&
+                  +dble(j)*loga+dble(q+1)*logb-dble(m+j+1)*logab+dble(q-1-m)*logR
+            sj=sj+exp(log_c)
+        end do
+        I_out=I_out+w(j)*sj
+    end do
+    I_out=I_out*exp_mbR/a
+end if
+
+!I_in = int_0^R (P_B(r)/r) * G_A(R-r) dr via peak-centered strictly-positive Kummer 1F1 series
+t=(b-a)*R
+I_in=0D0
+do j=0,p-1
+    wj=w(j)
+    log_pref=log(wj)-log(a*dble(q))+dble(q+1)*logb+dble(j)*loga&
+             +dble(q+j)*logR-lnfact(j)-aR
+    if (t<1D-14) then
+        I_in=I_in+exp(log_pref+lnfact(j)-lnfact(q+j))
+    else
+        l0=max(0,int(t))
+        log_T0=-t+dble(l0)*log(t)+lnfact(j+l0)-lnfact(q+j+l0)-lnfact(l0)
+        if (log_pref+log_T0>-700D0) then
+            base=exp(log_pref+log_T0)
+            s_rel=1D0
+            !Sum upward from peak l0
+            tr=1D0
+            l=l0
+            do while(.true.)
+                l=l+1
+                tr=tr*dble(j+l)*t/(dble(q+j+l)*dble(l))
+                s_rel=s_rel+tr
+                if (tr<=1D-16*s_rel) exit
+            end do
+            !Sum downward from peak l0
+            tr=1D0
+            l=l0
+            do while(l>0)
+                tr=tr*dble(q+j+l)*dble(l)/(dble(j+l)*t)
+                s_rel=s_rel+tr
+                l=l-1
+                if (tr<=1D-16*s_rel) exit
+            end do
+            I_in=I_in+base*s_rel
+        end if
+    end if
+end do
+
+J_slater_ns=VB-(I_in+I_out-I_plus)/(2D0*R)
+end function

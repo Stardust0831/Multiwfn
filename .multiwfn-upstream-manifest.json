@@ -1,8 +1,9 @@
 {
-  "archive_name": "Multiwfn_2026.11.26_src_Linux.zip",
-  "archive_url": "http://sobereva.com/multiwfn/misc/Multiwfn_2026.11.26_src_Linux.zip",
+  "archive_name": "Multiwfn_2026.11.29_src_Linux.zip",
+  "archive_url": "http://sobereva.com/multiwfn/misc/Multiwfn_2026.11.29_src_Linux.zip",
   "files": [
     "0123dim.f90",
+    "2eint.f90",
     "AdNDP.f90",
     "Bspline.f90",
     "CDA.f90",
@@ -62,7 +63,6 @@
     "noGUI/mouse_rotate_empty.f90",
     "orbcomp.f90",
     "orbloc.f90",
-    "orbloc_new.f90",
     "otherfunc.f90",
     "otherfunc2.f90",
     "otherfunc3.f90",
@@ -78,5 +78,5 @@
     "util.f90",
     "visweak.f90"
   ],
-  "sha256": "3ce53c524864ac20acb1173b9a52d0950c92683cff1ae855086e5cec5053d646"
+  "sha256": "f1cf806bca6b2d655aacc395efc95c35c895b89693c5a54ab75b554cf7472914"
 }

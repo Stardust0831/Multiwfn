@@ -4191,16 +4191,25 @@ end subroutine
 subroutine CObas2CO(ispin)
 use defvar
 implicit real*8 (a-h,o-z)
-integer ispin
+integer ispin,iprog,nmoa,nmob
 real*8 conv5d6d(6,5),conv7f10f(10,7),conv9g15g(15,9),conv11h21h(21,11)
 real*8,allocatable :: CObasa_cart(:,:),CObasb_cart(:,:)
 
-call gensphcartab(1,conv5d6d,conv7f10f,conv9g15g,conv11h21h)
+iprog=1
+if (ifiletype==9) iprog=2 !Molden uses different Cartesian g ordering
+call gensphcartab(iprog,conv5d6d,conv7f10f,conv9g15g,conv11h21h)
 
 nbasis_cart=sum(shtype2nbas(abs(shtype(:))))
-if (ispin==1.or.ispin==3) allocate(CObasa_cart(nbasis_cart,nbasis))
-if (ispin==2.or.ispin==3) allocate(CObasb_cart(nbasis_cart,nbasis))
-CObasa_cart=0
+if (ispin==1.or.ispin==3) then
+    nmoa=size(CObasa,2)
+    allocate(CObasa_cart(nbasis_cart,nmoa))
+    CObasa_cart=0D0
+end if
+if (ispin==2.or.ispin==3) then
+    nmob=size(CObasb,2)
+    allocate(CObasb_cart(nbasis_cart,nmob))
+    CObasb_cart=0D0
+end if
 
 !Map spherical coefficients to Cartesian coefficients
 ipos5D=1
@@ -4243,20 +4252,24 @@ do ish=1,nshell
 	ipos6D=ipos6D+numshbas6D
 end do
 
-do imo=1,nbasis
-    do ibas=1,nbasis_cart
-        if (ispin==1.or.ispin==3) then
+if (ispin==1.or.ispin==3) then
+    do imo=1,nmoa
+        do ibas=1,nbasis_cart
             do iGTF=primstart(ibas),primend(ibas)
                 CO(imo,iGTF)=CObasa_cart(ibas,imo)*primconnorm(iGTF)
             end do
-        end if
-        if (ispin==2.or.ispin==3) then
+        end do
+    end do
+end if
+if (ispin==2.or.ispin==3) then
+    do imo=1,nmob
+        do ibas=1,nbasis_cart
             do iGTF=primstart(ibas),primend(ibas)
                 CO(imo+nbasis,iGTF)=CObasb_cart(ibas,imo)*primconnorm(iGTF)
             end do
-        end if
+        end do
     end do
-end do
+end if
 
 end subroutine
 

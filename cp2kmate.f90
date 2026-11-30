@@ -228,8 +228,19 @@ do while(.true.)
     if (ioutcube==5) write(*,*) "-3 Set exporting cube file, current: Electric field"
     if (ioutcube==6) write(*,"(a,i6,a,i6)") " -3 Set exporting cube file, current: MOs, with NHOMO=",NHOMO,", NLUMO=",NLUMO
     if (ioutcube==7) write(*,*) "-3 Set exporting cube file, current: Electron density + Hartree pot."
-    if (imolden==0) write(*,*) "-2 Toggle exporting .molden file for Multiwfn, current: No"
-    if (imolden==1) write(*,*) "-2 Toggle exporting .molden file for Multiwfn, current: Yes"
+    if (imolden==0) then
+        if (ikpoint1==1.and.ikpoint2==1.and.ikpoint3==1) then
+            write(*,*) "-2 Toggle exporting .molden file for Multiwfn, current: No"
+        else
+            write(*,*) "-2 Toggle exporting .mokp file for Multiwfn, current: No"
+        end if
+    else if (imolden==1) then
+        if (ikpoint1==1.and.ikpoint2==1.and.ikpoint3==1) then
+            write(*,*) "-2 Toggle exporting .molden file for Multiwfn, current: Yes"
+        else
+            write(*,*) "-2 Toggle exporting .mokp file for Multiwfn, current: Yes"
+        end if
+    end if
     if (itask==1) write(*,*) "-1 Choose task, current: Energy"
     if (itask==2) write(*,*) "-1 Choose task, current: Energy + force"
     if (itask==3) write(*,*) "-1 Choose task, current: Optimizing structure"
@@ -2650,15 +2661,22 @@ if (imolden==1.or.ioutSbas==1.or.ioutKSbas==1.or.ioutcube>0.or.iatomcharge>0.or.
         write(ifileid,"(a)") "      &END MO"
     end if
     if (imolden==1) then
-        write(ifileid,"(a)") "      &MO_MOLDEN #Exporting .molden file containing wavefunction information"
-        write(ifileid,"(a)") "        NDIGITS 9 #Output orbital coefficients if absolute value is larger than 1E-9"
-        if (ifPBC==0.or.PBCdir=="NONE") then
-            continue
+        if (ikpoint1==1.and.ikpoint2==1.and.ikpoint3==1) then
+            write(ifileid,"(a)") "      &MO_MOLDEN #Exporting .molden file containing wavefunction information"
+            write(ifileid,"(a)") "        NDIGITS 9 #Output orbital coefficients if absolute value is larger than 1E-9"
+            if (ifPBC==0.or.PBCdir=="NONE") then
+                continue
+            else
+                write(ifileid,"(a)") "        WRITE_CELL T #Write cell information"
+            end if
+            write(ifileid,"(a)") "        WRITE_PSEUDO T #Write number of valence electrons of atoms"
+            write(ifileid,"(a)") "      &END MO_MOLDEN"
         else
-            write(ifileid,"(a)") "        WRITE_CELL T #Write cell information"
+            write(ifileid,"(a)") "      &MO_KP"
+            write(ifileid,"(a)") "        NDIGITS 9"
+            write(ifileid,"(a)") "        UNIT ANGSTROM"
+            write(ifileid,"(a)") "      &END MO_KP"
         end if
-        write(ifileid,"(a)") "        WRITE_PSEUDO T #Write number of valence electrons of atoms"
-        write(ifileid,"(a)") "      &END MO_MOLDEN"
     end if
     if (iDFTplusU==1) then
         write(ifileid,"(a)") "      #Uncomment following lines can print occupation for which +U is applied when PRINT_LEVEL is medium"

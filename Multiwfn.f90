@@ -4,7 +4,7 @@ use util
 use GUI
 use consolecolor
 use mod_2F2, only: set_alpha_level
-!USE fparser
+use eri_mod
 !use libreta
 !use function
 implicit real*8 (a-h,o-z)
@@ -36,7 +36,7 @@ call set_color(C_BRIGHT_MAGENTA)
 write(*,*) "Multiwfn -- A Multifunctional Wavefunction Analyzer"
 call reset_color()
 call set_color(C_GREEN)
-write(*,*) "Version 2026.11.26 (release date is the same as version name)"
+write(*,*) "Version 2026.11.29 (release date is the same as version name)"
 call reset_color()
 write(*,*) "Developer: Tian Lu (Beijing Kein Research Center for Natural Sciences)"
 write(*,*) "Multiwfn official website: http://sobereva.com/multiwfn"
@@ -688,6 +688,7 @@ do while(.true.) !Main loop
             write(*,*) "17 Generate promolecular wavefunction by calculating and combining atomic ones"
             if (allocated(cubmat)) write(*,*) "18 Set box information of grid data as cell information"
             write(*,*) "19 Load grid data from a cube file (current system is not affected)"
+            write(*,*) "87 Calculate Hartree-Fock energy based on native two-electron integral code"
             write(*,*) "88/89 Calculate two-electron integral between for four PGTFs/orbitals"
 		    write(*,*) "90 Calculate nuclear attractive energy between a fragment and an orbital"
 		    write(*,*) "91 Exchange orbital energies and occupations"
@@ -867,6 +868,8 @@ do while(.true.) !Main loop
 				call readcube(c200tmp,0,1)
                 write(*,*)
                 write(*,*) "Grid date has been successfully loaded!"
+            else if (i==87) then
+				call calc_HF_energy
             else if (i==88) then
 				call showGTF_ERI
             else if (i==89) then

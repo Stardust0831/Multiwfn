@@ -555,7 +555,7 @@ mat(2,1)=vy*vx*(1-cosv)+vz*sinv
 mat(2,2)=cosv+vy**2*(1-cosv)
 mat(2,3)=vy*vz*(1-cosv)-vx*sinv
 mat(3,1)=vz*vx*(1-cosv)-vy*sinv
-mat(3,2)=vz*vy*(1-cosv)-vx*sinv
+mat(3,2)=vz*vy*(1-cosv)+vx*sinv
 mat(3,3)=cosv+vz**2*(1-cosv)
 end subroutine
 
@@ -2805,6 +2805,39 @@ end do
 der=(ptval(highpt)-ptval(lowpt))/(ptpos(highpt)-ptpos(lowpt))
 val=ptval(lowpt)+der*(r-ptpos(lowpt))
 end subroutine
+
+
+
+
+!!---- Pure, thread-safe log-factorial ln(k!) accurate to full double precision for all k >= 0
+real*8 function lnfact(k)
+implicit none
+integer,intent(in) :: k
+real*8 x,invx,invx2
+real*8,parameter :: twopi=6.28318530717958647692D0
+real*8,parameter :: tab(0:30)=(/ &
+  0.00000000000000000D+00, 0.00000000000000000D+00, 6.93147180559944953D-01, &
+  1.79175946922805540D+00, 3.17805383034794486D+00, 4.78749174278204670D+00, &
+  6.57925121201010210D+00, 8.52516136106541467D+00, 1.06046029027452491D+01, &
+  1.28018274800814673D+01, 1.51044125730755141D+01, 1.75023078458738865D+01, &
+  1.99872144956618847D+01, 2.25521638531234210D+01, 2.51912211827386834D+01, &
+  2.78992713838408903D+01, 3.06718601060806719D+01, 3.35050734501368908D+01, &
+  3.63954452080330526D+01, 3.93398841871994946D+01, 4.23356164607534851D+01, &
+  4.53801388984769076D+01, 4.84711813518352201D+01, 5.16066755677643769D+01, &
+  5.47847293981123187D+01, 5.80036052229805179D+01, 6.12617017610020085D+01, &
+  6.45575386270063376D+01, 6.78897431371815259D+01, 7.12570389671680005D+01, &
+  7.46582363488301723D+01 /)
+
+if (k<=30) then
+    lnfact=tab(max(0,k))
+else
+    x=dble(k)
+    invx=1D0/x
+    invx2=invx*invx
+    lnfact=x*log(x)-x+0.5D0*log(twopi*x)+invx*(1D0/12D0+invx2*(-1D0/360D0+&
+               invx2*(1D0/1260D0-invx2/1680D0)))
+end if
+end function
 
 
 

@@ -19,8 +19,8 @@ objects = define.o util.o plot.o Bspline.o sym.o libreta.o function.o GUI.o sub.
 DFTxclib.o edflib.o fparser.o fileIO.o spectrum.o DOS.o Multiwfn.o 0123dim.o LSB.o \
 population.o frj.o orbcomp.o bondorder.o topology.o excittrans.o otherfunc.o \
 otherfunc2.o otherfunc3.o O1.o surfana.o procgriddata.o AdNDP.o fuzzy.o CDA.o basin.o \
-orbloc.o visweak.o EDA.o CDFT.o ETS_NOCV.o atmraddens.o NAONBO.o grid.o PBC.o hyper_polar.o deloc_aromat.o cp2kmate.o\
-minpack.o blockhrr_012345.o ean.o hrr_012345.o eanvrr_012345.o boysfunc.o naiveeri.o ryspoly.o 2F2.f90.o
+orbloc.o visweak.o EDA.o CDFT.o ETS_NOCV.o atmraddens.o NAONBO.o grid.o PBC.o hyper_polar.o deloc_aromat.o cp2kmate.o \
+minpack.o blockhrr_012345.o ean.o hrr_012345.o eanvrr_012345.o boysfunc.o naiveeri.o ryspoly.o 2eint.o 2F2.f90.o
 
 objects_noGUI = noGUI/dislin_d_empty.o noGUI/mouse_rotate_empty.o #Dummy subroutines for noGUI version
 
@@ -151,8 +151,11 @@ spectrum.o : spectrum.f90 $(modules)
 DOS.o : DOS.f90 $(modules)
 	$(FC) $(OPT) -c DOS.f90
 
-Multiwfn.o : Multiwfn.f90 $(modules)
+Multiwfn.o : Multiwfn.f90 $(modules) 2eint.o
 	$(FC) $(OPT) -c Multiwfn.f90
+
+2eint.o : 2eint.f90 define.o util.o
+	$(FC) $(OPT) -c 2eint.f90
 
 0123dim.o : 0123dim.f90 $(modules)
 	$(FC) $(OPT) -c 0123dim.f90
