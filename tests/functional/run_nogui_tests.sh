@@ -223,4 +223,28 @@ EOF
   ' "$case_dir/TFI-$model.cub" "$case_dir/TFI_$model.cub"
 done
 
+# The 2026.11.29 source adds eri_mod in 2eint.f90. Exercise its native
+# one-/two-electron energy path against the RHF reference stored in the
+# official H2/def2-TZVP fixture (12 basis functions, s and p shells).
+fixture_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../fixtures" && pwd)"
+(
+  cd "$workdir"
+  printf '1000\n87\nq\n' | "$exe" "$fixture_dir/workflow-h2.fch" -nt 1 -silent > hf-energy.out
+)
+assert_contains "$workdir/hf-energy.out" "Calculating Hartree-Fock energy using native two-electron integral engine"
+awk '
+  function abs(x) { return x<0 ? -x : x }
+  /Total Energy/ { reference=$NF; have_reference=1 }
+  /Tr\(P\*S\) \/ Nelec/ {
+    if (abs($(NF-1)-2)>5e-8 || abs($NF-2)>5e-8) exit 1
+    have_trace=1
+  }
+  /Total HF energy \(E_tot\)/ {
+    energy=$(NF-1)
+    if (tolower(energy) ~ /nan|inf/ || abs(energy-reference)>5e-8) exit 1
+    have_energy=1
+  }
+  END { if (!have_reference || !have_trace || !have_energy) exit 1 }
+' "$fixture_dir/workflow-h2.fch" "$workdir/hf-energy.out"
+
 echo "noGUI functional tests passed"
