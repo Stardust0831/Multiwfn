@@ -104,6 +104,7 @@ set(MULTIWFN_CORE_SOURCES
   noGUI/dislin_mod_empty.f90
   define.f90
   util.f90
+  2eint.f90
   noGUI/dislin_d_empty.f90
   noGUI/mouse_rotate_empty.f90
   Bspline.f90

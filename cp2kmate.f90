@@ -75,10 +75,11 @@ character selectyn,c80tmp*80,c80tmp2*80,c200tmp*200,c2000tmp*2000
 character :: method*22="PBE",PBCdir*4="XYZ ",cellfix*4="NONE"
 character(len=30) :: basname(-10:30)=" "
 integer :: itask=1,idispcorr=0,imolden=0,ioutvibmol=1,ithermostat=0,ibarostat=0,inoSCFinfo=0,iSCCS=0,idipcorr=0,iwfc=0,iHFX=0,iRIHFX=0,imoment=0,ihyperfine=0,ioptmethod=1,iprintlevel=1
-integer :: iTDDFT=0,nstates_TD=3,iTDtriplet=0,isTDA=0,iNTO=0,nADDED_MOS=0,icentering=0,itightopt=0,iraman=0,iSOCTDDFT=0
-integer :: iMDformat=1,nMDsavefreq=1,ioutcube=0,idiagOT=1,imixing=2,ismear=0,iatomcharge=0,ifineXCgrid=0,iouterSCF=1,iDFTplusU=0,NHOMO=0,NLUMO=0
+integer :: iTDDFT=0,nstates_TD=3,iTDtriplet=0,isTDA=0,iNTO=0,nADDED_MOS=0,icentering=0,itightopt=0,iraman=0,iGCSCF=0,iSOCTDDFT=0,iprtPDOS=0
+integer :: iMDformat=1,nMDsavefreq=1,ioutcube=0,idiagOT=1,imixing=2,ismear=0,ismeartype=1,iatomcharge=0,ifineXCgrid=0,iouterSCF=1,iDFTplusU=0,NHOMO=0,NLUMO=0
 integer :: natmcons=0,nthermoatm=0,ikpoint1=1,ikpoint2=1,ikpoint3=1,nrep1=1,nrep2=1,nrep3=1,ikeepcell=0
 integer,allocatable :: atmcons(:),thermoatm(:)
+real*8 :: T_smear=300
 real*8 :: efieldvec(3)=0,vacsizex=5/b2a,vacsizey=5/b2a,vacsizez=5/b2a
 integer :: frag1chg,frag2chg,frag1multi,frag2multi,totalmulti
 integer :: iprestype=1,ioutSbas=0,ioutKSbas=0,ioutorbene=0,istate_force=1,idiaglib=1,iGAPW=0,iLSSCF=0,iLRIGPW=0,iPSOLVER=1,niter_evGW=1,niter_scGW0=1,istructfile=0
@@ -227,8 +228,19 @@ do while(.true.)
     if (ioutcube==5) write(*,*) "-3 Set exporting cube file, current: Electric field"
     if (ioutcube==6) write(*,"(a,i6,a,i6)") " -3 Set exporting cube file, current: MOs, with NHOMO=",NHOMO,", NLUMO=",NLUMO
     if (ioutcube==7) write(*,*) "-3 Set exporting cube file, current: Electron density + Hartree pot."
-    if (imolden==0) write(*,*) "-2 Toggle exporting .molden file for Multiwfn, current: No"
-    if (imolden==1) write(*,*) "-2 Toggle exporting .molden file for Multiwfn, current: Yes"
+    if (imolden==0) then
+        if (ikpoint1==1.and.ikpoint2==1.and.ikpoint3==1) then
+            write(*,*) "-2 Toggle exporting .molden file for Multiwfn, current: No"
+        else
+            write(*,*) "-2 Toggle exporting .mokp file for Multiwfn, current: No"
+        end if
+    else if (imolden==1) then
+        if (ikpoint1==1.and.ikpoint2==1.and.ikpoint3==1) then
+            write(*,*) "-2 Toggle exporting .molden file for Multiwfn, current: Yes"
+        else
+            write(*,*) "-2 Toggle exporting .mokp file for Multiwfn, current: Yes"
+        end if
+    end if
     if (itask==1) write(*,*) "-1 Choose task, current: Energy"
     if (itask==2) write(*,*) "-1 Choose task, current: Energy + force"
     if (itask==3) write(*,*) "-1 Choose task, current: Optimizing structure"
@@ -273,17 +285,26 @@ do while(.true.)
                     if (imixing==1) write(*,*) " 5 Set density matrix mixing, current: Direct mixing + DIIS"
                     if (imixing==2) write(*,*) " 5 Set density matrix mixing, current: Broyden mixing"
                     if (imixing==3) write(*,*) " 5 Set density matrix mixing, current: Pulay mixing"
+                    if (imixing==4) write(*,*) " 5 Set density matrix mixing, current: New Pulay mixing"
                 end if
-                if (ismear==0) write(*,*) " 6 Toggle smearing electron occupation, current: No"
-                if (ismear==1) write(*,*) " 6 Toggle smearing electron occupation, current: Yes"
+                if (ismear==0) then
+                    write(*,*) " 6 Toggle smearing electron occupation, current: No"
+                else if (ismear==1) then
+                    write(*,*) " 6 Toggle smearing electron occupation, current: Yes"
+                    if (ismeartype==1) write(*,"(a,f7.1,' K')") " 66 Set smearing method, current: Fermi-Dirac, T:",T_smear
+                    if (ismeartype==2) write(*,"(a,f7.1,' K')") " 66 Set smearing method, current: Gaussian, T:",T_smear
+                    if (ismeartype==3) write(*,"(a,f7.1,' K')") " 66 Set smearing method, current: Methfessel-Paxton, T:",T_smear
+                    if (ismeartype==4) write(*,"(a,f7.1,' K')") " 66 Set smearing method, current: Marzari-Vanderbilt cold smearing, T:",T_smear
+                end if
             else if (idiagOT==2) then
                 write(*,*) " 4 Switching between diagonalization and OT, current: OT"
                 if (iouterSCF==0) write(*,*) " 5 Toggle using outer SCF process, current: No"
                 if (iouterSCF==1) write(*,*) " 5 Toggle using outer SCF process, current: Yes"
             end if
         end if
-        if (iSCCS==0) write(*,*) " 7 Toggle using self-consistent continuum solvation (SCCS), current: No"
-        if (iSCCS==1) write(*,*) " 7 Toggle using self-consistent continuum solvation (SCCS), current: Yes"
+        if (iSCCS==0) write(*,*) " 7 Choose self-consistent continuum solvation (SCCS), current: No"
+        if (iSCCS==1) write(*,*) " 7 Choose self-consistent continuum solvation (SCCS), current: Andreussi"
+        if (iSCCS==2) write(*,*) " 7 Choose self-consistent continuum solvation (SCCS), current: Solvent aware"
         if (PBCdir/="NONE") then
             if (ikpoint1==1.and.ikpoint2==1.and.ikpoint3==1) then
                 write(*,*) " 8 Set k-points, current: GAMMA only"
@@ -469,6 +490,10 @@ do while(.true.)
                 if (idipcorr==2) write(*,*) "23 Set surface dipole correction, current: Y direction"
                 if (idipcorr==3) write(*,*) "23 Set surface dipole correction, current: Z direction"
             end if
+            if (iprtPDOS==1) write(*,*) "24 Toggle output PDOS curve files, current: Yes"
+            if (iprtPDOS==0) write(*,*) "24 Toggle output PDOS curve files, current: No"
+            if (iGCSCF==0) write(*,*) "25 Toggle performing grand canonical SCF (GCSCF), current: No"
+            if (iGCSCF==1) write(*,*) "25 Toggle performing grand canonical SCF (GCSCF), current: Yes"
             if (istructfile==1) write(*,*) "30 Toggle giving path of geometry file instead of &COORD, current: Yes"
             if (istructfile==0) write(*,*) "30 Toggle giving path of geometry file instead of &COORD, current: No"
             read(*,*) isel2
@@ -733,6 +758,30 @@ do while(.true.)
                 write(*,*) "2 Use surface dipole correction in Y direction"
                 write(*,*) "3 Use surface dipole correction in Z direction"
                 read(*,*) idipcorr
+            else if (isel2==24) then
+                if (iprtPDOS==1) then
+                    iprtPDOS=0
+                else
+                    iprtPDOS=1
+                end if
+            else if (isel2==25) then !GC-SCF
+                if (iGCSCF==1) then
+                    iGCSCF=0
+                else
+                    iGCSCF=1
+                    ismear=1
+                    ismeartype=1
+                    idiagOT=1
+                    imixing=4
+                    icentering=1
+                    iSCCS=2
+                    T_smear=300
+                    PBCdir="XYZ "
+                    write(*,"(a)") " Enabled GCSCF, and set to diagonlization with new Pulay mixing, Fermi-Dirac smearing at 300 K, centering system"
+                    nADDED_MOS=nint(ncenter/2D0) !This is usually sufficient for 300 K smearing
+                    if (nADDED_MOS<30) nADDED_MOS=30
+                    write(*,"(a,i5,a)") " Note: The number of virtual orbitals to solve has been changed to",nADDED_MOS,", please properly adjust it when needed"
+                end if
             else if (isel2==30) then
                 if (istructfile==1) then
                     istructfile=0
@@ -1113,6 +1162,8 @@ do while(.true.)
             write(*,*) "1 Direct mixing with DIIS (default, usually poor)"
             write(*,*) "2 Broyden mixing"
             write(*,*) "3 Pulay mixing"
+            write(*,*) "4 New Pulay mixing (better than Pulay mixing)"
+            write(*,*) "5 Kerker mixing"
             read(*,*) imixing
         else if (idiagOT==2) then
             if (iouterSCF==0) then
@@ -1126,19 +1177,31 @@ do while(.true.)
             ismear=1
             nADDED_MOS=nint(ncenter/2D0) !This is usually sufficient for 300 K smearing
             if (nADDED_MOS<30) nADDED_MOS=30
-            write(*,"(a,i5,a)") " Note: The number of virtual orbitals to solve has been changed to",nADDED_MOS,", please properly adjust if need"
+            write(*,"(a,i5,a)") " Note: The number of virtual orbitals to solve has been changed to",nADDED_MOS,", please properly adjust it when needed"
         else
             ismear=0
             nADDED_MOS=0
             write(*,"(a)") " Note: The number of virtual orbitals to solve has been changed to 0"
         end if
+    else if (isel==66) then
+        write(*,*) "Choose type of smearing function:"
+        write(*,*) "1 Fermi-Dirac"
+        write(*,*) "2 Gaussian"
+        write(*,*) "3 Methfessel-Paxton"
+        write(*,*) "4 Marzari-Vanderbilt cold smearing"
+        read(*,*) ismeartype
+        write(*,*) "Input smearing temperature in K, e.g. 350"
+        read(*,*) T_smear
     else if (isel==7) then
-        if (iSCCS==0) then
-            iSCCS=1
-            write(*,"(a)") " Note: In the generated input file, the SCCS parameters correspond to water case given in &
-            J. Chem. Phys., 150, 041710 (2019), please manually modify according to actual situation"
-        else
-            iSCCS=0
+        write(*,*) "Choose SCCS implicit solvation model:"
+        write(*,*) "0 No (Vacuum)"
+        write(*,*) "1 Smoothing function proposed by Andreussi et al."
+        write(*,"(a)") " 2 Smoothing function of the solvent aware algorithm (better than 1, but only 3D periodic condition is supported)"
+        read(*,*) iSCCS
+        if (iSCCS/=0) then
+            write(*,"(a)") " Note: In the generated input file, RHO_MIN and RHO_MAX correspond to water case given in &
+            J. Chem. Phys., 150, 041710 (2019), you may modify them according to actual situation"
+            if (iSCCS==2) write(*,"(a)") " Note: In the generated input file, R_SOLV and F0 correspond to recommended values for water in Comput. Phys. Commun., 311, 109563 (2025)"
         end if
     else if (isel==8) then
         write(*,*) "Input number of k-points of MONKHORST-PACK in three directions, e.g. 8,6,2"
@@ -1581,7 +1644,7 @@ if (method(1:3)/="GFN".and.method/="PM6".and.method/="SCC-DFTB".and.method/="FIS
                     write(ifileid,"(a)") "        L 3 #Quantum number of angular momentum the atomic orbitals to +U. 0=s, 1=p, 2=d, 3=f"
                     write(ifileid,"(a)") "        U_MINUS_J [eV] 2.0 #Effective on-site Coulomb interaction parameter U(eff) = U - J"
                     write(ifileid,"(a)") "      &END DFT_PLUS_U"
-                else if ((ie>=21.and.ie<=28).or.(ie>=39.and.ie<=46).or.(ie>=71.and.ie<=78)) then !d elements
+                else if ((ie>=21.and.ie<=30).or.(ie>=39.and.ie<=48).or.(ie>=71.and.ie<=80)) then !d elements
                     write(ifileid,"(a)") "      &DFT_PLUS_U"
                     write(ifileid,"(a)") "        L 2 #Quantum number of angular momentum the atomic orbitals to +U. 0=s, 1=p, 2=d, 3=f"
                     write(ifileid,"(a)") "        U_MINUS_J [eV] 2.0 #Effective on-site Coulomb interaction parameter U(eff) = U - J"
@@ -1802,15 +1865,9 @@ else
         write(ifileid,"(a)") "      EPS_PGF_ORB 1E-7 #If warning ""Kohn Sham matrix not 100% occupied"" occurs and meantime calculation is obviously problematic, decrease it"
     end if
 end if
-if (ikpoint1==1.and.ikpoint2==1.and.ikpoint3==1) then !Gamma
-    if (itask==6) then !Explicitly add these, allowing users to adapt
-        write(ifileid,"(a)") "      EXTRAPOLATION ASPC #Extrapolation for wavefunction during e.g. MD. ASPC is default, PS can also be used"
-        write(ifileid,"(a)") "      EXTRAPOLATION_ORDER 3 #Order for PS or ASPC extrapolation. 3 is default"
-    end if
-else !k-point case, wavefunction extrapolation cannot be uesd, so add a line so that users can uncomment it to use previous density matrix
-    if (itask==3.or.itask==4.or.itask==5.or.itask==6.or.itask==7.or.itask==8) then !Tasks involving geometry change
-        write(ifileid,"(a)") "#     EXTRAPOLATION USE_PREV_P #Use converged density matrix of last geometry as initial guess"
-    end if
+if (itask==3.or.itask==4.or.itask==5.or.itask==6.or.itask==7.or.itask==8) then !Tasks involving geometry change, allowing users to adapt
+    write(ifileid,"(a)") "      EXTRAPOLATION ASPC #Extrapolation method of wavefunction during geometry change. ASPC is default, GEXT_PROJ, PS, etc. can also be used"
+    write(ifileid,"(a)") "      EXTRAPOLATION_ORDER 3 #Order of ASPC, GEXT_PROJ, and PS extrapolations. 3 is default"
 end if
 if (method=="GFN1-xTB") then
     write(ifileid,"(a)") "      METHOD xTB"
@@ -1819,13 +1876,6 @@ if (method=="GFN1-xTB") then
     write(ifileid,"(a)") "        CHECK_ATOMIC_CHARGES F #xTB calculation often crashes without setting this to false"
     write(ifileid,"(a)") "      &END xTB"
 else if (method=="GFN2-xTB") then
-    !Suitable for <=2026.1
-    !write(ifileid,"(a)") "      METHOD xTB"
-    !write(ifileid,"(a)") "      &xTB"
-    !write(ifileid,"(a)") "        &TBLITE"
-    !write(ifileid,"(a)") "          METHOD GFN2"
-    !write(ifileid,"(a)") "        &END TBLITE"
-    !write(ifileid,"(a)") "      &END xTB"
     write(ifileid,"(a)") "      METHOD xTB"
     write(ifileid,"(a)") "      &xTB"
     write(ifileid,"(a)") "        GFN_TYPE TBLITE"
@@ -2186,28 +2236,33 @@ if (iHFX==1) then !HFX potential
     end if
     if (iRIHFX==0) write(ifileid,"(a)") "          SCREEN_ON_INITIAL_P T #Screening ERI based on initial density matrix, need to provide wavefunction restart file"
     write(ifileid,"(a)") "        &END SCREENING"
-    if (index(method,"HSE")/=0) then
+    if (PBCdir/="NONE") then !PBC system needs Coulomb truncation for common hybrid functionals. By default the Coulomb interaction is not truncated
         write(ifileid,"(a)") "        &INTERACTION_POTENTIAL"
-        write(ifileid,"(a)") "          POTENTIAL_TYPE SHORTRANGE"
-        write(ifileid,"(a)") "          OMEGA 0.11"
-        write(ifileid,"(a)") "        &END INTERACTION_POTENTIAL"
-    else
-        if (PBCdir/="NONE") then !PBC system needs Coulomb truncation for common hybrid functionals. By default the Coulomb interaction is not truncated
-            write(ifileid,"(a)") "        &INTERACTION_POTENTIAL"
+        if (index(method,"HSE")/=0) then
+            write(ifileid,"(a)") "          POTENTIAL_TYPE SHORTRANGE"
+            write(ifileid,"(a)") "          OMEGA 0.11"
+        else
             write(ifileid,"(a)") "          POTENTIAL_TYPE TRUNCATED"
-            if (ikpoint1==1.and.ikpoint2==1.and.ikpoint3==1) then !Gamma point
-                if (trunc_rad>6) then !If half of shortest box length is larger than 6 Angstrom, simply use 6, this is usually adequate
-                    write(ifileid,"(a,f8.4)") "          CUTOFF_RADIUS 6.0 #Cutoff radius (Angstrom) for truncated 1/r Coulomb operator"
-                else
-                    write(ifileid,"(a,f8.4,a)") "          CUTOFF_RADIUS",trunc_rad," #Cutoff radius (Angstrom) for truncated 1/r Coulomb operator"
-                end if
-            else !RI-HFXk case
-                if (trunc_rad_kp>6) then !If half of shortest box length is larger than 6 Angstrom, simply use 6, this is usually adequate
-                    write(ifileid,"(a,f8.4)") "          CUTOFF_RADIUS 6.0 #Cutoff radius (Angstrom) for truncated 1/r Coulomb operator"
-                else
-                    write(ifileid,"(a,f8.4,a)") "          CUTOFF_RADIUS",trunc_rad_kp," #Cutoff radius (Angstrom) for truncated 1/r Coulomb operator"
-                end if
+        end if
+        if (ikpoint1==1.and.ikpoint2==1.and.ikpoint3==1) then !Gamma point
+            if (trunc_rad>6) then !If half of shortest box length is larger than 6 Angstrom, simply use 6, which is usually adequate
+                write(ifileid,"(a,f8.4)") "          CUTOFF_RADIUS 6.0 #Cutoff radius (Angstrom) for 1/r Coulomb operator"
+            else
+                write(ifileid,"(a,f8.4,a)") "          CUTOFF_RADIUS",trunc_rad," #Cutoff radius (Angstrom) for 1/r Coulomb operator"
             end if
+        else !RI-HFXk case
+            if (trunc_rad_kp>6) then !If half of shortest box length is larger than 6 Angstrom, simply use 6, this is usually adequate
+                write(ifileid,"(a,f8.4)") "          CUTOFF_RADIUS 6.0 #Cutoff radius (Angstrom) for 1/r Coulomb operator"
+            else
+                write(ifileid,"(a,f8.4,a)") "          CUTOFF_RADIUS",trunc_rad_kp," #Cutoff radius (Angstrom) for 1/r Coulomb operator"
+            end if
+        end if
+        write(ifileid,"(a)") "        &END INTERACTION_POTENTIAL"
+    else !For nonperiodic case, by default full Coulomb operator is used, only HSE06 needs to be defined
+        if (index(method,"HSE")/=0) then
+            write(ifileid,"(a)") "        &INTERACTION_POTENTIAL"
+            write(ifileid,"(a)") "          POTENTIAL_TYPE SHORTRANGE"
+            write(ifileid,"(a)") "          OMEGA 0.11"
             write(ifileid,"(a)") "        &END INTERACTION_POTENTIAL"
         end if
     end if
@@ -2234,6 +2289,10 @@ if (iHFX==1) then !HFX potential
         write(ifileid,"(a)") "          KP_USE_DELTA_P T #Using incremental Fock, set to F if SCF is difficult to converge"
         write(ifileid,"(a)") "          EPS_PGF_ORB 1E-5 #Set precision of integral tensors, the default 1E-5 is usually fine enough"
         !write(ifileid,"(a)") "          MEMORY_CUT 3 #Memory reduction factor. Larger saves more memory but more time-consuming"
+        write(ifileid,"(a)") "          &PRINT"
+        write(ifileid,"(a)") "            KP_RI_MEMORY_ESTIMATE T #Show rough upper amount of memory per MPI rank before SCF"
+        write(ifileid,"(a)") "            KP_RI_PROGRESS_BAR T #Monitor progress of SCF iteration"
+        write(ifileid,"(a)") "          &END PRINT"
         write(ifileid,"(a)") "        &END RI"
         write(ifileid,"(a)") "      &END HF"
     end if
@@ -2455,7 +2514,7 @@ else !&SCF
         else
             write(ifileid,"(a)") "#     SCF_GUESS RESTART #Use wavefunction from WFN_RESTART_FILE_NAME file as initial guess"
         end if
-        write(ifileid,"(a)") "#     IGNORE_CONVERGENCE_FAILURE #Continue calculation even if SCF not converged, works for version >= 2024.1"
+        write(ifileid,"(a)") "#     IGNORE_CONVERGENCE_FAILURE #Continue calculation even if SCF not converged"
         if (idiagOT==1) then
             write(ifileid,"(a)") "      &DIAGONALIZATION"
             write(ifileid,"(a)") "        ALGORITHM STANDARD #Algorithm for diagonalization"
@@ -2506,20 +2565,35 @@ else !&SCF
                     write(ifileid,"(a)") "        ALPHA 0.4 #Default. Mixing 40% of new density matrix with the old one"
                 end if
             else if (imixing==2) then
-                write(ifileid,"(a)") "        METHOD BROYDEN_MIXING #PULAY_MIXING is also a good alternative"
+                write(ifileid,"(a)") "        METHOD BROYDEN_MIXING"
                 write(ifileid,"(a)") "        ALPHA 0.4 #Default. Mixing 40% of new density matrix with the old one"
                 write(ifileid,"(a)") "        NBROYDEN 8 #Default is 4. Number of previous steps stored for the actual mixing scheme" !Equivalent to NBUFFER
             else if (imixing==3) then
-                write(ifileid,"(a)") "        METHOD PULAY_MIXING #BROYDEN_MIXING is also a good alternative"
+                write(ifileid,"(a)") "        METHOD PULAY_MIXING"
                 write(ifileid,"(a)") "        NPULAY 8 #Default is 4. Number of previous steps stored for the actual mixing scheme" !Equivalent to NBUFFER
+            else if (imixing==4) then
+                write(ifileid,"(a)") "        METHOD NEW_PULAY_MIXING"
+                write(ifileid,"(a)") "        NPULAY 8 #Default is 4. Number of previous steps stored for the actual mixing scheme" !Equivalent to NBUFFER
+                write(ifileid,"(a)") "        QK 3.0 # in Bohr^-1. Control parameter in the denominator of the Kerker preconditioner"
+                write(ifileid,"(a)") "        QKAPPA 0.25 # in Bohr^-1. Control parameter in the numerator and the denominator of the Pulay metric and the Kerker preconditioner"
+                write(ifileid,"(a)") "        QM 0.75 # in Bohr^-1. Control parameter in the numerator of the Pulay metric"
+            else if (imixing==5) then
+                write(ifileid,"(a)") "        METHOD KERKER_MIXING"
             end if
             write(ifileid,"(a)") "      &END MIXING"
         end if
         !--- &SCF \ &SMEAR
         if (ismear==1) then
             write(ifileid,"(a)") "      &SMEAR"
-            write(ifileid,"(a)") "        METHOD FERMI_DIRAC" !Can also be ENERGY_WINDOW, LIST
-            write(ifileid,"(a)") "        ELECTRONIC_TEMPERATURE 300 #Electronic temperature of Fermi-Dirac smearing in K"
+            if (ismeartype==1) write(ifileid,"(a)") "        METHOD FERMI_DIRAC"
+            if (ismeartype==2) write(ifileid,"(a)") "        METHOD GAUSSIAN"
+            if (ismeartype==3) write(ifileid,"(a)") "        METHOD METHFESSEL_PAXTON"
+            if (ismeartype==4) write(ifileid,"(a)") "        METHOD MARZARI_VANDERBILT"
+            if (ismeartype==1) then
+                write(ifileid,"(a,f8.1,a)") "        ELECTRONIC_TEMPERATURE",T_smear," #Electronic temperature of Fermi-Dirac smearing in K"
+            else
+                write(ifileid,"(a,f8.4,a)") "        SIGMA [eV]",T_smear*8.6173D-5," #Smearing width sigma"
+            end if
             write(ifileid,"(a)") "      &END SMEAR"
         end if
         if (nADDED_MOS/=0) then
@@ -2529,6 +2603,13 @@ else !&SCF
                 write(ifileid,"(a,i6,a)") "      ADDED_MOS",nADDED_MOS," #Number of virtual MOs to solve"
             end if
         end if
+    end if
+    !--- &SCF \ &GCE
+    if (iGCSCF==1) then
+        write(ifileid,"(a)") "      &GCE #Grand canonical SCF"
+        write(ifileid,"(a)") "        MIXING_COEF 0.3 #Proportion of target work function mixed with the work function of previous SCF"
+        write(ifileid,"(a)") "        TARGET_WORKFUNCTION [eV] 4.5 #Target work function"
+        write(ifileid,"(a)") "      &END GCE"
     end if
     !--- &SCF \ &PRINT
     write(ifileid,"(a)") "      &PRINT"
@@ -2552,7 +2633,7 @@ else !&SCF
 end if
 
 !--- &PRINT of DFT level, FORCE_EVAL/DFT/PRINT
-if (imolden==1.or.ioutSbas==1.or.ioutKSbas==1.or.ioutcube>0.or.iatomcharge>0.or.itask==5.or.imoment==1.or.ihyperfine==1.or.ioutorbene==1.or.iSCCS==1.or.iDFTplusU==1) then
+if (imolden==1.or.ioutSbas==1.or.ioutKSbas==1.or.ioutcube>0.or.iatomcharge>0.or.itask==5.or.imoment==1.or.ihyperfine==1.or.ioutorbene==1.or.iSCCS/=0.or.iDFTplusU==1.or.iprtPDOS==1) then
     write(ifileid,"(a)") "    &PRINT"
     if (ioutSbas==1) then
         write(ifileid,"(a)") "      &S_CSR_WRITE #Exporting .csr file containing overlap matrix"
@@ -2580,15 +2661,22 @@ if (imolden==1.or.ioutSbas==1.or.ioutKSbas==1.or.ioutcube>0.or.iatomcharge>0.or.
         write(ifileid,"(a)") "      &END MO"
     end if
     if (imolden==1) then
-        write(ifileid,"(a)") "      &MO_MOLDEN #Exporting .molden file containing wavefunction information"
-        write(ifileid,"(a)") "        NDIGITS 9 #Output orbital coefficients if absolute value is larger than 1E-9"
-        if (ifPBC==0.or.PBCdir=="NONE") then
-            continue
+        if (ikpoint1==1.and.ikpoint2==1.and.ikpoint3==1) then
+            write(ifileid,"(a)") "      &MO_MOLDEN #Exporting .molden file containing wavefunction information"
+            write(ifileid,"(a)") "        NDIGITS 9 #Output orbital coefficients if absolute value is larger than 1E-9"
+            if (ifPBC==0.or.PBCdir=="NONE") then
+                continue
+            else
+                write(ifileid,"(a)") "        WRITE_CELL T #Write cell information"
+            end if
+            write(ifileid,"(a)") "        WRITE_PSEUDO T #Write number of valence electrons of atoms"
+            write(ifileid,"(a)") "      &END MO_MOLDEN"
         else
-            write(ifileid,"(a)") "        WRITE_CELL T #Write cell information"
+            write(ifileid,"(a)") "      &MO_KP"
+            write(ifileid,"(a)") "        NDIGITS 9"
+            write(ifileid,"(a)") "        UNIT ANGSTROM"
+            write(ifileid,"(a)") "      &END MO_KP"
         end if
-        write(ifileid,"(a)") "        WRITE_PSEUDO T #Write number of valence electrons of atoms"
-        write(ifileid,"(a)") "      &END MO_MOLDEN"
     end if
     if (iDFTplusU==1) then
         write(ifileid,"(a)") "      #Uncomment following lines can print occupation for which +U is applied when PRINT_LEVEL is medium"
@@ -2674,19 +2762,19 @@ if (imolden==1.or.ioutSbas==1.or.ioutKSbas==1.or.ioutcube>0.or.iatomcharge>0.or.
         end if
         write(ifileid,"(a)") "      &END MOMENTS"
     end if
-    if (iSCCS==1) then
+    if (iSCCS/=0) then
         write(ifileid,"(a)") "      @IF 1 #Printing SCCS information in each SCF iteration" !When print level is medium, will also print SCCS iteration information
         write(ifileid,"(a)") "      &SCCS"
         write(ifileid,"(a)") "        &EACH"
         write(ifileid,"(a)") "          QS_SCF 1"
         write(ifileid,"(a)") "        &END EACH"
-        write(ifileid,"(a)") "        &POLARISATION_CHARGE_DENSITY"
+        write(ifileid,"(a)") "        &POLARISATION_CHARGE_DENSITY #Output cube file of polarization charge density"
         write(ifileid,"(a)") "          &EACH"
         write(ifileid,"(a)") "            QS_SCF 0"
         write(ifileid,"(a)") "          &END EACH"
         write(ifileid,"(a)") "          STRIDE 2"
         write(ifileid,"(a)") "        &END POLARISATION_CHARGE_DENSITY"
-        write(ifileid,"(a)") "        &DIELECTRIC_FUNCTION"
+        write(ifileid,"(a)") "        &DIELECTRIC_FUNCTION #Output cube file of dielectric function"
         write(ifileid,"(a)") "          &EACH"
         write(ifileid,"(a)") "            QS_SCF 0"
         write(ifileid,"(a)") "          &END EACH"
@@ -2695,22 +2783,53 @@ if (imolden==1.or.ioutSbas==1.or.ioutKSbas==1.or.ioutcube>0.or.iatomcharge>0.or.
         write(ifileid,"(a)") "      &END SCCS"
         write(ifileid,"(a)") "      @ENDIF"
     end if
+    if (iprtPDOS==1) then
+        write(ifileid,"(a)") "      &DOS"
+        write(ifileid,"(a)") "        NLUMO 20 #Number of unoccupied orbitals to include in (P)DOS"
+        write(ifileid,"(a)") "        DELTA_E 0.0005 #Grid spacing of broadended curve (Hartree)"
+        write(ifileid,"(a)") "        &CURVE #Output (P)DOS curve files"
+        write(ifileid,"(a)") "          ENERGY_UNIT eV #Unit of the (P)DOS energy axis"
+        write(ifileid,"(a)") "          ENERGY_ZERO AUTO #Reference energy of (P)DOS, can be explicitly set as ABSOLUTE, FERMI, HOCO"
+        write(ifileid,"(a)") "          &BROADEN"
+        write(ifileid,"(a)") "            WIDTH [eV] 0.1 #FWHM of broadened peak"
+        write(ifileid,"(a)") "          &END BROADEN"
+        write(ifileid,"(a)") "        &END CURVE"
+        write(ifileid,"(a)") "        &PDOS"
+        write(ifileid,"(a)") "          COMPONENTS T #Decompose DOS as contributions from individual angular moments"
+        write(ifileid,"(a)") "        &END PDOS"
+        write(ifileid,"(a)") "      &END DOS"
+    end if
     write(ifileid,"(a)") "    &END PRINT"
 end if
-if (iSCCS==1) then
+if (iSCCS/=0) then
     write(ifileid,"(a)") "    &SCCS"
     write(ifileid,"(a)") "      ALPHA [mN/m] 57.2"
     write(ifileid,"(a)") "      BETA [GPa] -0.5"
     write(ifileid,"(a)") "      GAMMA [mN/m] 0.0"
     write(ifileid,"(a)") "      DIELECTRIC_CONSTANT 78.36"
     write(ifileid,"(a)") "      EPS_SCF 0.2 #SCCS is activated only if SCF iteration is converged to this threshold"
-    write(ifileid,"(a)") "      EPS_SCCS 1E-6 #Requested accuracy for convergence of polarization charge density iteration"
+    if (iGCSCF==0) then
+        write(ifileid,"(a)") "      EPS_SCCS 1E-6 #Requested accuracy for convergence of polarization charge density iteration"
+    else !Tighter, otherwise GCSCF can hardly converge
+        write(ifileid,"(a)") "      EPS_SCCS 1E-8 #Requested accuracy for convergence of polarization charge density iteration"
+    end if
     write(ifileid,"(a)") "      MAX_ITER 150 #Maximum number of polarization charge density iterations"
     write(ifileid,"(a)") "      DERIVATIVE_METHOD CD5 #Method for calculation of numerical derivatives. Can be FFT, CD3, CD5, CD7"
-    write(ifileid,"(a)") "      &ANDREUSSI"
-    write(ifileid,"(a)") "        RHO_MIN 0.0001841"
-    write(ifileid,"(a)") "        RHO_MAX 0.0013604"
-    write(ifileid,"(a)") "      &END ANDREUSSI"
+    if (iSCCS==1) then
+        write(ifileid,"(a)") "      METHOD ANDREUSSI"
+        write(ifileid,"(a)") "      &ANDREUSSI"
+        write(ifileid,"(a)") "        RHO_MIN 0.0001841"
+        write(ifileid,"(a)") "        RHO_MAX 0.0013604"
+        write(ifileid,"(a)") "      &END ANDREUSSI"
+    else if (iSCCS==2) then
+        write(ifileid,"(a)") "      METHOD SAA_ANDREUSSI"
+        write(ifileid,"(a)") "      &SAA_ANDREUSSI"
+        write(ifileid,"(a)") "        RHO_MIN 0.0001841"
+        write(ifileid,"(a)") "        RHO_MAX 0.0013604"
+        write(ifileid,"(a)") "        R_SOLV 2.6"
+        write(ifileid,"(a)") "        F0 0.65"
+        write(ifileid,"(a)") "      &END SAA_ANDREUSSI"
+    end if
     write(ifileid,"(a)") "    &END SCCS"
 end if
 if (idipcorr>0) then
@@ -2786,8 +2905,17 @@ if (itask==15) then !XAS
         write(ifileid,"(a)") "      &GW2X #Enable GW2X correction"
         write(ifileid,"(a)") "      &END GW2X"
     end if
-    write(ifileid,"(a)") "    &END XAS_TDP"
 end if
+
+if (iGCSCF==1) then !Set planar counter charge for GCSCF
+    write(ifileid,"(a)") "    &PLANAR_COUNTER_CHARGE #Parameters of planar counter charge density with Gaussian distribution"
+    tmpval=(cellv3(3)/2)*b2a - (maxval(a%z)-minval(a%z))/2*b2a - 5
+    write(ifileid,"(a,f6.1,a)") "      DIST_EDGE ",tmpval," #Distance (Angstrom) between center of the Gaussian and the cell boundary"
+    write(ifileid,"(a)") "      GAU_C 0.2 #Spread (Angstrom) of the Gaussian distribution"
+    write(ifileid,"(a)") "      PARALLEL_PLANE XY #Plane that the counter charge density is parallel to"
+    write(ifileid,"(a)") "    &END PLANAR_COUNTER_CHARGE"
+end if
+
 write(ifileid,"(a)") "  &END DFT"
 
 end if !END distinguishing FIST and DFT
@@ -3242,7 +3370,8 @@ if (itask==3.or.itask==4.or.itask==5.or.itask==6.or.itask==7.or.itask==8.or.itas
         write(ifileid,"(a)") "      &END DIIS"
         write(ifileid,"(a)") "    &END OPTIMIZE_BAND"
         write(ifileid,"(a)") "    &PROGRAM_RUN_INFO #Print basic information during running the BAND task"
-        write(ifileid,"(a)") "      INITIAL_CONFIGURATION_INFO F #Print details of constructing initial configurations"
+        write(ifileid,"(a)") "      INITIAL_CONFIGURATION_INFO F #If printing details of constructing initial configurations"
+        write(ifileid,"(a)") "      PLOT_REL_ENERGY F #If plotting relative energy variation along path at each step"
         write(ifileid,"(a)") "    &END PROGRAM_RUN_INFO"
         write(ifileid,"(a)") "    &CONVERGENCE_INFO #Print convergence criteria during the BAND run in [proj]-BAND**.out files"
         write(ifileid,"(a)") "    &END CONVERGENCE_INFO"

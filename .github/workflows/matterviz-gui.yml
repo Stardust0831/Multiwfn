@@ -65,7 +65,8 @@ concurrency:
 jobs:
   build:
     name: MatterViz frontend and Rust host
-    runs-on: ubuntu-latest
+    # The pinned Playwright 1.58.2 browser tests support Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
 
     steps:
