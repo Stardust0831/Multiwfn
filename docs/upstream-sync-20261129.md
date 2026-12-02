@@ -101,18 +101,52 @@ energy against the reference stored in the FCH file with a `5e-8` tolerance.
 This covers 12 basis functions with s and p shells; higher angular momentum,
 open shells, ECPs and periodic HF are outside this test.
 
-Initial local validation used GNU Fortran 14.3, OpenBLAS 0.3.33 and OpenMP:
+Local validation used GNU Fortran 14.3, OpenBLAS 0.3.33 and OpenMP:
 
-- Release noGUI build with the repository's O3 hot-source settings: passed.
+- Release noGUI and MatterViz/BaneWfn engine builds with the repository's O3
+  hot-source settings: passed. The local MatterViz build reused a previously
+  built frontend and Rust host; native CI rebuilds the full frontend/host.
 - Existing geometry, ordinary/CP2K Cube, grid-only import, Molden cell and
-  aIGM/amIGM TFI regressions: passed.
+  aIGM/amIGM TFI regressions, plus the new HF check: passed on both engines.
 - Native HF energy: `-1.132558763645` Hartree, differing from the FCH reference
   by `-4.6093484585e-9` Hartree; `Tr(P*S) = 2.00000001`.
 - GUI session/build, generated display-boundary and plot-capture tests:
   43 passed; one frontend dependency check skipped locally.
+- Native topology and surface harnesses linked against the new MatterViz
+  engine objects: passed, including topology transaction/rollback checks.
+- The three retained bond-pair helpers return the official interactive H2
+  values (Mayer/Lowdin `1.000000007728`, Mulliken `0.838663161178`), preserve
+  the global density/overlap matrices, and reject an invalid pair.
+- BaneWfn density, Mayer and ESP recipes match independent stdin runs; workflow
+  resource staging checks pass for addition, deletion and renaming.
 
-The PR's native `build` and `matterviz-gui` workflows provide the current CI
-results. The macOS/Windows noGUI jobs and GUI compatibility/demo PR jobs are
+A separate noGUI build used all 75 pristine latest-archive files plus the
+fork's CMake file and its empty DISLIN module interface. With identical compiler,
+math-library and optimization settings, official and integrated H2 results
+agree: HF energies are identical at 12 printed decimals; density and ESP Cubes
+(132,055 samples each) and Mayer, Lowdin/Wiberg and Mulliken matrices are byte
+identical. This comparison isolates the retained fork patches from the upstream
+change, rather than comparing two menu paths through the same patched engine.
+
+The GNU runtime prints floating-point exception flags in some cases despite
+the numerical assertions passing. The prior 2026.9.20 package also emits
+invalid/divide-by-zero flags in the existing suite, and the pristine new official
+HF case also emits an invalid flag. These diagnostics are retained; this update
+does not establish exception-free execution of the scientific core.
+
+Representative commands, using the freshly built binaries:
+
+```sh
+bash tests/functional/run_nogui_tests.sh "$PWD/build/nogui/Multiwfn_noGUI"
+bash tests/functional/run_nogui_tests.sh "$PWD/build/matterviz/Multiwfn_MatterVizGUI"
+python3 -m unittest -v tests/test_gui_session_paths.py tests/test_matterviz_build_names.py tests/test_matterviz_mapped_surfaces.py tests/test_matterviz_plot_adapter.py
+python3 tests/test_workflow_resources.py build/matterviz
+python3 tests/test_workflow_science.py build/matterviz
+```
+
+The [PR](https://github.com/Stardust0831/Multiwfn/pull/83)'s native `build` and
+`matterviz-gui` workflows provide the current CI results. The macOS/Windows
+noGUI jobs and GUI compatibility/demo PR jobs are
 policy gates; actual cross-platform compilation is in MatterViz packaging.
 No release is requested by this branch.
 
