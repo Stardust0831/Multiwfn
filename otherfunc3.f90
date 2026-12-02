@@ -8,7 +8,6 @@ do while(.true.)
 	write(*,*) "0 Return"
 	write(*,*) "1 Viewing free regions and calculating free volume in a cell"
 	write(*,*) "2 Fitting atomic radial density as linear combination of multiple STOs or GTFs"
-    !write(*,*) "3 Visualize (hyper)polarizability via unit sphere and vector representations"
     write(*,*) "4 Simulating scanning tunneling microscope (STM) image"
     write(*,*) "5 Calculate electric dipole/multipole moments and electronic spatial extent"
     write(*,*) "6 Calculate energies of present orbitals by inputting Fock matrix"
@@ -22,8 +21,6 @@ do while(.true.)
         call freeregion
 	else if (isel==2) then
         call fitatmdens
-	else if (isel==3) then !Hidden
-        call vis_hypol
 	else if (isel==4) then
         call STM
     else if (isel==5) then
@@ -1978,27 +1975,44 @@ use deftype
 use GUI
 use util
 implicit real*8 (a-h,o-z)
-integer fragsel(ncenter),nfragsel,iffrag(ncenter)
+integer,allocatable :: fragsel(:),iffrag(:)
+integer nfragsel,itransformed,iwfntrans
 character c200tmp*200,c2000tmp*2000,selectyn
-real*8 mat(3,3),matt1(3,3),matt2(3,3)
+real*8 mat(3,3),matt1(3,3),matt2(3,3),Rmat(3,3)
 real*8 vec(3),vec2(3),vecr(1,3),vecc(3,1) !vector, row vector, column vector
 type(atomtype),allocatable :: a_old(:)
 type(atomtype) atmp
 real*8 inertia(3,3),eigvecmat(3,3),eigvalarr(3)
-real*8 rcoord(3),fcoord(3)
+real*8 rcoord(3),fcoord(3),nelec_init
 integer,allocatable :: tmparr(:),intarr(:)
 real*8,allocatable :: fcoordall(:,:)
 
-allocate(intarr(ncenter)) !It should be reallocated when constructing supercell
+allocate(intarr(ncenter),fragsel(ncenter),iffrag(ncenter)) !Should be reallocated when number of atoms changes
+nelec_init=nelec
+iwfntrans=0
 
 if (allocated(b)) then
-    write(*,"(/,a)") " NOTE: This function only changes geometry, the wavefunction will not be correspondingly affected!"
+    if (ifPBC==0) then
+        write(*,"(/,a)") " NOTE: For non-periodic systems, whole-system orthogonal reorientations/inversions (options 3-11) &
+        &will also correspondingly transform the wavefunction. Other operations only change geometry"
+    else
+        write(*,"(/,a)") " NOTE: For periodic systems, this function only changes geometry, the wavefunction will not be correspondingly affected"
+    end if
 end if
+
 do while(.true.)
+    if (size(intarr)/=ncenter) then
+        deallocate(intarr,fragsel,iffrag)
+        allocate(intarr(ncenter),fragsel(ncenter),iffrag(ncenter))
+    end if
     write(*,*)
     write(*,*) "      ----------------- Geometry relevant operations -----------------"
     write(*,*) "-10 Return"
-    write(*,*) "-9 Restore the original geometry"
+    if (iwfntrans==0) then
+        write(*,*) "-9 Restore the original geometry"
+    else
+        write(*,*) "-9 Restore the original geometry (disabled)"
+    end if
     write(*,*) "-3 Output system to .gjf file   -4 Output system to .cif file"
     write(*,*) "-1 Output system to .xyz file   -2 Output system to .pdb file"
     write(*,*) " 0 Visualize current geometry"
@@ -2006,12 +2020,10 @@ do while(.true.)
     write(*,*) " 2 Translate the system such that the center of selected atoms is at origin"
     write(*,*) " 3 Rotate selected atoms around a Cartesian axis or a bond"
     write(*,*) " 4 Rotate selected atoms by applying a given rotation matrix"
-    write(*,*) " 5 Make a bond parallel to a vector or Cartesian axis"
-    write(*,*) " 6 Make a vector parallel to a vector or Cartesian axis"
+    write(*,*) " 5/6 Make a bond/vector parallel to a vector or Cartesian axis"
     write(*,*) " 7 Make electric dipole moment parallel to a vector or Cartesian axis"
     write(*,*) " 8 Make longest axis of selected atoms parallel to a vector or Cartesian axis"
-    write(*,*) " 9 Mirror inversion for selected atoms"
-    write(*,*) "10 Center inversion for selected atoms"
+    write(*,*) " 9/10 Mirror/center inversion for selected atoms"
     write(*,*) "11 Make the plane defined by selected atoms parallel to a Cartesian plane"
     if (ifPBC>0) then
         write(*,*) "12 Scale Cartesian coordinates of selected atoms and cell vectors"
@@ -2021,19 +2033,30 @@ do while(.true.)
     write(*,*) "13 Reorder atom sequence"
     write(*,*) "15 Add an atom     16 Remove some atoms      17 Crop some atoms"
     write(*,*) "18 Generate randomly displaced geometries"
-    write(*,*) "19 Translate and duplicate cell (constructing supercell)"
-    write(*,*) "20 Make truncated molecules by cell boundary whole"
-    write(*,*) "21 Scale cell length and atom coordinates correspondingly"
-    write(*,*) "22 Wrap all atoms outside the cell into the cell"
-    write(*,*) "23 Translate system along cell axes by given distances"
-    write(*,*) "24 Translate system to center selected part in the cell"
-    write(*,*) "25 Extract a molecular cluster (central molecule + neighbouring ones)"
-    write(*,*) "26 Set cell information      27 Add boundary atoms     28 Axes interconversion"
+    if (ifPBC>0) then
+        write(*,*) "19 Translate and duplicate cell (constructing supercell)"
+        write(*,*) "20 Make truncated molecules by cell boundary whole"
+        write(*,*) "21 Scale cell length and atom coordinates correspondingly"
+        write(*,*) "22 Wrap all atoms outside the cell into the cell"
+        write(*,*) "23 Translate system along cell axes by given distances"
+        write(*,*) "24 Translate system to center selected part in the cell"
+        write(*,*) "25 Extract a molecular cluster (central molecule + neighbouring ones)"
+        write(*,*) "26 Set cell information      27 Add boundary atoms     28 Axes interconversion"
+        write(*,*) "29 Transform to orthogonal cell   30 Transform cell by a matrix"
+        write(*,*) "31 Reduce to primitive cell       32 Cleave surface slab"
+        write(*,*) "33 Build heterostructure from two periodic structures"
+    end if
     read(*,*) isel
     
     if (isel==-10) then
         return
     else if (isel==-9) then
+        if (iwfntrans==1) then
+            write(*,"(a)") " Error: Restoring the original geometry is disabled because the wavefunction has already been transformed!"
+            write(*,*) "Press ENTER button to continue"
+            read(*,*)
+            cycle
+        end if
         deallocate(a)
         if (allocated(connmat)) deallocate(connmat)
         ncenter=ncenter_org
@@ -2043,6 +2066,12 @@ do while(.true.)
         cellv1=cellv1_org
         cellv2=cellv2_org
         cellv3=cellv3_org
+        call init_PBC
+        nelec=nelec_init
+        if (allocated(fragatm)) deallocate(fragatm)
+        allocate(fragatm(ncenter))
+        nfragatm=ncenter
+        forall (i=1:nfragatm) fragatm(i)=i
         write(*,*) "Current geometry has been restored to the original one"
     else if (isel==-4) then
         if (ifPBC<3) then
@@ -2134,7 +2163,7 @@ do while(.true.)
             
     else if (isel==3) then !Rotate selected part
         write(*,*) "Input indices of the atoms you want to rotate, e.g. 2,3,7-10"
-        write(*,*) "If press ENTER button directly, the whole system will be selected"
+        write(*,*) "If pressing ENTER button directly, the whole system will be selected"
         read(*,"(a)") c2000tmp
         if (c2000tmp==" ") then
             forall(iatm=1:ncenter) fragsel(iatm)=iatm
@@ -2184,7 +2213,14 @@ do while(.true.)
             vecc=matmul(mat,vecc)
             a(iatm)%x=vecc(1,1);a(iatm)%y=vecc(2,1);a(iatm)%z=vecc(3,1)
         end do
-        write(*,*) "Done! The geometry as been updated"
+        write(*,*) "Done! The geometry has been updated"
+        if (allocated(b).and.irotsel>=1.and.irotsel<=5) then
+            if (is_all_atoms(fragsel,nfragsel,ncenter)) then
+                call transwfn_orth(mat,iwfntrans)
+            else
+                write(*,"(a)") " Note: Only a subset of atoms was rotated, so the wavefunction was NOT transformed"
+            end if
+        end if
         
     else if (isel==4) then !Rotate the selected part by applying a given rotation matrix
         write(*,*) "Input indices of the atoms you want to apply rotation matrix, e.g. 2,3,7-10"
@@ -2206,8 +2242,8 @@ do while(.true.)
         write(*,*) "How to apply the rotation matrix (mat)?"
         write(*,*) "1 v_new = mat * v_old  (v is column vector of coordinates)"
         write(*,*) "2 v_new = v_old * mat  (v is row vector of coordinates)"
-        write(*,"(a)") " Note: Option 1 corresponds to common situation. However, if your purpose is to apply the &
-        &eigenvector matrix of Hessian printed by Multiwfn as rotation matrix to eliminate its non-diagonal terms, you should choose 2"
+        !write(*,"(a)") " Note: Option 1 corresponds to common situation. However, if your purpose is to apply the &
+        !&eigenvector matrix of Hessian printed by Multiwfn as rotation matrix to eliminate its non-diagonal terms, you should choose 2"
         read(*,*) iapply
         
         do idx=1,nfragsel
@@ -2222,7 +2258,19 @@ do while(.true.)
                 a(iatm)%x=vecr(1,1);a(iatm)%y=vecr(1,2);a(iatm)%z=vecr(1,3)
             end if
         end do
-        write(*,*) "Done! The geometry as been updated"
+        write(*,*) "Done! The geometry has been updated"
+        if (allocated(b)) then
+            if (is_all_atoms(fragsel,nfragsel,ncenter)) then
+                if (iapply==1) then
+                    Rmat=mat
+                else
+                    Rmat=transpose(mat)
+                end if
+                call transwfn_orth(Rmat,iwfntrans)
+            else
+                write(*,"(a)") " Note: Only a subset of atoms was transformed, so the wavefunction was not transformed"
+            end if
+        end if
         
     else if (isel==5.or.isel==6.or.isel==7.or.isel==8) then !Reorientate the system to make a bond / vector / dipole moment / longest axis parallel to a vector
         if (isel==5) then
@@ -2312,7 +2360,8 @@ do while(.true.)
             vecc=matmul(mat,vecc)
             a(iatm)%x=vecc(1,1);a(iatm)%y=vecc(2,1);a(iatm)%z=vecc(3,1)
         end do
-        write(*,*) "Done! The geometry as been updated"
+        write(*,*) "Done! The geometry has been updated"
+        if (allocated(b)) call transwfn_orth(mat,iwfntrans)
         
     else if (isel==9) then !Mirror invertion for selected atoms
         write(*,*) "Input indices of the atoms you want to perform mirror inversion, e.g. 2,3,7-10"
@@ -2340,7 +2389,19 @@ do while(.true.)
                 a(iatm)%y=-a(iatm)%y
             end if
         end do
-        write(*,*) "Done! The geometry as been updated"
+        write(*,*) "Done! The geometry has been updated"
+        if (allocated(b).and.iinvsel>=1.and.iinvsel<=3) then
+            if (is_all_atoms(fragsel,nfragsel,ncenter)) then
+                Rmat=0D0
+                Rmat(1,1)=1D0; Rmat(2,2)=1D0; Rmat(3,3)=1D0
+                if (iinvsel==1) Rmat(3,3)=-1D0
+                if (iinvsel==2) Rmat(1,1)=-1D0
+                if (iinvsel==3) Rmat(2,2)=-1D0
+                call transwfn_orth(Rmat,iwfntrans)
+            else
+                write(*,"(a)") " Note: Only a subset of atoms was inverted, so the wavefunction was NOT transformed"
+            end if
+        end if
         
     else if (isel==10) then !Center invertion for selected atoms
         write(*,*) "Input indices of the atoms you want to perform center inversion, e.g. 2,3,7-10"
@@ -2358,7 +2419,16 @@ do while(.true.)
             a(iatm)%y=-a(iatm)%y
             a(iatm)%z=-a(iatm)%z
         end do
-        write(*,*) "Done! The geometry as been updated"
+        write(*,*) "Done! The geometry has been updated"
+        if (allocated(b)) then
+            if (is_all_atoms(fragsel,nfragsel,ncenter)) then
+                Rmat=0D0
+                Rmat(1,1)=-1D0; Rmat(2,2)=-1D0; Rmat(3,3)=-1D0
+                call transwfn_orth(Rmat,iwfntrans)
+            else
+                write(*,"(a)") " Note: Only a subset of atoms was inverted, so the wavefunction was not transformed"
+            end if
+        end if
         
     else if (isel==11) then !Make the plane defined by selected atoms parallel to a Cartesian plane
         write(*,*) "Input indices of the atoms you want to fit a plane, e.g. 2,3,7-10"
@@ -2406,7 +2476,8 @@ do while(.true.)
             vecc=matmul(mat,vecc)
             a(iatm)%x=vecc(1,1);a(iatm)%y=vecc(2,1);a(iatm)%z=vecc(3,1)
         end do
-        write(*,*) "Done! The geometry as been updated"
+        write(*,*) "Done! The geometry has been updated"
+        if (allocated(b)) call transwfn_orth(mat,iwfntrans)
     
     else if (isel==12) then !Scale Cartesian coordinate of selected atoms
         write(*,*) "Input indices of the atoms you want to scale coordinates, e.g. 2,3,7-10"
@@ -3053,8 +3124,510 @@ do while(.true.)
         end do
         deallocate(fcoordall)
         write(*,*) "Done!"
+
+    else if (isel==29) then !Transform non-orthogonal cell to orthogonal cell
+        call cell_trans_driver(1,itransformed)
+
+    else if (isel==30) then !Transform cell by a user-specified transformation matrix
+        call cell_trans_driver(2,itransformed)
+
+    else if (isel==31) then !Reduce crystal cell to primitive cell
+        call cell_trans_driver(3,itransformed)
+
+    else if (isel==32) then !Cleave surface slab with specified Miller index
+        call cell_trans_driver(4,itransformed)
+
+    else if (isel==33) then !Build heterostructure from two periodic structures
+        call cell_trans_driver(5,itransformed)
     end if
 end do
+
+contains
+
+logical function is_all_atoms(sel,nsel,natm)
+implicit none
+integer,intent(in) :: nsel,natm,sel(nsel)
+integer :: ii,seen(natm)
+is_all_atoms=.false.
+if (nsel/=natm) return
+seen=0
+do ii=1,nsel
+    if (sel(ii)<1.or.sel(ii)>natm) return
+    seen(sel(ii))=seen(sel(ii))+1
+end do
+if (all(seen==1)) is_all_atoms=.true.
+end function
+
+!!--------- Build Cartesian shell transformation matrix Dmat(ncomp,ncomp) under active R in O(3)
+! Active coordinate map: r' = R * r, so d = R^T * d'.
+! itypes(1:ncomp): Multiwfn Cartesian GTF type indices (1..56) of the same angular momentum L (0..5)
+! ifnorm=0: unnormalized polynomial matrix M^(L)(R); ifnorm=1: normalized Cartesian basis matrix D^(L)_cart(R)
+subroutine build_cart_rotmat(R,ncomp,itypes,ifnorm,Dmat)
+implicit none
+real*8,intent(in) :: R(3,3)
+integer,intent(in) :: ncomp,itypes(ncomp),ifnorm
+real*8,intent(out) :: Dmat(ncomp,ncomp)
+real*8,parameter :: dfact_odd(0:5)=(/ 1D0, 1D0, 3D0, 15D0, 105D0, 945D0 /)
+real*8 :: poly(0:5,0:5,0:5),pnew(0:5,0:5,0:5),eta(ncomp)
+integer :: ii,ip,kk,lx,ly,lz,deg,ia,ib,ic
+
+do ii=1,ncomp
+    lx=type2ix(itypes(ii))
+    ly=type2iy(itypes(ii))
+    lz=type2iz(itypes(ii))
+    eta(ii)=1D0/dsqrt(dfact_odd(lx)*dfact_odd(ly)*dfact_odd(lz))
+    poly=0D0
+    poly(0,0,0)=1D0
+    deg=0
+    do kk=1,lx
+        pnew=0D0
+        do ia=0,deg
+            do ib=0,deg-ia
+                ic=deg-ia-ib
+                if (poly(ia,ib,ic)==0D0) cycle
+                pnew(ia+1,ib,ic)=pnew(ia+1,ib,ic)+poly(ia,ib,ic)*R(1,1)
+                pnew(ia,ib+1,ic)=pnew(ia,ib+1,ic)+poly(ia,ib,ic)*R(2,1)
+                pnew(ia,ib,ic+1)=pnew(ia,ib,ic+1)+poly(ia,ib,ic)*R(3,1)
+            end do
+        end do
+        poly=pnew
+        deg=deg+1
+    end do
+    do kk=1,ly
+        pnew=0D0
+        do ia=0,deg
+            do ib=0,deg-ia
+                ic=deg-ia-ib
+                if (poly(ia,ib,ic)==0D0) cycle
+                pnew(ia+1,ib,ic)=pnew(ia+1,ib,ic)+poly(ia,ib,ic)*R(1,2)
+                pnew(ia,ib+1,ic)=pnew(ia,ib+1,ic)+poly(ia,ib,ic)*R(2,2)
+                pnew(ia,ib,ic+1)=pnew(ia,ib,ic+1)+poly(ia,ib,ic)*R(3,2)
+            end do
+        end do
+        poly=pnew
+        deg=deg+1
+    end do
+    do kk=1,lz
+        pnew=0D0
+        do ia=0,deg
+            do ib=0,deg-ia
+                ic=deg-ia-ib
+                if (poly(ia,ib,ic)==0D0) cycle
+                pnew(ia+1,ib,ic)=pnew(ia+1,ib,ic)+poly(ia,ib,ic)*R(1,3)
+                pnew(ia,ib+1,ic)=pnew(ia,ib+1,ic)+poly(ia,ib,ic)*R(2,3)
+                pnew(ia,ib,ic+1)=pnew(ia,ib,ic+1)+poly(ia,ib,ic)*R(3,3)
+            end do
+        end do
+        poly=pnew
+        deg=deg+1
+    end do
+    do ip=1,ncomp
+        Dmat(ip,ii)=poly(type2ix(itypes(ip)),type2iy(itypes(ip)),type2iz(itypes(ip)))
+    end do
+end do
+
+if (ifnorm==1) then
+    do ii=1,ncomp
+        do ip=1,ncomp
+            Dmat(ip,ii)=Dmat(ip,ii)*(eta(ii)/eta(ip))
+        end do
+    end do
+end if
+end subroutine
+
+!!--------- Build spherical harmonic shell transformation matrix Dsph(2*Lval+1,2*Lval+1) for Lval=2..5
+! Matches Multiwfn's exact spherical basis conventions via gensphcartab(1,...): D_sph = T^T * S_cart * D_cart * T
+subroutine build_sph_rotmat(R,Lval,Dsph)
+implicit none
+real*8,intent(in) :: R(3,3)
+integer,intent(in) :: Lval
+real*8,intent(out) :: Dsph(2*Lval+1,2*Lval+1)
+real*8,parameter :: dfact_odd(0:5)=(/ 1D0, 1D0, 3D0, 15D0, 105D0, 945D0 /)
+real*8 :: conv5d6d(6,5),conv7f10f(10,7),conv9g15g(15,9),conv11h21h(21,11)
+real*8,allocatable :: Tmat(:,:),Dcart(:,:),Scart(:,:),eta(:)
+integer,allocatable :: itypes(:)
+integer :: nc,ns,ii,jj,sx,sy,sz
+
+nc=(Lval+1)*(Lval+2)/2
+ns=2*Lval+1
+allocate(Tmat(nc,ns),Dcart(nc,nc),Scart(nc,nc),eta(nc),itypes(nc))
+call gensphcartab(1,conv5d6d,conv7f10f,conv9g15g,conv11h21h)
+if (Lval==2) then
+    itypes=(/ 5,6,7,8,9,10 /)
+    Tmat=conv5d6d
+else if (Lval==3) then
+    itypes=(/ 11,12,13,17,14,15,18,19,16,20 /)
+    Tmat=conv7f10f
+else if (Lval==4) then
+    do ii=1,15
+        itypes(ii)=20+ii
+    end do
+    Tmat=conv9g15g
+else if (Lval==5) then
+    do ii=1,21
+        itypes(ii)=35+ii
+    end do
+    Tmat=conv11h21h
+end if
+
+call build_cart_rotmat(R,nc,itypes,1,Dcart)
+do ii=1,nc
+    eta(ii)=1D0/dsqrt(dfact_odd(type2ix(itypes(ii)))*dfact_odd(type2iy(itypes(ii)))*dfact_odd(type2iz(itypes(ii))))
+end do
+Scart=0D0
+do ii=1,nc
+    do jj=ii,nc
+        sx=type2ix(itypes(ii))+type2ix(itypes(jj))
+        sy=type2iy(itypes(ii))+type2iy(itypes(jj))
+        sz=type2iz(itypes(ii))+type2iz(itypes(jj))
+        if (mod(sx,2)==0.and.mod(sy,2)==0.and.mod(sz,2)==0) then
+            Scart(ii,jj)=eta(ii)*eta(jj)*dfact_odd(sx/2)*dfact_odd(sy/2)*dfact_odd(sz/2)
+            Scart(jj,ii)=Scart(ii,jj)
+        end if
+    end do
+end do
+Dsph=matmul(transpose(Tmat),matmul(Scart,matmul(Dcart,Tmat)))
+deallocate(Tmat,Dcart,Scart,eta,itypes)
+end subroutine
+
+!!--------- Transform wavefunction (CObasa, CObasb, CO, Ptot/Palpha/Pbeta, Sbas) under active orthogonal R in O(3)
+! Applies only to non-periodic systems when whole system is transformed; invalidates caches and other matrices.
+subroutine transwfn_orth(R,iflag)
+implicit none
+real*8,intent(in) :: R(3,3)
+integer,intent(inout) :: iflag
+real*8 :: eye3(3,3),RT(3,3),orthdev
+real*8 :: Dsph2(5,5),Dsph3(7,7),Dsph4(9,9),Dsph5(11,11)
+real*8 :: Dsh(21,21),Vsh(21,21),Vtmp(21,21)
+real*8 :: M1(3,3),M2(6,6),M3(10,10),M4(15,15),M5(21,21),McurT(21,21)
+integer,parameter :: lstart(0:5)=(/ 1, 2, 5, 11, 21, 36 /)
+integer,parameter :: lnc(0:5)=(/ 1, 3, 6, 10, 15, 21 /)
+integer :: ityp_blk(21),slot(21),ccnt(21)
+integer :: ii,kk,mm,ip,jp,jat,ish,ipos,i2,nb,isht,ifnorm_car,Lval,nc,maxcopy,icopy,ic
+integer :: p1,p2,nincomp,incap,nadd,oldnprims
+integer,allocatable :: acnt(:),astart(:),aperm(:),cidx(:,:)
+integer,allocatable :: inc_slot(:,:),inc_cen(:),inc_L(:),tmp_slot(:,:),tmp_cen(:),tmp_L(:)
+real*8,allocatable :: inc_exp(:),tmp_exp(:),COtmp(:,:),CO_new(:,:)
+type(primtype),allocatable :: b_new(:)
+logical,allocatable :: visited(:)
+
+if (.not.allocated(b)) return
+if (ifPBC>0) then
+    write(*,"(a)") " Note: Wavefunction transformation is not supported for periodic systems; only atomic coordinates were updated"
+    return
+end if
+
+eye3=0D0
+eye3(1,1)=1D0; eye3(2,2)=1D0; eye3(3,3)=1D0
+orthdev=maxval(abs(matmul(transpose(R),R)-eye3))
+if (.not.(orthdev<=1D-6)) then
+    write(*,"(a)") " Warning: The applied 3x3 matrix is not orthogonal; wavefunction cannot be transformed and was NOT updated!"
+    return
+end if
+if (any(b(:)%type<1).or.any(b(:)%type>56)) then
+    write(*,"(a)") " Warning: Unsupported GTF angular momentum detected; wavefunction was NOT updated!"
+    return
+end if
+
+if (ifdelvirorb==1) call delvirorb_back(0)
+
+if (allocated(CObasa).and.allocated(shtype).and.allocated(bastype)) then
+    if (maxval(abs(shtype))>5) then
+        write(*,"(a)") " Warning: Unsupported shell angular momentum (>H) detected; wavefunction was NOT updated!"
+        return
+    end if
+    call build_sph_rotmat(R,2,Dsph2)
+    call build_sph_rotmat(R,3,Dsph3)
+    call build_sph_rotmat(R,4,Dsph4)
+    call build_sph_rotmat(R,5,Dsph5)
+    RT=transpose(R)
+    ifnorm_car=1
+    if (ifiletype==1.and.ifchprog==2) ifnorm_car=0
+
+    !Pass 1: left-multiply CObasa, CObasb, Ptot/Palpha/Pbeta by D_sh, and Sbas by V_sh = D_sh(R^T)^T
+    ipos=1
+    do ish=1,nshell
+        isht=shtype(ish)
+        nb=shtype2nbas(isht)
+        i2=ipos+nb-1
+        if (isht/=0) then
+            if (isht>0) then
+                call build_cart_rotmat(R,nb,bastype(ipos:i2),ifnorm_car,Dsh(1:nb,1:nb))
+                if (allocated(Sbas)) then
+                    if (isht==1) then
+                        Vsh(1:nb,1:nb)=Dsh(1:nb,1:nb)
+                    else
+                        call build_cart_rotmat(RT,nb,bastype(ipos:i2),ifnorm_car,Vtmp(1:nb,1:nb))
+                        Vsh(1:nb,1:nb)=transpose(Vtmp(1:nb,1:nb))
+                    end if
+                end if
+            else if (isht==-2) then
+                Dsh(1:5,1:5)=Dsph2; Vsh(1:5,1:5)=Dsph2
+            else if (isht==-3) then
+                Dsh(1:7,1:7)=Dsph3; Vsh(1:7,1:7)=Dsph3
+            else if (isht==-4) then
+                Dsh(1:9,1:9)=Dsph4; Vsh(1:9,1:9)=Dsph4
+            else if (isht==-5) then
+                Dsh(1:11,1:11)=Dsph5; Vsh(1:11,1:11)=Dsph5
+            end if
+            CObasa(ipos:i2,:)=matmul(Dsh(1:nb,1:nb),CObasa(ipos:i2,:))
+            if (allocated(CObasb)) CObasb(ipos:i2,:)=matmul(Dsh(1:nb,1:nb),CObasb(ipos:i2,:))
+            if (allocated(Ptot)) Ptot(ipos:i2,:)=matmul(Dsh(1:nb,1:nb),Ptot(ipos:i2,:))
+            if (allocated(Palpha)) Palpha(ipos:i2,:)=matmul(Dsh(1:nb,1:nb),Palpha(ipos:i2,:))
+            if (allocated(Pbeta)) Pbeta(ipos:i2,:)=matmul(Dsh(1:nb,1:nb),Pbeta(ipos:i2,:))
+            if (allocated(Sbas)) Sbas(ipos:i2,:)=matmul(Vsh(1:nb,1:nb),Sbas(ipos:i2,:))
+        end if
+        ipos=i2+1
+    end do
+
+    !Pass 2: right-multiply Ptot/Palpha/Pbeta by D_sh^T and Sbas by V_sh^T
+    if (allocated(Ptot).or.allocated(Palpha).or.allocated(Pbeta).or.allocated(Sbas)) then
+        ipos=1
+        do ish=1,nshell
+            isht=shtype(ish)
+            nb=shtype2nbas(isht)
+            i2=ipos+nb-1
+            if (isht/=0) then
+                if (isht>0) then
+                    call build_cart_rotmat(R,nb,bastype(ipos:i2),ifnorm_car,Dsh(1:nb,1:nb))
+                    if (allocated(Sbas)) then
+                        if (isht==1) then
+                            Vsh(1:nb,1:nb)=Dsh(1:nb,1:nb)
+                        else
+                            call build_cart_rotmat(RT,nb,bastype(ipos:i2),ifnorm_car,Vtmp(1:nb,1:nb))
+                            Vsh(1:nb,1:nb)=transpose(Vtmp(1:nb,1:nb))
+                        end if
+                    end if
+                else if (isht==-2) then
+                    Dsh(1:5,1:5)=Dsph2; Vsh(1:5,1:5)=Dsph2
+                else if (isht==-3) then
+                    Dsh(1:7,1:7)=Dsph3; Vsh(1:7,1:7)=Dsph3
+                else if (isht==-4) then
+                    Dsh(1:9,1:9)=Dsph4; Vsh(1:9,1:9)=Dsph4
+                else if (isht==-5) then
+                    Dsh(1:11,1:11)=Dsph5; Vsh(1:11,1:11)=Dsph5
+                end if
+                if (allocated(Ptot)) Ptot(:,ipos:i2)=matmul(Ptot(:,ipos:i2),transpose(Dsh(1:nb,1:nb)))
+                if (allocated(Palpha)) Palpha(:,ipos:i2)=matmul(Palpha(:,ipos:i2),transpose(Dsh(1:nb,1:nb)))
+                if (allocated(Pbeta)) Pbeta(:,ipos:i2)=matmul(Pbeta(:,ipos:i2),transpose(Dsh(1:nb,1:nb)))
+                if (allocated(Sbas)) Sbas(:,ipos:i2)=matmul(Sbas(:,ipos:i2),transpose(Vsh(1:nb,1:nb)))
+            end if
+            ipos=i2+1
+        end do
+    end if
+
+    !Rebuild primitive GTF coefficient matrix CO from updated CObasa/CObasb
+    if (allocated(CObasb)) then
+        call CObas2CO(3)
+    else
+        call CObas2CO(1)
+    end if
+else
+    !Primitive-only wavefunction (.wfn, .wfx, .31): transform CO directly using unnormalized M^(L)(R)
+    do Lval=1,5
+        nc=lnc(Lval)
+        do ic=1,nc
+            ityp_blk(ic)=lstart(Lval)+ic-1
+        end do
+        if (Lval==1) call build_cart_rotmat(R,3,ityp_blk(1:3),0,M1)
+        if (Lval==2) call build_cart_rotmat(R,6,ityp_blk(1:6),0,M2)
+        if (Lval==3) call build_cart_rotmat(R,10,ityp_blk(1:10),0,M3)
+        if (Lval==4) call build_cart_rotmat(R,15,ityp_blk(1:15),0,M4)
+        if (Lval==5) call build_cart_rotmat(R,21,ityp_blk(1:21),0,M5)
+    end do
+
+    allocate(acnt(ncenter),astart(ncenter+1),aperm(nprims),visited(nprims),COtmp(nmo,21))
+    acnt=0
+    do kk=1,nprims
+        acnt(b(kk)%center)=acnt(b(kk)%center)+1
+    end do
+    astart(1)=1
+    do jat=1,ncenter
+        astart(jat+1)=astart(jat)+acnt(jat)
+    end do
+    acnt=0
+    do kk=1,nprims
+        jat=b(kk)%center
+        aperm(astart(jat)+acnt(jat))=kk
+        acnt(jat)=acnt(jat)+1
+    end do
+
+    visited=.false.
+    nincomp=0
+    incap=0
+    do jat=1,ncenter
+        p1=astart(jat)
+        p2=astart(jat+1)-1
+        do ip=p1,p2
+            kk=aperm(ip)
+            if (visited(kk)) cycle
+            Lval=type2ix(b(kk)%type)+type2iy(b(kk)%type)+type2iz(b(kk)%type)
+            if (Lval==0) then
+                visited(kk)=.true.
+                cycle
+            end if
+            nc=lnc(Lval)
+            ccnt(1:nc)=0
+            do jp=ip,p2
+                mm=aperm(jp)
+                if (visited(mm)) cycle
+                if (type2ix(b(mm)%type)+type2iy(b(mm)%type)+type2iz(b(mm)%type)==Lval) then
+                    if (abs(b(mm)%exp-b(kk)%exp)<=1D-10*max(1D0,abs(b(kk)%exp))) then
+                        ic=b(mm)%type-lstart(Lval)+1
+                        ccnt(ic)=ccnt(ic)+1
+                    end if
+                end if
+            end do
+            maxcopy=maxval(ccnt(1:nc))
+            allocate(cidx(maxcopy,nc))
+            cidx=0
+            ccnt(1:nc)=0
+            do jp=ip,p2
+                mm=aperm(jp)
+                if (visited(mm)) cycle
+                if (type2ix(b(mm)%type)+type2iy(b(mm)%type)+type2iz(b(mm)%type)==Lval) then
+                    if (abs(b(mm)%exp-b(kk)%exp)<=1D-10*max(1D0,abs(b(kk)%exp))) then
+                        ic=b(mm)%type-lstart(Lval)+1
+                        ccnt(ic)=ccnt(ic)+1
+                        cidx(ccnt(ic),ic)=mm
+                        visited(mm)=.true.
+                    end if
+                end if
+            end do
+            if (Lval==1) McurT(1:3,1:3)=transpose(M1)
+            if (Lval==2) McurT(1:6,1:6)=transpose(M2)
+            if (Lval==3) McurT(1:10,1:10)=transpose(M3)
+            if (Lval==4) McurT(1:15,1:15)=transpose(M4)
+            if (Lval==5) McurT(1:21,1:21)=transpose(M5)
+            do icopy=1,maxcopy
+                slot(1:nc)=cidx(icopy,1:nc)
+                if (all(slot(1:nc)>0)) then
+                    do ic=1,nc
+                        COtmp(:,ic)=CO(:,slot(ic))
+                    end do
+                    COtmp(:,1:nc)=matmul(COtmp(:,1:nc),McurT(1:nc,1:nc))
+                    do ic=1,nc
+                        CO(:,slot(ic))=COtmp(:,ic)
+                    end do
+                else
+                    if (nincomp==incap) then
+                        if (incap==0) then
+                            incap=32
+                            allocate(inc_slot(21,incap),inc_cen(incap),inc_L(incap),inc_exp(incap))
+                        else
+                            allocate(tmp_slot(21,2*incap),tmp_cen(2*incap),tmp_L(2*incap),tmp_exp(2*incap))
+                            tmp_slot(:,1:incap)=inc_slot; tmp_cen(1:incap)=inc_cen
+                            tmp_L(1:incap)=inc_L; tmp_exp(1:incap)=inc_exp
+                            call move_alloc(tmp_slot,inc_slot); call move_alloc(tmp_cen,inc_cen)
+                            call move_alloc(tmp_L,inc_L); call move_alloc(tmp_exp,inc_exp)
+                            incap=2*incap
+                        end if
+                    end if
+                    nincomp=nincomp+1
+                    inc_slot(:,nincomp)=0
+                    inc_slot(1:nc,nincomp)=slot(1:nc)
+                    inc_cen(nincomp)=jat
+                    inc_L(nincomp)=Lval
+                    inc_exp(nincomp)=b(kk)%exp
+                end if
+            end do
+            deallocate(cidx)
+        end do
+    end do
+
+    !Complete any pruned/incomplete Cartesian shells in .wfn/.wfx before transforming them
+    if (nincomp>0) then
+        nadd=0
+        do ii=1,nincomp
+            nc=lnc(inc_L(ii))
+            do ic=1,nc
+                if (inc_slot(ic,ii)==0) nadd=nadd+1
+            end do
+        end do
+        oldnprims=nprims
+        allocate(b_new(oldnprims+nadd),CO_new(nmo,oldnprims+nadd))
+        b_new(1:oldnprims)=b(1:oldnprims)
+        CO_new(:,1:oldnprims)=CO(:,1:oldnprims)
+        CO_new(:,oldnprims+1:oldnprims+nadd)=0D0
+        kk=oldnprims
+        do ii=1,nincomp
+            Lval=inc_L(ii)
+            nc=lnc(Lval)
+            do ic=1,nc
+                if (inc_slot(ic,ii)==0) then
+                    kk=kk+1
+                    b_new(kk)%center=inc_cen(ii)
+                    b_new(kk)%type=lstart(Lval)+ic-1
+                    b_new(kk)%exp=inc_exp(ii)
+                    inc_slot(ic,ii)=kk
+                end if
+            end do
+        end do
+        call move_alloc(b_new,b)
+        call move_alloc(CO_new,CO)
+        nprims=oldnprims+nadd
+        do ii=1,nincomp
+            Lval=inc_L(ii)
+            nc=lnc(Lval)
+            if (Lval==1) McurT(1:3,1:3)=transpose(M1)
+            if (Lval==2) McurT(1:6,1:6)=transpose(M2)
+            if (Lval==3) McurT(1:10,1:10)=transpose(M3)
+            if (Lval==4) McurT(1:15,1:15)=transpose(M4)
+            if (Lval==5) McurT(1:21,1:21)=transpose(M5)
+            do ic=1,nc
+                COtmp(:,ic)=CO(:,inc_slot(ic,ii))
+            end do
+            COtmp(:,1:nc)=matmul(COtmp(:,1:nc),McurT(1:nc,1:nc))
+            do ic=1,nc
+                CO(:,inc_slot(ic,ii))=COtmp(:,ic)
+            end do
+        end do
+        deallocate(inc_slot,inc_cen,inc_L,inc_exp)
+    end if
+    deallocate(acnt,astart,aperm,visited,COtmp)
+end if
+
+!Invalidate caches and other matrices that were not transformed
+if_initlibreta=0
+if (nprims_uniq>0) call del_GTFuniq
+if (allocated(FmatA)) deallocate(FmatA)
+if (allocated(FmatB)) deallocate(FmatB)
+if (allocated(Dbas)) deallocate(Dbas)
+if (allocated(Quadbas)) deallocate(Quadbas)
+if (allocated(Octobas)) deallocate(Octobas)
+if (allocated(Hexdebas)) deallocate(Hexdebas)
+if (allocated(Tbas)) deallocate(Tbas)
+if (allocated(Vbas)) deallocate(Vbas)
+if (allocated(Velbas)) deallocate(Velbas)
+if (allocated(Magbas)) deallocate(Magbas)
+if (allocated(DorbA)) deallocate(DorbA)
+if (allocated(DorbB)) deallocate(DorbB)
+if (allocated(MagorbA)) deallocate(MagorbA)
+if (allocated(MagorbB)) deallocate(MagorbB)
+if (allocated(Ptot_prim)) deallocate(Ptot_prim)
+if (allocated(Palpha_prim)) deallocate(Palpha_prim)
+if (allocated(Pbeta_prim)) deallocate(Pbeta_prim)
+if (allocated(Dprim)) deallocate(Dprim)
+if (allocated(Quadprim)) deallocate(Quadprim)
+if (allocated(Octoprim)) deallocate(Octoprim)
+if (allocated(Hexdeprim)) deallocate(Hexdeprim)
+if (allocated(CO_pmol)) deallocate(CO_pmol)
+if (allocated(MOocc_pmol)) deallocate(MOocc_pmol)
+if (allocated(MOene_pmol)) deallocate(MOene_pmol)
+if (allocated(MOtype_pmol)) deallocate(MOtype_pmol)
+nmo_pmol=0
+
+iflag=1
+
+if (allocated(CObasa)) then
+    write(*,"(a)") " Wavefunction has been correspondingly transformed (CObasa/CObasb, CO, Ptot/Palpha/Pbeta, and Sbas updated)"
+else
+    write(*,"(a)") " Wavefunction has been correspondingly transformed (CO updated)"
+end if
+write(*,"(a)") " Note: Caches (LIBRETA, unique GTFs, promolecular wavefunction) and other matrices (Fock, multipole, &
+&kinetic/potential/velocity/magnetic integrals, primitive density matrices) have been invalidated/cleared"
+write(*,"(a)") " Note: ""Restore the original geometry"" (-9) is now disabled"
+end subroutine
     
 end subroutine
 

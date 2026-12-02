@@ -377,7 +377,7 @@ real*8 grad(3),IGM_gradnorm,IGM_gradnorm_inter,gradtmp(3)
 integer iIGMtype
 integer,allocatable :: IGMfrag(:,:),IGMfragsize(:) !Definition of each fragment used in IGM, and the number of atoms in each fragment
 real*8,allocatable :: dg_intra(:,:,:) !delta-g_intra of fragments
-real*8,allocatable :: dg_inter(:,:,:) !delta-g_inter between fragment 1 and 2
+real*8,allocatable :: dg_inter(:,:,:) !delta-g_inter between fragments 1 and 2
 real*8,allocatable :: dg(:,:,:) !delta-g
 real*8,allocatable :: sl2r(:,:,:) !sign(lambda2)rho
 real*8,allocatable :: rhogrid(:,:,:) !real density
@@ -545,7 +545,7 @@ do k=1,nz
                 else
                     !Store density and gradient to "rhogrid" and "gradgrid", which will be passed into IGMgrad_Hirsh, thus avoiding recalculate them later
                     !This treatment is not applied to IGM, because it is quite cheap and often employed for quite large system, this strategy will double memory consuming
-                    call signlambda2rho_RDG(tmpx,tmpy,tmpz,sl2r(i,j,k),RDG,rhogrid(i,j,k),gradgrid(:,i,j,k))
+                    call signlambda2rho_IRI_RDG(1,tmpx,tmpy,tmpz,sl2r(i,j,k),RDG,rhogrid(i,j,k),gradgrid(:,i,j,k))
                 end if
 			else !sign(lambda2)rho based on promolecular density
 				sl2r(i,j,k)=signlambda2rho_prodens(tmpx,tmpy,tmpz)

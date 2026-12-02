@@ -1517,7 +1517,7 @@ else if (ifuncsel==111.or.ifuncsel==112) then !Becke/Hirshfeld weight
 	drawlowlim=0D0
 	drawuplim=1D0
 else if (ifuncsel==100) then
-	if (iuserfunc==20.or.iuserfunc==99) then !DORI/IRI
+	if (iuserfunc==20) then !DORI
 		drawlowlim=0D0
 		drawuplim=2D0
 	else if (iuserfunc>=910.and.iuserfunc<=914) then !Atomic weighting functions
@@ -2437,6 +2437,7 @@ if (igridsel==100) then !Calculate value on a set of points loaded from external
 	if (allocated(extpttmp)) deallocate(extpttmp)
 	if (ncustommap/=0) allocate(extpttmp(numextpt)) !!! temp file for difference cube
 	if (ifuncsel/=4) call delvirorb(1) !Delete high-lying virtual orbitals for faster calculation
+    if (ifdoESP(ifuncsel).and.(iESPcode==2.or.iESPcode==3)) call doinitlibreta(1)
 	icustom=0
 	extpt(:,4)=0D0
 	

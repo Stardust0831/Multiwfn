@@ -1,8 +1,9 @@
 {
-  "archive_name": "Multiwfn_2026.9.20_src_Linux.zip",
-  "archive_url": "http://sobereva.com/multiwfn/misc/Multiwfn_2026.9.20_src_Linux.zip",
+  "archive_name": "Multiwfn_2026.11.29_src_Linux.zip",
+  "archive_url": "http://sobereva.com/multiwfn/misc/Multiwfn_2026.11.29_src_Linux.zip",
   "files": [
     "0123dim.f90",
+    "2eint.f90",
     "AdNDP.f90",
     "Bspline.f90",
     "CDA.f90",
@@ -77,5 +78,5 @@
     "util.f90",
     "visweak.f90"
   ],
-  "sha256": "aff012903b7478041acf841528a5e3e578fe35d6f9d7bd18a391490838cc4639"
+  "sha256": "f1cf806bca6b2d655aacc395efc95c35c895b89693c5a54ab75b554cf7472914"
 }

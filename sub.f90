@@ -1002,8 +1002,24 @@ do while(.true.)
 	write(*,*) "Select the orbitals for which the occupation numbers are needed to be changed"
 	write(*,*) "e.g. 2,4,13-16,20 means selecting orbitals 2,4,13,14,15,16,20"
 	write(*,*) "Input 0 can select all orbitals, input q or 00 can return"
+    if (wfntype==1.or.wfntype==4) write(*,*) "Input ""noa"" and ""nob"" can &
+    &remove occupancy of all orbitals of alpha and beta spins, respectively"
 	read(*,"(a)") c1000tmp
 	if (c1000tmp(1:1)=='q'.or.c1000tmp(1:2)=='00') exit
+    if (index(c1000tmp,"noa")/=0) then
+		do iorb=1,nmo
+			if (MOtype(iorb)==1) MOocc(iorb)=0
+        end do
+		write(*,*) "Done, occupancy of all alpha orbitals has been set to zero"
+        exit
+    end if
+    if (index(c1000tmp,"nob")/=0) then
+		do iorb=1,nmo
+			if (MOtype(iorb)==2) MOocc(iorb)=0
+        end do
+		write(*,*) "Done, occupancy of all beta orbitals has been set to zero"
+        exit
+    end if
 	if (c1000tmp(1:1)=='0') then
 		numorbsel=nmo
 		do i=1,nmo
@@ -2858,6 +2874,8 @@ if (allocated(MOene)) deallocate(MOene)
 if (allocated(MOtype)) deallocate(MOtype)
 if (allocated(connmat)) deallocate(connmat)
 if (allocated(bndordmat)) deallocate(bndordmat)
+if (allocated(AOM)) deallocate(AOM)
+if (allocated(AOMb)) deallocate(AOMb)
 !Related to basis functions
 if (allocated(shtype)) deallocate(shtype,shcen,shcon,primshexp,primshcoeff)
 if (allocated(basshell)) deallocate(basshell,bascen,bastype,basstart,basend,primstart,primend,primconnorm)
@@ -2917,6 +2935,10 @@ if (allocated(Sbas_PBC)) deallocate(Sbas_PBC)
 call deallo_excitinfo !Deallocate excited state information
 call deallo_basinana(0) !Deallocate basin analysis information
 call deallo_topo !Clean topology analysis information
+
+!Clean domain analysis information
+ndomain=0
+if (allocated(domainxyz)) deallocate(domainxyz)
 
 !Make LIBRETA in uninitialized status
 if_initlibreta=0
@@ -4169,16 +4191,25 @@ end subroutine
 subroutine CObas2CO(ispin)
 use defvar
 implicit real*8 (a-h,o-z)
-integer ispin
+integer ispin,iprog,nmoa,nmob
 real*8 conv5d6d(6,5),conv7f10f(10,7),conv9g15g(15,9),conv11h21h(21,11)
 real*8,allocatable :: CObasa_cart(:,:),CObasb_cart(:,:)
 
-call gensphcartab(1,conv5d6d,conv7f10f,conv9g15g,conv11h21h)
+iprog=1
+if (ifiletype==9) iprog=2 !Molden uses different Cartesian g ordering
+call gensphcartab(iprog,conv5d6d,conv7f10f,conv9g15g,conv11h21h)
 
 nbasis_cart=sum(shtype2nbas(abs(shtype(:))))
-if (ispin==1.or.ispin==3) allocate(CObasa_cart(nbasis_cart,nbasis))
-if (ispin==2.or.ispin==3) allocate(CObasb_cart(nbasis_cart,nbasis))
-CObasa_cart=0
+if (ispin==1.or.ispin==3) then
+    nmoa=size(CObasa,2)
+    allocate(CObasa_cart(nbasis_cart,nmoa))
+    CObasa_cart=0D0
+end if
+if (ispin==2.or.ispin==3) then
+    nmob=size(CObasb,2)
+    allocate(CObasb_cart(nbasis_cart,nmob))
+    CObasb_cart=0D0
+end if
 
 !Map spherical coefficients to Cartesian coefficients
 ipos5D=1
@@ -4221,20 +4252,24 @@ do ish=1,nshell
 	ipos6D=ipos6D+numshbas6D
 end do
 
-do imo=1,nbasis
-    do ibas=1,nbasis_cart
-        if (ispin==1.or.ispin==3) then
+if (ispin==1.or.ispin==3) then
+    do imo=1,nmoa
+        do ibas=1,nbasis_cart
             do iGTF=primstart(ibas),primend(ibas)
                 CO(imo,iGTF)=CObasa_cart(ibas,imo)*primconnorm(iGTF)
             end do
-        end if
-        if (ispin==2.or.ispin==3) then
+        end do
+    end do
+end if
+if (ispin==2.or.ispin==3) then
+    do imo=1,nmob
+        do ibas=1,nbasis_cart
             do iGTF=primstart(ibas),primend(ibas)
                 CO(imo+nbasis,iGTF)=CObasb_cart(ibas,imo)*primconnorm(iGTF)
             end do
-        end if
+        end do
     end do
-end do
+end if
 
 end subroutine
 
@@ -4899,7 +4934,7 @@ radcut=0
 call gen1cintgrid(gridatmorg,iradcut) !Generate integration grid
 
 write(*,"(' Radial points:',i5,'    Angular points:',i5,'   Total:',i10,' per center')") radpot,sphpot,radpot*sphpot
-call walltime(nwalltime1)
+call walltime(iwalltime1)
 
 AOMbas=0
 ifinish=0
@@ -4952,8 +4987,8 @@ do jbas=1,nbasis
 	end do
 end do
 
-call walltime(nwalltime2)
-write(*,"(' Generation of atomic overlap matrix took up',i8,' seconds wall clock time')") nwalltime2-nwalltime1
+call walltime(iwalltime2)
+write(*,"(' Generation of atomic overlap matrix took up',i8,' seconds wall clock time')") iwalltime2-iwalltime1
 
 !Check quality of AOMbas
 devmax=0
@@ -5470,7 +5505,8 @@ end subroutine
 
 
 !!--------- Show menu title with center alignment, e.g.          ------ ltwd ------
-!str is the string of title, nsymbol_in is number - to be shown at each side. If it is 0, then print - as much as possible to fill all blank spaces
+!str: String of the title
+!nsymbol_in: Number of - or = to be shown at each side. If it is 0, then print - as much as possible to fill all blank spaces
 !itype=1: Show -   itype=2: Show =
 !Example: call menutitle("Post-processing menu",10,1)
 subroutine menutitle(str,nsymbol_in,itype)
