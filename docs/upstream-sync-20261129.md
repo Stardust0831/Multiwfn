@@ -83,8 +83,8 @@ No non-imported file was changed by the merge.
 
 The generated mapped-surface adapters still match both official display
 boundaries. Their existing missing/ambiguous-boundary rejection remains active.
-GUI source, BaneWfn recipes, CI workflows, license files and core-source guard
-are retained from the fork baseline.
+GUI source, BaneWfn recipes, license files and core-source guard are retained
+from the fork baseline. The sole CI adjustment is the runner pin described below.
 
 ## Build compatibility and validation
 
@@ -94,6 +94,13 @@ failed on both Linux and Windows with `Cannot open module file eri_mod.mod` in
 Makefile but the fork's CMake source list did not contain it. The separate
 compatibility commit adds this source to CMake. No change to the new scientific
 module is needed.
+
+The first PR CI run also exposed an existing runner/dependency mismatch:
+`ubuntu-latest` now selects Ubuntu 26.04, which the locked Playwright 1.58.2
+cannot install browsers on. [The failing frontend job](https://github.com/Stardust0831/Multiwfn/actions/runs/46832093687/job/143291437903)
+stopped before its frequency interaction assertions. Pinning only the
+frontend/Rust test job to the supported `ubuntu-24.04` restores the intended
+test environment without changing Playwright, test assertions or package jobs.
 
 The functional suite now exercises menu `1000 -> 87` against the existing
 official RHF/def2-TZVP H2 fixture, checking the electron count and HF total
