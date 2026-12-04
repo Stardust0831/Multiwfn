@@ -1309,14 +1309,16 @@ contains
     double precision, parameter :: exact_ang_tol = 1D-2
     double precision, parameter :: already_ortho_tol = 1D-3
     integer, parameter :: auto_Nmax_exact = 12
-    integer :: Nmax, npar, ipar, isel, i, icand, iforce_ortho, idim, iok, ncenter_old
+    integer :: Nmax, npar, ipar, isel, i, icand, iforce_ortho, idim, iok, ncenter_old, ios, auto_limit
     integer :: P_chosen(3,3), P_ident(3,3), N_chosen
     integer, allocatable :: bestP_N(:,:,:), par_N(:), par_P(:,:,:)
     logical, allocatable :: found_N(:)
     double precision, allocatable :: bestAng_N(:), bestLsum_N(:), bestAlign_N(:), par_ang(:), par_lsum(:)
     double precision :: H_old(3,3), H_test(3,3), ang1, ang2, ang3, orig_angerr
-    double precision :: L1, L2, L3, max_offdiag, max_angerr, best_so_far, strain_pct
-    logical :: is_aligned, exact_auto
+    double precision :: L1, L2, L3, max_angerr, best_so_far, strain_pct
+    double precision :: user_ang_tol, eff_tol, already_tol, filter_tol
+    logical :: is_aligned, matched_auto
+    character(len=200) :: line_in
     character(len=80) :: lbl
 
     itrans = 0
@@ -1330,20 +1332,57 @@ contains
         orig_angerr = abs(ang3 - 90D0)
     end if
 
-    !Check if already orthogonal
-    if (orig_angerr <= already_ortho_tol) then
-        if (ifPBC == 3) then
-            max_offdiag = max(abs(cellv1(2)), abs(cellv1(3)), abs(cellv2(1)), abs(cellv2(3)), abs(cellv3(1)), abs(cellv3(2)))
-            is_aligned = (max_offdiag < 1D-6 .and. cellv1(1) > 0D0 .and. cellv2(2) > 0D0 .and. cellv3(3) > 0D0)
-        else
-            max_offdiag = max(abs(cellv1(2)), abs(cellv1(3)), abs(cellv2(1)), abs(cellv2(3)))
-            is_aligned = (max_offdiag < 1D-6 .and. cellv1(1) > 0D0 .and. cellv2(2) > 0D0)
-        end if
-        if (is_aligned) then
-            write(*,"(a)") " The current cell is already orthogonal and aligned with Cartesian axes."
+    !Ask user for maximum allowed deviation from 90 deg (ENTER -> 0 deg, exact orthogonal cell)
+    do while (.true.)
+        write(*,"(/,a)") " Input maximum allowed deviation of cell angles from 90 degree, e.g. 2.5"
+        write(*,"(a)")   " If press ENTER button directly, 0 degree (exact orthogonality) will be required (""q"" to cancel):"
+        read(*,"(a)") line_in
+        line_in = adjustl(line_in)
+        if (len_trim(line_in) == 0) then
+            user_ang_tol = 0D0
+            exit
+        else if (trim(line_in) == 'q' .or. trim(line_in) == 'Q') then
+            write(*,*) "Cancelled."
             return
         else
-            write(*,"(a)") " The current cell is already orthogonal in angles, aligning cell vectors with Cartesian axes..."
+            read(line_in, *, iostat=ios) user_ang_tol
+            if (ios == 0 .and. user_ang_tol >= 0D0 .and. user_ang_tol < 45D0) exit
+            write(*,*) "Error: Please input a non-negative angle deviation less than 45 degree!"
+        end if
+    end do
+
+    if (user_ang_tol <= exact_ang_tol) then
+        eff_tol = exact_ang_tol
+        already_tol = already_ortho_tol
+    else
+        eff_tol = user_ang_tol
+        already_tol = user_ang_tol
+    end if
+
+    !Check if current cell already satisfies the orthogonality requirement
+    if (orig_angerr <= already_tol) then
+        if (ifPBC == 3) then
+            is_aligned = (abs(cellv1(2)) < 1D-6 .and. abs(cellv1(3)) < 1D-6 .and. cellv1(1) > 0D0 .and. &
+                          abs(cellv2(3)) < 1D-6 .and. cellv2(2) > 0D0 .and. cellv3(3) > 0D0)
+        else
+            is_aligned = (abs(cellv1(2)) < 1D-6 .and. abs(cellv1(3)) < 1D-6 .and. cellv1(1) > 0D0 .and. &
+                          abs(cellv2(3)) < 1D-6 .and. cellv2(2) > 0D0)
+        end if
+        if (is_aligned) then
+            if (user_ang_tol <= exact_ang_tol) then
+                write(*,"(a)") " The current cell is already orthogonal and aligned with Cartesian axes."
+            else
+                write(*,"(a,f7.4,a,f7.4,a)") " The current cell already satisfies the allowed deviation (max dev:", &
+                    orig_angerr, " <= ", user_ang_tol, " deg) and is aligned with Cartesian axes."
+            end if
+            return
+        else
+            if (user_ang_tol <= exact_ang_tol) then
+                write(*,"(a)") " The current cell is already orthogonal in angles, aligning cell vectors with Cartesian axes..."
+            else
+                write(*,"(a,f7.4,a)") " The current cell already satisfies the allowed deviation (max dev:", &
+                    orig_angerr, " deg), aligning cell vectors with Cartesian axes..."
+            end if
             P_ident = 0
             P_ident(1,1) = 1; P_ident(2,2) = 1; P_ident(3,3) = 1
             if (ifPBC == 3 .and. ct_det3_real(H_old) < 0D0) P_ident(3,3) = -1
@@ -1366,25 +1405,34 @@ contains
         allocate(found_N(Nmax), bestP_N(3,3,Nmax), bestAng_N(Nmax), bestLsum_N(Nmax), bestAlign_N(Nmax))
         found_N = .false.; bestP_N = 0; bestAng_N = 999D0; bestLsum_N = 1D99; bestAlign_N = -1D99
 
-        write(*,"(/,a,i4,a)") " Searching for orthogonal supercell (max cell size multiplier:", Nmax, ")..."
+        if (user_ang_tol <= exact_ang_tol) then
+            auto_limit = min(Nmax, auto_Nmax_exact)
+            write(*,"(/,a,i4,a)") " Searching for orthogonal supercell (max cell size multiplier:", Nmax, ")..."
+        else
+            auto_limit = Nmax
+            write(*,"(/,a,i4,a,f6.2,a)") " Searching for orthogonal/nearly-orthogonal supercell (max multiplier:", &
+                Nmax, ", max angle dev:", user_ang_tol, " deg)..."
+        end if
+
         if (ifPBC == 2) then
             call ortho_search_2d(H_old, Nmax, found_N, bestP_N, bestAng_N, bestLsum_N, bestAlign_N)
         else
             call ortho_search_3d(H_old, Nmax, found_N, bestP_N, bestAng_N, bestLsum_N, bestAlign_N, &
-                auto_Nmax_exact, exact_ang_tol)
+                auto_limit, eff_tol)
         end if
 
-        exact_auto = .false.
-        do i = 1, min(Nmax, auto_Nmax_exact)
-            if (found_N(i) .and. bestAng_N(i) <= exact_ang_tol) then
+        matched_auto = .false.
+        do i = 1, auto_limit
+            if (found_N(i) .and. bestAng_N(i) <= eff_tol) then
                 N_chosen = i
                 P_chosen = bestP_N(:,:,i)
-                exact_auto = .true.
+                max_angerr = bestAng_N(i)
+                matched_auto = .true.
                 exit
             end if
         end do
 
-        if (exact_auto) then
+        if (matched_auto) then
             call ortho_orient_P(H_old, P_chosen, ifPBC)
             ncenter_old = ncenter
             call ortho_apply_and_update(H_old, P_chosen, 0, strain_pct)
@@ -1394,6 +1442,9 @@ contains
                 write(lbl,"(' Cell area multiplier:  ',i4)") N_chosen
             end if
             call ct_print_trans_summary(dble(transpose(P_chosen)), .true., ncenter_old, dble(N_chosen), lbl)
+            if (max_angerr > exact_ang_tol) then
+                write(*,"(' Max deviation from 90 degree:',f8.4,' deg (unstrained crystal geometry preserved)')") max_angerr
+            end if
             itrans = 1
             deallocate(found_N, bestP_N, bestAng_N, bestLsum_N, bestAlign_N)
             return
@@ -1416,11 +1467,12 @@ contains
             end if
         end do
 
+        filter_tol = max(5D0, eff_tol)
         if (npar > 0) then
-            if (par_ang(npar) <= 5D0) then
+            if (par_ang(npar) <= filter_tol) then
                 ipar = 0
                 do i = 1, npar
-                    if (par_ang(i) <= 5D0) then
+                    if (par_ang(i) <= filter_tol) then
                         ipar = ipar + 1
                         par_N(ipar) = par_N(i)
                         par_P(:,:,ipar) = par_P(:,:,i)
@@ -1436,13 +1488,20 @@ contains
         if (npar == 0) then
             write(*,"(a,i4,a)") " No orthogonal or improved quasi-orthogonal cell was found within multiplier <=", Nmax, "."
         else
-            write(*,"(a,i4,a)") " No exact orthogonal cell (<= 0.01 deg) was found with multiplier <=", &
-                min(Nmax, auto_Nmax_exact), "."
+            if (user_ang_tol <= exact_ang_tol) then
+                write(*,"(a,i4,a)") " No exact orthogonal cell (<= 0.01 deg) was found with multiplier <=", &
+                    auto_limit, "."
+            else
+                write(*,"(a,f6.2,a,i4,a)") " No cell within allowed deviation (<=", user_ang_tol, &
+                    " deg) was found with multiplier <=", Nmax, "."
+            end if
             write(*,"(a)") " Best orthogonal / quasi-orthogonal supercell candidates found:"
             if (ifPBC == 3) then
-                write(*,"(a)") "   Idx  Mult   Atoms       a(A)      b(A)      c(A)    Alpha     Beta    Gamma   MaxDev(deg)"
+                write(*,"(1x,a4,a5,a7,3a9,3a8,a10)") "Idx", "Mult", "Atoms", &
+                    "a(A)", "b(A)", "c(A)", "Alpha", "Beta", "Gamma", "Dev(deg)"
             else
-                write(*,"(a)") "   Idx  Mult   Atoms       a(A)      b(A)     Gamma   MaxDev(deg)"
+                write(*,"(1x,a4,a5,a7,2a10,a9,a11)") "Idx", "Mult", "Atoms", &
+                    "a(A)", "b(A)", "Gamma", "Dev(deg)"
             end if
             do i = 1, npar
                 call ortho_orient_P(H_old, par_P(:,:,i), ifPBC)
@@ -1452,12 +1511,12 @@ contains
                 if (ifPBC == 3) then
                     L3 = dsqrt(sum(H_test(:,3)**2))*b2a
                     call ct_cell_angles_3d(H_test, ang1, ang2, ang3, max_angerr)
-                    write(*,"(i5,i6,i8,3f10.4,3f9.3,f11.4)") i, par_N(i), ncenter*par_N(i), L1, L2, L3, &
+                    write(*,"(1x,i4,i5,i7,3f9.3,3f8.3,f10.4)") i, par_N(i), ncenter*par_N(i), L1, L2, L3, &
                         ang1, ang2, ang3, max_angerr
                 else
                     ang3 = vecang_arr(H_test(:,1), H_test(:,2))
                     max_angerr = abs(ang3 - 90D0)
-                    write(*,"(i5,i6,i8,2f10.4,f9.3,f11.4)") i, par_N(i), ncenter*par_N(i), L1, L2, ang3, max_angerr
+                    write(*,"(1x,i4,i5,i7,2f10.4,f9.3,f11.4)") i, par_N(i), ncenter*par_N(i), L1, L2, ang3, max_angerr
                 end if
             end do
         end if
@@ -1716,9 +1775,9 @@ contains
     end subroutine
 
     subroutine ortho_search_3d(H_orig, Nmax_in, found_N, bestP_N, bestAng_N, bestLsum_N, bestAlign_N, &
-                               auto_Nmax_ex, exact_tol)
-    double precision, intent(in) :: H_orig(3,3), exact_tol
-    integer, intent(in) :: Nmax_in, auto_Nmax_ex
+                               auto_limit_in, eff_tol_in)
+    double precision, intent(in) :: H_orig(3,3), eff_tol_in
+    integer, intent(in) :: Nmax_in, auto_limit_in
     logical, intent(inout) :: found_N(Nmax_in)
     integer, intent(inout) :: bestP_N(3,3,Nmax_in)
     double precision, intent(inout) :: bestAng_N(Nmax_in), bestLsum_N(Nmax_in), bestAlign_N(Nmax_in)
@@ -1734,7 +1793,7 @@ contains
 
     call ct_lll_3d(H_orig, Hred, U)
     call ortho_consider_cand(H_orig, U, 3, Nmax_in, found_N, bestP_N, bestAng_N, bestLsum_N, bestAlign_N)
-    if (found_N(1) .and. bestAng_N(1) <= 1D-3) return
+    if (found_N(1) .and. bestAng_N(1) <= eff_tol_in) return
 
     call ct_cell_angles_3d(Hred, ang23, ang13, ang12, maxdev_red)
     k_orth = 0
@@ -1804,15 +1863,19 @@ contains
     end block
 
     Hred_inv = invmat_3x3(Hred)
-    tol_passes = (/ 0.05D0, 5.0D0, 15.0D0 /)
+    tol_passes(1) = max(0.05D0, eff_tol_in)
+    tol_passes(2) = max(5.0D0, eff_tol_in)
+    tol_passes(3) = max(15.0D0, eff_tol_in)
 
     do ipass = 1, 3
         tol_pair = tol_passes(ipass)
         if (ipass == 2) then
-            if (any(found_N(1:min(Nmax_in, auto_Nmax_ex)) .and. &
-                    bestAng_N(1:min(Nmax_in, auto_Nmax_ex)) <= exact_tol)) exit
+            if (any(found_N(1:min(Nmax_in, auto_limit_in)) .and. &
+                    bestAng_N(1:min(Nmax_in, auto_limit_in)) <= eff_tol_in)) exit
+            if (tol_passes(2) <= tol_passes(1) + 1D-6) cycle
         else if (ipass == 3) then
-            if (any(found_N .and. bestAng_N <= 5.0D0)) exit
+            if (any(found_N .and. bestAng_N <= max(5.0D0, eff_tol_in))) exit
+            if (tol_passes(3) <= tol_passes(2) + 1D-6) cycle
         end if
 
         sin_tol = dsin(ang2rad(tol_pair))

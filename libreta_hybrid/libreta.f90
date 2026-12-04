@@ -21,8 +21,7 @@ implicit none
     type(eanargs),allocatable :: ean_args(:) ! It is never deallocated!
     
     integer,parameter :: maxidxL = maxL*(maxL+1)/2+maxL+1
-    integer :: maxidxR
-    type(blockargs),allocatable :: block_args(:,:) ! It is never deallocated!
+    type(blockargs),allocatable :: block_args(:) ! Grouped by idxLAB = 1..maxidxL
     
 contains
 
@@ -32,18 +31,33 @@ contains
         real*8 :: eleesp2,Cx,Cy,Cz
         real*8 :: theta(MaxThetaSize)
         real*8 :: C(3)
-        integer :: idxRAB,idxLAB
+        integer :: idxLAB
         ! ================================================
         C(1) = Cx; C(2) = Cy; C(3) = Cz
-        eleesp2 = 0.
+        eleesp2 = 0D0
         do idxLAB = 1,maxidxL
-            do idxRAB = 1,maxidxR
-                if (block_args(idxRAB,idxLAB)%KAB > 0) then
-                    eleesp2 = eleesp2-eanblock(block_args(idxRAB,idxLAB), C, theta)
-                endif
-            enddo
+            if (block_args(idxLAB)%KAB > 0) then
+                eleesp2 = eleesp2-eanblock(block_args(idxLAB), C, theta)
+            endif
         enddo
     end function
+    ! Batched x-line evaluation of electronic ESP at (xarr(1:npts), Cy, Cz).
+    subroutine eleesp2_xline(npts, xarr, Cy, Cz, esp_line)
+    implicit none
+        integer,intent(in) :: npts
+        real*8,intent(in) :: xarr(npts), Cy, Cz
+        real*8,intent(out) :: esp_line(npts)
+        real*8 :: theta(MaxThetaSize)
+        integer :: idxLAB
+        ! ================================================
+        esp_line = 0D0
+        do idxLAB = 1,maxidxL
+            if (block_args(idxLAB)%KAB > 0) then
+                call eanblock_xline(block_args(idxLAB), npts, xarr, Cy, Cz, esp_line, theta)
+            endif
+        enddo
+        esp_line = -esp_line
+    end subroutine
     function eleesp2_slow(Cx,Cy,Cz)
     use defvar
     implicit none
@@ -148,7 +162,7 @@ contains
         !Build shell-pair information.
         if (allocated(ean_args)) deallocate(ean_args)
         allocate(ean_args(neffprimshellpairs))
-        !$OMP parallel do schedule(dynamic) NUM_THREADS(nthreads)
+        !$OMP parallel do schedule(dynamic) private(i,j) NUM_THREADS(nthreads)
         do i = 1,neffprimshells
             do j = 1,i
                 call calceanargs(shell(i),shell(j),ean_args(i*(i-1)/2+j))
@@ -160,77 +174,155 @@ contains
         call initean()        
     end subroutine
     
-    ! Form block information.
+    ! Fast rigorous screening for shell pair (shell1, shell2):
+    ! Returns .true. iff the proven supremum bound on |V_ab(C)| over all C in R^3 exceeds PairTol.
+    ! Because the bound scales as p^(-(LA+LB+2)/2)*sum|primP|, it cancels the GTF normalization
+    ! factors in primP and stays accurate for arbitrarily diffuse functions of any angular momentum.
+    logical function shellpair_active(shell1, shell2, PairTol)
+        type(shinfo),intent(in) :: shell1, shell2
+        real*8,intent(in) :: PairTol
+        integer :: LA, LB, n1, n2, i1, i2
+        real*8 :: expA, expB, p, mu, AB(3), AB2, muAB2, MAB
+        real*8 :: PA_norm, PB_norm, facA, facB, sumD, val, bound
+        real*8,parameter :: PI4 = 12.56637061435917295385D0
+        ! ================================================
+        shellpair_active = .false.
+        expA = shell1%exponent
+        expB = shell2%exponent
+        p = expA + expB
+        mu = expA * expB / p
+        AB = shell1%center - shell2%center
+        AB2 = AB(1)*AB(1) + AB(2)*AB(2) + AB(3)*AB(3)
+        muAB2 = mu * AB2
+        ! Immediate reject when exp(-mu*AB^2) < 7e-66
+        if (muAB2 > 150D0) return
+
+        LA = shell1%L
+        LB = shell2%L
+        n1 = (LA + 1)*(LA + 2)/2
+        n2 = (LB + 1)*(LB + 2)/2
+        sumD = 0D0
+        do i1 = 1, n1
+            do i2 = 1, n2
+                sumD = sumD + abs(primP(shell1%indices(i1), shell2%indices(i2)))
+            enddo
+        enddo
+        if (sumD == 0D0) return
+
+        ! Include factor 2 for off-diagonal shell pairs (matching formblock's Dtmp*2)
+        if (shell1%indices(1) /= shell2%indices(1)) sumD = sumD * 2D0
+
+        MAB = exp(-muAB2)
+        if (LA == 0 .and. LB == 0) then
+            ! Exact supremum of |V_ss(C)| over all C in R^3
+            bound = (0.5D0 * PI4 / p) * MAB * sumD
+        else
+            ! Proven supremum bound over all C in R^3:
+            ! (4*pi/p)*exp(-mu*AB^2)*(|PA|+sqrt(2*LA/p))^LA*(|PB|+sqrt(2*LB/p))^LB * sum|D|
+            val = sqrt(AB2)
+            if (LA > 0) then
+                PA_norm = (expB / p) * val
+                facA = (PA_norm + sqrt(dble(2*LA) / p))**LA
+            else
+                facA = 1D0
+            endif
+            if (LB > 0) then
+                PB_norm = (expA / p) * val
+                facB = (PB_norm + sqrt(dble(2*LB) / p))**LB
+            else
+                facB = 1D0
+            endif
+            bound = (PI4 / p) * MAB * facA * facB * sumD
+        endif
+        if (bound > PairTol) shellpair_active = .true.
+    end function
+
+    ! Form block information (grouped solely by angular-momentum class idxLAB = 1..maxidxL).
     subroutine formblock()
     use defvar
-        real*8,parameter :: ZeroNorm = 1.E-7
-        integer,allocatable :: iK(:,:)
-        type(eanargs),allocatable :: ean_args(:)
+        real*8,parameter :: PairTol = 1D-12
+        integer,allocatable :: row_off(:,:)
+        integer :: lcnt(maxidxL), pos(maxidxL)
         type(eanargs) :: ean_args0
-        integer :: i,j,k,KAB,idxLAB,idxRAB
+        real*8 :: Dtmp(((MaxL+1)*(MaxL+2)/2)**2)
+        integer :: i,j,k,KAB,idxLAB,spsz,LA,LB,cnt
         ! ================================================
         ! Preparation.
-        if(allocated(block_args)) deallocate(block_args)
-        maxidxR = ncenter*ncenter
-        allocate(block_args(maxidxR,maxidxL))
-        allocate(iK(maxidxR,maxidxL))
+        if (allocated(block_args)) deallocate(block_args)
+        allocate(block_args(maxidxL))
         do idxLAB = 1,maxidxL
-            do idxRAB = 1,maxidxR
-                block_args(idxRAB,idxLAB)%KAB = 0
-            enddo
+            block_args(idxLAB)%KAB = 0
+            block_args(idxLAB)%idxLAB = idxLAB
         enddo
-        allocate(ean_args(neffprimshellpairs))
+        allocate(row_off(maxidxL, neffprimshells))
+        ! Pass 1: count screened-in primitive shell pairs per (idxLAB, row i) in parallel.
+        !$OMP parallel do schedule(dynamic) private(i,j,LA,LB,idxLAB,lcnt) NUM_THREADS(nthreads)
         do i = 1,neffprimshells
+            lcnt = 0
             do j = 1,i
-                call calceanargs(shell(i),shell(j),ean_args0)
-                idxRAB = ean_args0%idxRAB
-                idxLAB = ean_args0%idxLAB
-                block_args(idxRAB,idxLAB)%KAB = block_args(idxRAB,idxLAB)%KAB+1
-                block_args(idxRAB,idxLAB)%AB = ean_args0%AB
-                block_args(idxRAB,idxLAB)%idxLAB = idxLAB
-                ean_args(i*(i-1)/2+j) = ean_args0
+                if (shellpair_active(shell(i), shell(j), PairTol)) then
+                    LA = max(shell(i)%L, shell(j)%L)
+                    LB = min(shell(i)%L, shell(j)%L)
+                    idxLAB = LA*(LA+1)/2 + LB + 1
+                    lcnt(idxLAB) = lcnt(idxLAB) + 1
+                endif
             enddo
+            row_off(:, i) = lcnt(:)
         enddo
-        ! Allocation.
+        !$OMP end parallel do
+        ! Prefix sum to obtain deterministic lock-free write offsets per row.
         do idxLAB = 1,maxidxL
-            do idxRAB = 1,maxidxR
-                KAB = block_args(idxRAB,idxLAB)%KAB
-                if(KAB > 0) then            
-                    allocate(block_args(idxRAB,idxLAB)%p(KAB))
-                    allocate(block_args(idxRAB,idxLAB)%rec_p2(KAB))
-                    allocate(block_args(idxRAB,idxLAB)%MABdps(KAB))
-                    allocate(block_args(idxRAB,idxLAB)%centerP(3,KAB))
-                    allocate(block_args(idxRAB,idxLAB)%PA(3,KAB))
-                    allocate(block_args(idxRAB,idxLAB)%D(KAB,ShellPairSize(idxLAB)))
-                    allocate(block_args(idxRAB,idxLAB)%maxD(KAB))
+            KAB = 0
+            do i = 1,neffprimshells
+                cnt = row_off(idxLAB, i)
+                row_off(idxLAB, i) = KAB
+                KAB = KAB + cnt
+            enddo
+            block_args(idxLAB)%KAB = KAB
+            if (KAB > 0) then
+                allocate(block_args(idxLAB)%p(KAB))
+                allocate(block_args(idxLAB)%rec_p2(KAB))
+                allocate(block_args(idxLAB)%MABdps(KAB))
+                allocate(block_args(idxLAB)%centerP(3,KAB))
+                allocate(block_args(idxLAB)%PA(3,KAB))
+                allocate(block_args(idxLAB)%Dtilde(CTRSize(idxLAB),KAB))
+                if (MPSize(idxLAB) > 0) then
+                    allocate(block_args(idxLAB)%mp(MPSize(idxLAB),KAB))
+                endif
+            endif
+        enddo
+        ! Pass 2: store screened-in pairs and pre-transform density via adjoint HRR in parallel.
+        !$OMP parallel do schedule(dynamic) private(i,j,k,KAB,idxLAB,spsz,pos,ean_args0,Dtmp) NUM_THREADS(nthreads)
+        do i = 1,neffprimshells
+            pos(:) = row_off(:, i)
+            do j = 1,i
+                if (.not. shellpair_active(shell(i), shell(j), PairTol)) cycle
+                call calceanargs(shell(i),shell(j),ean_args0)
+                idxLAB = ean_args0%idxLAB
+                pos(idxLAB) = pos(idxLAB) + 1
+                KAB = pos(idxLAB)
+                block_args(idxLAB)%p(KAB) = ean_args0%p
+                block_args(idxLAB)%rec_p2(KAB) = ean_args0%rec_p2
+                block_args(idxLAB)%MABdps(KAB) = ean_args0%MABdps
+                block_args(idxLAB)%centerP(:,KAB) = ean_args0%centerP
+                block_args(idxLAB)%PA(:,KAB) = ean_args0%PA
+                spsz = ShellPairSize(idxLAB)
+                do k = 1,spsz
+                    Dtmp(k) = primP(ean_args0%indices1(k),ean_args0%indices2(k))
+                enddo
+                if (ean_args0%indices1(1) /= ean_args0%indices2(1)) then
+                    Dtmp(1:spsz) = Dtmp(1:spsz)*2D0
+                endif
+                call adjoint_hrr(LAofIdx(idxLAB), LBofIdx(idxLAB), ean_args0%AB, Dtmp(1:spsz), &
+                    block_args(idxLAB)%Dtilde(:,KAB))
+                if (MPSize(idxLAB) > 0) then
+                    call build_multipole(LAofIdx(idxLAB), LBofIdx(idxLAB), ean_args0%p, ean_args0%MABdps, &
+                        ean_args0%PA, block_args(idxLAB)%Dtilde(:,KAB), block_args(idxLAB)%mp(:,KAB))
                 endif
             enddo
         enddo
-        ! Form block data.
-        iK = 0
-        do i = 1,neffprimshells
-            do j = 1,i
-                call calceanargs(shell(i),shell(j),ean_args0)
-                idxLAB = ean_args0%idxLAB
-                idxRAB = ean_args0%idxRAB
-                iK(idxRAB,idxLAB) = iK(idxRAB,idxLAB)+1
-                KAB = iK(idxRAB,idxLAB)
-                block_args(idxRAB,idxLAB)%p(KAB) = ean_args0%p
-                block_args(idxRAB,idxLAB)%rec_p2(KAB) = ean_args0%rec_p2
-                block_args(idxRAB,idxLAB)%MABdps(KAB) = ean_args0%MABdps
-                block_args(idxRAB,idxLAB)%centerP(:,KAB) = ean_args0%centerP
-                block_args(idxRAB,idxLAB)%PA(:,KAB) = ean_args0%PA
-                do k = 1,ShellPairSize(idxLAB)
-                    block_args(idxRAB,idxLAB)%D(KAB,k) = primP(ean_args0%indices1(k),ean_args0%indices2(k))
-                enddo
-                if (ean_args0%indices1(1) /= ean_args0%indices2(1)) then
-                    block_args(idxRAB,idxLAB)%D(KAB,:) = block_args(idxRAB,idxLAB)%D(KAB,:)*2
-                endif                
-                block_args(idxRAB,idxLAB)%maxD(KAB) = ean_args0%maxD
-            enddo
-        enddo
-        deallocate(iK)
-        !deallocate(ean_args)
+        !$OMP end parallel do
+        deallocate(row_off)
     end subroutine
     
     ! Calculate arguments for ean calculation.
@@ -296,10 +388,10 @@ contains
     subroutine formshell()
     use defvar
     implicit none
-        integer :: i,iprim,ishell,j,k,iwalltime1,iwalltime2,naint,nbint,ibbeg,ibend
+        integer :: i,iprim,ishell,j
         type(primtype),allocatable :: effb(:)
         logical,allocatable :: bflag(:)
-        real*8,allocatable :: effCO(:,:),primPB(:,:)
+        real*8,allocatable :: effCO(:,:)
         ! ================================================
         !Generate effb.
         allocate(effb(nprims));
@@ -322,6 +414,7 @@ contains
         deallocate(bflag)
         ! Build shell.
         neffprimshells = nprims ! An initial guess.
+        if (allocated(shell)) deallocate(shell)
         allocate(shell(neffprimshells))        
         ishell = 1
         iprim = 1
@@ -332,12 +425,7 @@ contains
                 shell(ishell)%exponent = effb(iprim)%exp
                 shell(ishell)%centeridx = effb(iprim)%center
                 shell(ishell)%L = 0
-                do i= 1,neffprims
-                    if (effb(i)%center == effb(iprim)%center .and. effb(i)%exp == effb(iprim)%exp .and. &
-                        effb(i)%type == 1) then
-                        shell(ishell)%indices(1) = i
-                    endif          
-                enddo
+                shell(ishell)%indices(1) = iprim
                 ishell = ishell+1
             endif
             ! P
@@ -465,76 +553,94 @@ contains
         deallocate(effb)   
         neffprimshells = ishell-1
         neffprimshellpairs = neffprimshells*(neffprimshells+1)/2
-        ! Calculate density matrix.
-        allocate(primP(neffprims, neffprims))
-        !call walltime(iwalltime1)
-        primP=0
-        naint=nint(naelec)
-        nbint=nint(nbelec)
-        if (wfntype==0) then !R wavefunction
-            !Use parallelized MKL to speed up
-            primP=matmul_blas(transpose(effCO(1:naint,1:neffprims)),effCO(1:naint,1:neffprims),neffprims,neffprims,0,0)
-            !!$OMP PARALLEL DO SHARED(primP) PRIVATE(i,j,k) schedule(auto) NUM_THREADS(nthreads)
-            !do i = 1,neffprims
-            !    do j = 1,neffprims
-            !        do k = 1,naint
-            !            primP(i,j) = primP(i,j)+effCO(k,i)*effCO(k,j)
-            !        enddo
-            !    enddo
-            !enddo
-            !!$OMP END PARALLEL DO
-            primP=primP*2
-        else if (wfntype==1) then !U wavefunction
-            do ibbeg=1,nmo
-	            if (MOtype(ibbeg)==2) exit
-            end do
-            ibend=ibbeg-1+nbint
-            !Use parallelized MKL to speed up, but problematic in some cases
-            primP=matmul_blas(transpose(effCO(1:naint,1:neffprims)),effCO(1:naint,1:neffprims),neffprims,neffprims,0,0)
-            if (nbint>0) then
-                allocate(primPB(neffprims,neffprims))
-                primPB=matmul_blas(transpose(effCO(ibbeg:ibend,1:neffprims)),effCO(ibbeg:ibend,1:neffprims),neffprims,neffprims,0,0)
-                primP=primP+primPB
-                deallocate(primPB)
-            end if
-            !!$OMP PARALLEL DO SHARED(primP) PRIVATE(i,j,k) schedule(auto) NUM_THREADS(nthreads)
-            !do i = 1,neffprims
-            !    do j = 1,neffprims
-            !        do k = 1,naint
-            !            primP(i,j) = primP(i,j)+effCO(k,i)*effCO(k,j)
-            !        enddo
-            !        if (nbint>0) then
-            !            do k = ibbeg,ibend
-            !                primP(i,j) = primP(i,j)+effCO(k,i)*effCO(k,j)
-            !            enddo
-            !        end if
-            !    enddo
-            !enddo
-            !!$OMP END PARALLEL DO
-        else !RO wavefunction, or natural orbitals (MOocc must be explicitly taken into account)
-            !$OMP PARALLEL DO SHARED(primP) PRIVATE(i,j,k) schedule(auto) NUM_THREADS(nthreads)
-            do i = 1,neffprims
-                do j = 1,neffprims
-                    do k = 1,nmo
-                        primP(i,j) = primP(i,j)+MOocc(k)*effCO(k,i)*effCO(k,j)
-                    enddo
-                enddo
-            enddo
-            !$OMP END PARALLEL DO
-        end if
+        ! Build primitive density matrix primP(neffprims, neffprims) via BLAS.
+        call build_primP(effCO)
         deallocate(effCO)
         !call walltime(iwalltime2)
         !write(*,"(' Calculation took up wall clock time',i10,' s')") iwalltime2-iwalltime1
+    end subroutine
+
+    ! Construct primitive-GTF density matrix primP(1:neffprims, 1:neffprims) using BLAS.
+    ! Respects imodwfn==1 (modified integer occupations) and uses DGEMM for all wavefunction types.
+    subroutine build_primP(effCO)
+    use defvar
+    implicit none
+        real*8,intent(in) :: effCO(:,:)
+        real*8,allocatable :: tmpA(:,:), tmpB(:,:)
+        integer :: i, k, naint, nbint, ibbeg, ibend, nocc, iocc
+        ! ================================================
+        if (allocated(primP)) deallocate(primP)
+        allocate(primP(neffprims, neffprims))
+        primP = 0D0
+        naint = nint(naelec)
+        nbint = nint(nbelec)
+        if (wfntype == 0 .and. imodwfn == 0) then ! Unmodified R wavefunction
+            if (naint > 0) then
+                allocate(tmpA(neffprims, naint))
+                do k = 1, naint
+                    tmpA(:, k) = effCO(k, 1:neffprims)
+                enddo
+                primP = matmul_blas(tmpA, tmpA, neffprims, neffprims, 0, 1)
+                primP = primP * 2D0
+                deallocate(tmpA)
+            endif
+        else if (wfntype == 1 .and. imodwfn == 0) then ! Unmodified U wavefunction
+            if (naint > 0) then
+                allocate(tmpA(neffprims, naint))
+                do k = 1, naint
+                    tmpA(:, k) = effCO(k, 1:neffprims)
+                enddo
+                primP = matmul_blas(tmpA, tmpA, neffprims, neffprims, 0, 1)
+                deallocate(tmpA)
+            endif
+            if (nbint > 0) then
+                ibbeg = nmo + 1
+                do k = 1, nmo
+                    if (MOtype(k) == 2) then
+                        ibbeg = k
+                        exit
+                    endif
+                enddo
+                ibend = ibbeg - 1 + nbint
+                if (ibend <= nmo) then
+                    allocate(tmpA(neffprims, nbint))
+                    do k = 1, nbint
+                        tmpA(:, k) = effCO(ibbeg + k - 1, 1:neffprims)
+                    enddo
+                    primP = primP + matmul_blas(tmpA, tmpA, neffprims, neffprims, 0, 1)
+                    deallocate(tmpA)
+                endif
+            endif
+        else ! RO wavefunction, post-HF / natural orbitals, or modified occupations (imodwfn==1)
+            nocc = 0
+            do k = 1, nmo
+                if (MOocc(k) /= 0D0) nocc = nocc + 1
+            enddo
+            if (nocc > 0) then
+                allocate(tmpA(neffprims, nocc), tmpB(neffprims, nocc))
+                iocc = 0
+                do k = 1, nmo
+                    if (MOocc(k) == 0D0) cycle
+                    iocc = iocc + 1
+                    do i = 1, neffprims
+                        tmpA(i, iocc) = effCO(k, i)
+                        tmpB(i, iocc) = MOocc(k) * effCO(k, i)
+                    enddo
+                enddo
+                primP = matmul_blas(tmpA, tmpB, neffprims, neffprims, 0, 1)
+                deallocate(tmpA, tmpB)
+            endif
+        endif
     end subroutine
     
     subroutine formshell_slow(shell)
     use defvar
     implicit none
         type(shinfo),allocatable,intent(out) :: shell(:)
-        integer :: i,iprim,ishell,j,k,iwalltime1,iwalltime2,naint,nbint,ibbeg,ibend
+        integer :: i,iprim,ishell,j
         type(primtype),allocatable :: effb(:)
         logical,allocatable :: bflag(:)
-        real*8,allocatable :: effCO(:,:),primPB(:,:)
+        real*8,allocatable :: effCO(:,:)
         ! ================================================
         !Generate effb.
         !Sobereva: Also constructing GTFmapping
@@ -562,6 +668,7 @@ contains
         deallocate(bflag)
         ! Build shell.
         neffprimshells = nprims ! An initial guess.
+        if (allocated(shell)) deallocate(shell)
         allocate(shell(neffprimshells))        
         ishell = 1
         iprim = 1
@@ -570,19 +677,16 @@ contains
             if (effb(iprim)%type == 1) then
                 shell(ishell)%center = (/a(effb(iprim)%center)%x,a(effb(iprim)%center)%y,a(effb(iprim)%center)%z/)
                 shell(ishell)%exponent = effb(iprim)%exp
+                shell(ishell)%centeridx = effb(iprim)%center
                 shell(ishell)%L = 0
-                do i= 1,neffprims
-                    if (effb(i)%center == effb(iprim)%center .and. effb(i)%exp == effb(iprim)%exp .and. &
-                        effb(i)%type == 1) then
-                        shell(ishell)%indices(1) = i
-                    endif          
-                enddo
+                shell(ishell)%indices(1) = iprim
                 ishell = ishell+1
             endif
             ! P
             if (effb(iprim)%type == 2) then
                 shell(ishell)%center = (/a(effb(iprim)%center)%x,a(effb(iprim)%center)%y,a(effb(iprim)%center)%z/)
                 shell(ishell)%exponent = effb(iprim)%exp
+                shell(ishell)%centeridx = effb(iprim)%center
                 shell(ishell)%L = 1
                 do i= 1,neffprims
                     if (effb(i)%center == effb(iprim)%center .and. effb(i)%exp == effb(iprim)%exp .and. &
@@ -598,6 +702,7 @@ contains
             if (effb(iprim)%type == 5) then
                 shell(ishell)%center = (/a(effb(iprim)%center)%x,a(effb(iprim)%center)%y,a(effb(iprim)%center)%z/)
                 shell(ishell)%exponent = effb(iprim)%exp
+                shell(ishell)%centeridx = effb(iprim)%center
                 shell(ishell)%L = 2
                 do i=1,neffprims
                     if (effb(i)%center == effb(iprim)%center .and. effb(i)%exp == effb(iprim)%exp .and. &
@@ -616,6 +721,7 @@ contains
             if (effb(iprim)%type == 11) then
                 shell(ishell)%center = (/a(effb(iprim)%center)%x,a(effb(iprim)%center)%y,a(effb(iprim)%center)%z/)
                 shell(ishell)%exponent = effb(iprim)%exp
+                shell(ishell)%centeridx = effb(iprim)%center
                 shell(ishell)%L = 3
                 do i=1,neffprims
                     if (effb(i)%center == effb(iprim)%center .and. effb(i)%exp == effb(iprim)%exp .and. &
@@ -638,6 +744,7 @@ contains
             if (effb(iprim)%type == 21) then
                 shell(ishell)%center = (/a(effb(iprim)%center)%x,a(effb(iprim)%center)%y,a(effb(iprim)%center)%z/)
                 shell(ishell)%exponent = effb(iprim)%exp
+                shell(ishell)%centeridx = effb(iprim)%center
                 shell(ishell)%L = 4
                 do i=1,neffprims
                     if (effb(i)%center == effb(iprim)%center .and. effb(i)%exp == effb(iprim)%exp .and. &
@@ -665,6 +772,7 @@ contains
             if (effb(iprim)%type == 36) then
                 shell(ishell)%center = (/a(effb(iprim)%center)%x,a(effb(iprim)%center)%y,a(effb(iprim)%center)%z/)
                 shell(ishell)%exponent = effb(iprim)%exp
+                shell(ishell)%centeridx = effb(iprim)%center
                 shell(ishell)%L = 5
                 do i=1,neffprims
                     if (effb(i)%center == effb(iprim)%center .and. effb(i)%exp == effb(iprim)%exp .and. &
@@ -699,63 +807,8 @@ contains
         deallocate(effb)   
         neffprimshells = ishell-1
         neffprimshellpairs = neffprimshells*(neffprimshells+1)/2
-        ! Calculate density matrix.
-        if (allocated(primP)) deallocate(primP)
-        allocate(primP(neffprims, neffprims))
-        !call walltime(iwalltime1)
-        primP=0
-        naint=nint(naelec)
-        nbint=nint(nbelec)
-        if (wfntype==0) then !R wavefunction
-            primP=matmul_blas(transpose(effCO(1:naint,1:neffprims)),effCO(1:naint,1:neffprims),neffprims,neffprims,0,0) !Use parallelized MKL to speed up
-            !!$OMP PARALLEL DO SHARED(primP) PRIVATE(i,j,k) schedule(auto) NUM_THREADS(nthreads)
-            !do i = 1,neffprims
-            !    do j = 1,neffprims
-            !        do k = 1,naint
-            !            primP(i,j) = primP(i,j)+effCO(k,i)*effCO(k,j)
-            !        enddo
-            !    enddo
-            !enddo
-            !!$OMP END PARALLEL DO
-            primP=primP*2
-        else if (wfntype==1) then !U wavefunction
-            do ibbeg=1,nmo
-	            if (MOtype(ibbeg)==2) exit
-            end do
-            ibend=ibbeg-1+nbint
-            !Use parallelized MKL to speed up
-            primP=matmul_blas(transpose(effCO(1:naint,1:neffprims)),effCO(1:naint,1:neffprims),neffprims,neffprims,0,0)
-            if (nbint>0) then
-                allocate(primPB(neffprims,neffprims))
-                primPB=matmul_blas(transpose(effCO(ibbeg:ibend,1:neffprims)),effCO(ibbeg:ibend,1:neffprims),neffprims,neffprims,0,0)
-                primP=primP+primPB
-                deallocate(primPB)
-            end if
-            !!$OMP PARALLEL DO SHARED(primP) PRIVATE(i,j,k) schedule(auto) NUM_THREADS(nthreads)
-            !do i = 1,neffprims
-            !    do j = 1,neffprims
-            !        do k = 1,naint
-            !            primP(i,j) = primP(i,j)+effCO(k,i)*effCO(k,j)
-            !        enddo
-            !        if (nbint>0) then
-            !            do k = ibbeg,ibend
-            !                primP(i,j) = primP(i,j)+effCO(k,i)*effCO(k,j)
-            !            enddo
-            !        end if
-            !    enddo
-            !enddo
-            !!$OMP END PARALLEL DO
-        else !RO wavefunction, or natural orbitals (MOocc must be explicitly taken into account)
-            !$OMP PARALLEL DO SHARED(primP) PRIVATE(i,j,k) schedule(auto) NUM_THREADS(nthreads)
-            do i = 1,neffprims
-                do j = 1,neffprims
-                    do k = 1,nmo
-                        primP(i,j) = primP(i,j)+MOocc(k)*effCO(k,i)*effCO(k,j)
-                    enddo
-                enddo
-            enddo
-            !$OMP END PARALLEL DO
-        end if
+        ! Build primitive density matrix primP(neffprims, neffprims) via BLAS.
+        call build_primP(effCO)
         deallocate(effCO)
         !call walltime(iwalltime2)
         !write(*,"(' Calculation took up wall clock time',i10,' s')") iwalltime2-iwalltime1

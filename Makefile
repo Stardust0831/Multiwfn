@@ -20,7 +20,7 @@ DFTxclib.o edflib.o fparser.o fileIO.o spectrum.o DOS.o Multiwfn.o 0123dim.o LSB
 population.o frj.o orbcomp.o bondorder.o topology.o excittrans.o otherfunc.o \
 otherfunc2.o otherfunc3.o O1.o surfana.o procgriddata.o AdNDP.o fuzzy.o CDA.o basin.o \
 orbloc.o visweak.o EDA.o CDFT.o ETS_NOCV.o atmraddens.o NAONBO.o grid.o PBC.o hyper_polar.o deloc_aromat.o cp2kmate.o \
-minpack.o blockhrr_012345.o ean.o hrr_012345.o eanvrr_012345.o boysfunc.o naiveeri.o ryspoly.o 2eint.o 2F2.f90.o
+minpack.o ean.o hrr_012345.o eanvrr_012345.o boysfunc.o naiveeri.o ryspoly.o 2eint.o 2F2.f90.o
 
 objects_noGUI = noGUI/dislin_d_empty.o noGUI/mouse_rotate_empty.o #Dummy subroutines for noGUI version
 
@@ -55,16 +55,16 @@ clean:
 #Only clean Multiwfn files, compiled libreta files are not affected
 cleanmultiwfn:
 	mkdir tmplib
-	mv libreta.o ean.o hrr_012345.o blockhrr_012345.o eanvrr_012345.o boysfunc.o \
-	libreta.mod hrr.mod blockhrr.mod ean.mod eanvrr.mod boysfunc.mod tmplib
+	mv libreta.o ean.o hrr_012345.o eanvrr_012345.o boysfunc.o \
+	libreta.mod hrr.mod ean.mod eanvrr.mod boysfunc.mod tmplib
 	rm -f $(EXE) *.o *.mod
 	mv tmplib/* ./
 	rm -r tmplib
 
 #Only clean libreta files, Multiwfn libreta files are not affected
 cleanlibreta:
-	rm -f $(EXE) libreta.o ean.o hrr_012345.o blockhrr_012345.o eanvrr_012345.o \
-	boysfunc.o libreta.mod hrr.mod blockhrr.mod ean.mod eanvrr.mod boysfunc.mod
+	rm -f $(EXE) libreta.o ean.o hrr_012345.o eanvrr_012345.o \
+	boysfunc.o libreta.mod hrr.mod ean.mod eanvrr.mod boysfunc.mod
 
 
 #Define modules that used by other files
@@ -247,25 +247,22 @@ cp2kmate.o : cp2kmate.f90 $(modules)
 
 # Interfaces of libreta-ESP to Multiwfn
 
-libreta.o: ${LIBRETAPATH}/libreta.f90 hrr_012345.o blockhrr_012345.o ean.o eanvrr_012345.o boysfunc.o
+libreta.o: ${LIBRETAPATH}/libreta.f90 define.o util.o hrr_012345.o ean.o eanvrr_012345.o boysfunc.o
 	$(FC) $(OPT) -c ${LIBRETAPATH}/libreta.f90
 
 
 # Pure libreta files for ESP
 
 hrr_012345.o: ${LIBRETAPATH}/hrr_012345.f90
-	$(FC) $(OPT) -diag-disable 6843 $(SIMD) -c ${LIBRETAPATH}/hrr_012345.f90
-
-blockhrr_012345.o: ${LIBRETAPATH}/blockhrr_012345.f90
-	$(FC) -O1 -diag-disable 6843 $(SIMD) -c ${LIBRETAPATH}/blockhrr_012345.f90
+	$(FC) $(OPT) -no-ip -diag-disable 6843 $(SIMD) -c ${LIBRETAPATH}/hrr_012345.f90
 
 ean.o: ${LIBRETAPATH}/ean.f90 hrr_012345.o eanvrr_012345.o boysfunc.o ${LIBRETAPATH}/ean_data1.h ${LIBRETAPATH}/ean_data2.h
 	$(FC) $(OPT) -c ${LIBRETAPATH}/ean.f90
 
 eanvrr_012345.o: ${LIBRETAPATH}/eanvrr_012345.f90 boysfunc.o
-	$(FC) $(OPT) -c ${LIBRETAPATH}/eanvrr_012345.f90
+	$(FC) $(OPT) -no-ip -c ${LIBRETAPATH}/eanvrr_012345.f90
 
-boysfunc.o: ${LIBRETAPATH}/boysfunc.f90 ${LIBRETAPATH}/boysfunc_data1.h ${LIBRETAPATH}/boysfunc_data2.h
+boysfunc.o: ${LIBRETAPATH}/boysfunc.f90 ${LIBRETAPATH}/boysfunc_data1.h
 	$(FC) $(OPT) -c ${LIBRETAPATH}/boysfunc.f90
 
 

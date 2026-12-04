@@ -19,10 +19,10 @@ implicit none
     real*8,intent(in) :: d, RD(3)
     integer,intent(in) :: lxD, lyD, lzD
     real*8,intent(out) :: xyzG
-    real*8,parameter :: PI = 3.14159265358979323846264338327950
+    real*8,parameter :: PI = 3.14159265358979323846264338327950D0
     real*8 :: p, mu, RAB(3), RP(3), RPA(3), RPB(3), KAB
     real*8 :: q, nu, RCD(3), RQ(3), RQC(3), RQD(3), KCD
-    real*8 :: alpha, RPQ(3), norm, normG
+    real*8 :: alpha, RPQ(3), normG
     integer :: gamma, i
     real*8 :: beta, roots(25), weights(25)
     real*8 :: xG, yG, zG
@@ -44,8 +44,7 @@ implicit none
     KCD = exp(-nu*dot_product(RCD, RCD))
     RPQ = RP-RQ
     alpha = p*q/(p+q)
-    norm = 1.
-    normG = 2*(PI**2.5)/p/q/sqrt(p+q)
+    normG = 2D0*(PI**2.5D0)/p/q/sqrt(p+q)
     ! Calculate Rys roots and weights.
     gamma = (lxA+lxB+lxC+lxD+lyA+lyB+lyC+lyD+lzA+lzB+lzC+lzD)/2+1
     beta = alpha*dot_product(RPQ, RPQ)
@@ -54,7 +53,7 @@ implicit none
     if (gamma == 5) call calcryspoly_5(beta, roots, weights) 
     if (gamma >= 6) call calcryspoly_ge6(gamma, beta, roots, weights) 
     ! Loop over roots and weights.
-    xyzG = 0
+    xyzG = 0D0
     do i = 1, gamma, 1
         call naive_eri_core(lxA, lxB, lxC, lxD, RPA(1), RPB(1), RQC(1), RQD(1), p, q, RPQ(1), alpha, roots(i), xG)
         call naive_eri_core(lyA, lyB, lyC, lyD, RPA(2), RPB(2), RQC(2), RQD(2), p, q, RPQ(2), alpha, roots(i), yG)
@@ -64,29 +63,29 @@ implicit none
     xyzG = xyzG*normG*KAB*KCD
 end subroutine
 
-subroutine naive_eri_core(lA, lB, lC, lD, RPA, RPB, RQC, RQD, p, q, RPQ, alpha, root, result)
+recursive subroutine naive_eri_core(lA, lB, lC, lD, RPA, RPB, RQC, RQD, p, q, RPQ, alpha, root, result)
 implicit none
     integer, intent(in) :: lA, lB, lC, lD
     real*8, intent(in) :: RPA, RPB, RQC, RQD, p, q, RPQ, alpha, root
     real*8, intent(out) :: result
     integer lABCD, iABCD, iA, iB, iC, iD
-    real*8 :: GABCD(25, 25, 25, 25), CA, CB, CC, CD, CAB, CCD, C0
+    real*8 :: GABCD(lA+1, lB+1, lC+1, lD+1), CA, CB, CC, CD, CAB, CCD, C0
     ! ================================================
     lABCD = lA+lB+lC+lD    
     CA = RPA-root*RPQ*alpha/p
     CB = RPB-root*RPQ*alpha/p
     CC = RQC+root*RPQ*alpha/q
     CD = RQD+root*RPQ*alpha/q
-    CAB = 0.5/p*(1.-alpha/p*root)
-    CCD = 0.5/q*(1.-alpha/q*root)
-    C0 = 0.5/(p+q)*root
-    GABCD(1, 1, 1, 1) = 1
+    CAB = 0.5D0/p*(1D0-alpha/p*root)
+    CCD = 0.5D0/q*(1D0-alpha/q*root)
+    C0 = 0.5D0/(p+q)*root
+    GABCD(1, 1, 1, 1) = 1D0
     do iABCD = 1, lABCD, 1
         do iA = 0, lA, 1
             do iB = 0, lB, 1
                 do iC = 0, lC, 1
                     iD = iABCD-iA-iB-iC
-                    if (iD < 0) cycle
+                    if (iD < 0 .or. iD > lD) cycle
                     if (iA >= 1) then
                         GABCD(iA+1, iB+1, iC+1, iD+1) = CA*GABCD(iA, iB+1, iC+1, iD+1)
                         if (iA >= 2) GABCD(iA+1, iB+1, iC+1, iD+1) = &

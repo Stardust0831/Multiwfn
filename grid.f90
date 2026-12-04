@@ -10,6 +10,7 @@ subroutine savecubmat(functype,infomode,iorb)
 use defvar
 use util
 use functions
+use libreta, only: eleesp2_xline
 implicit real*8 (a-h,o-z)
 integer :: infomode,functype,iorb !Calculate which orbital wavefunction for fmo routine
 real*8 xarr(nx),yarr(ny),zarr(nz)
@@ -143,10 +144,8 @@ end if
 call walltime(iwalltime1)
 
 !If the function to be calculated is related to ESP, initialize LIBRETA so that faster code will be used
-nthreads_old=nthreads
 if (ifdoESP(functype).and.(iESPcode==2.or.iESPcode==3)) then
     call doinitlibreta(1)
-    if (isys==1.and.nthreads>12) nthreads=12
 end if
 
 !Start calculation of grid data!!!!!!!!!!!!
@@ -157,27 +156,34 @@ cubmat=0
 !$OMP PARALLEL DO SHARED(cubmat,ifinish,ishowprog) PRIVATE(i,j,k,tmpx,tmpy,tmpz,densval) schedule(dynamic) NUM_THREADS(nthreads) collapse(2)
 do k=1,nz
 	do j=1,ny
-		do i=1,nx
-            if (ifPBC==0) then
-			    tmpx=xarr(i)
-                tmpy=yarr(j)
-                tmpz=zarr(k)
-            else !In the case of PBC, calculate x,y,z of points according grid vector
-                call getgridxyz(i,j,k,tmpx,tmpy,tmpz)
-            end if
-			if (functype==1513) then !Only involved by funcvsfunc routine, when RDG and sign(lambda2)rho is combined
-				call signlambda2rho_IRI_RDG(1,tmpx,tmpy,tmpz,cubmat(i,j,k),cubmattmp(i,j,k))
-			else if (functype==1614) then !Only involved by funcvsfunc routine, when promolecular RDG and sign(lambda2)rho is combined
-				call signlambda2rho_RDG_prodens(tmpx,tmpy,tmpz,cubmat(i,j,k),cubmattmp(i,j,k))
-            else if (functype==1599) then !Only involved by funcvsfunc routine, when IRI and sign(lambda2)rho is combined
-                call IRI_s2lr(tmpx,tmpy,tmpz,cubmat(i,j,k),cubmattmp(i,j,k))
-			else
-				if (functype==12.and.ESPrhoiso/=0) then
-					if (.not.boundgrd(i,j,k)) cycle
-                end if
-				cubmat(i,j,k)=calcfuncall(functype,tmpx,tmpy,tmpz)
-			end if
-		end do
+		if (functype==12.and.ifPBC==0.and.ESPrhoiso==0.and.iESPcode==2.and.if_initlibreta==1) then
+			call eleesp2_xline(nx,xarr,yarr(j),zarr(k),cubmat(1:nx,j,k))
+			do i=1,nx
+				cubmat(i,j,k)=cubmat(i,j,k)+nucesp(xarr(i),yarr(j),zarr(k))
+			end do
+		else
+			do i=1,nx
+				if (ifPBC==0) then
+					tmpx=xarr(i)
+					tmpy=yarr(j)
+					tmpz=zarr(k)
+				else !In the case of PBC, calculate x,y,z of points according grid vector
+					call getgridxyz(i,j,k,tmpx,tmpy,tmpz)
+				end if
+				if (functype==1513) then !Only involved by funcvsfunc routine, when RDG and sign(lambda2)rho is combined
+					call signlambda2rho_IRI_RDG(1,tmpx,tmpy,tmpz,cubmat(i,j,k),cubmattmp(i,j,k))
+				else if (functype==1614) then !Only involved by funcvsfunc routine, when promolecular RDG and sign(lambda2)rho is combined
+					call signlambda2rho_RDG_prodens(tmpx,tmpy,tmpz,cubmat(i,j,k),cubmattmp(i,j,k))
+				else if (functype==1599) then !Only involved by funcvsfunc routine, when IRI and sign(lambda2)rho is combined
+					call IRI_s2lr(tmpx,tmpy,tmpz,cubmat(i,j,k),cubmattmp(i,j,k))
+				else
+					if (functype==12.and.ESPrhoiso/=0) then
+						if (.not.boundgrd(i,j,k)) cycle
+					end if
+					cubmat(i,j,k)=calcfuncall(functype,tmpx,tmpy,tmpz)
+				end if
+			end do
+		end if
 		if (infomode==0) then
 			if (ntmp/=0) then
 				!$OMP CRITICAL
@@ -191,7 +197,6 @@ do k=1,nz
 end do
 !$OMP END PARALLEL DO
 if (infomode==0.and.ishowprog/=0) call showprog(100,100)
-nthreads=nthreads_old
 
 call del_GTFuniq !Destory unique GTF informtaion
 

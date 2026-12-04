@@ -4798,7 +4798,6 @@ if (ifPBC>0) then
     write(*,*) "Press ENTER button to continue (then Multiwfn may crash)"
     read(*,*)
 end if
-if (iuserfunc>=61.and.iuserfunc<=67) return !In this case, the function involves derivative of ESP, while I found the numerical derivative of ESP produced by libreta has noise
 if (if_initlibreta==0) then
 	if (info==1) then
 		write(*,*)
@@ -4821,11 +4820,6 @@ if (info==1) then
 	write(*,"(/,a)") " NOTE: The ESP evaluation code based on LIBRETA library is being used. &
 	&Please cite Multiwfn original papers (J. Comput. Chem., 33, 580-592 (2012) and J. Chem. Phys., 161, 082503 (2024)) and the paper describing the &
     &efficient ESP evaluation algorithm adopted by Multiwfn (Phys. Chem. Chem. Phys., 23, 20323 (2021))"
-	if (isys==1.and.nthreads>12) then
-		write(*,"(a)") " Warning!!! In Windows system, it is found that the performance of ESP evaluation code may &
-		&severely degrade when more than 12 CPU cores are used, therefore 12 cores are used in the following ESP calculation. &
-		&If you want to pursue better performance by utilizing more cores, please use Linux version instead!"
-	end if
 end if
 end subroutine
 

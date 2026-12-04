@@ -272,11 +272,9 @@ else !Common case
 				call delfile("cubegenpt.txt ESPresult.cub nouseout")
 		
 		    else !Normal case, use internal code to calculate data
-                nthreads_old=nthreads
                 !Use fast ESP evaluation function for almost all functions that rely on ESP
                 if (ifdoESP(isel).and.(iESPcode==2.or.iESPcode==3)) then
                     call doinitlibreta(1)
-                    if (isys==1.and.nthreads>12) nthreads=12
                 end if
                 ifinish=0
 			    !$OMP parallel do shared(curvex,curvey,ifinish) private(ipt,rnowx,rnowy,rnowz) num_threads(nthreads)
@@ -296,7 +294,6 @@ else !Common case
                     !$OMP end critical
 			    end do
 			    !$OMP end parallel do
-                nthreads=nthreads_old
 		    end if
 	    end if
 	
@@ -1318,11 +1315,9 @@ else !Common case, start calculation of plane data
         call g1g2g3plane
 		ncustommap=0
 	else !Common case
-        nthreads_old=nthreads
         !For some ESP related functions, initialize LIBRETA so that fast code will be used
         if (ifdoESP(ifuncsel).and.(iESPcode==2.or.iESPcode==3)) then
             call doinitlibreta(1)
-            if (isys==1.and.nthreads>12) nthreads=12
         end if
         iprog=0
 	    !$OMP PARALLEL DO private(i,j,rnowx,rnowy,rnowz) shared(iprog,planemat,d1add,d1min,d2add,d2min) schedule(dynamic) NUM_THREADS(nthreads)
@@ -1348,7 +1343,6 @@ else !Common case, start calculation of plane data
             !$OMP END CRITICAL
 		end do
 	    !$OMP END PARALLEL DO
-        nthreads=nthreads_old
 	end if
 
 	401	if (ncustommap/=0) then !Calculate data for custom map

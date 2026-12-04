@@ -929,11 +929,9 @@ if (ireadextmapval==0) then !Directly calculate
 			allocate(HirBecatm(nHirBecatm))
 		end if
         
-        noldthreads=nthreads
         if (imapfunc==1) then !ESP
             if (iESPcode==2.or.iESPcode==3) then
                 call doinitlibreta(1)
-                if (isys==1.and.nthreads>12) nthreads=12
             end if
         end if
         write(*,*)
@@ -991,7 +989,6 @@ if (ireadextmapval==0) then !Directly calculate
 				write(*,"(a)") " Error: Focal-point approximation can be used only when mapped function is ESP. This calculation is skipped"
             end if
         end if
-        nthreads=noldthreads
 	end if
 	call walltime(iwalltime2)
 	write(*,"(' Calculation of mapped function took up wall clock time',i10,' s')") iwalltime2-iwalltime1
