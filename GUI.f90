@@ -66,8 +66,6 @@ character ictmp*5,molorblist*600000 !Max 99999 orbitals (the 0th is "none"), eac
 isavepic=0
 if (ifPBC>0) then
     aug3D_main0=-1 !For PBC system, make box size consistent with cell
-    call getcellabc(asize,bsize,csize,alpha,beta,gamma)
-    if (nint(alpha)/=90.or.nint(beta)/=90.or.nint(gamma)/=90) ishowdatarange=1 !If the cell if orthogonal, do not show grid data range, since it will overlap with cell frame
 end if
 !Set variables for viewing orbitals
 molorblist(1:5)="None"
@@ -428,12 +426,6 @@ subroutine drawisosurgui(iallowsetstyle)
 use defvar
 integer iallowsetstyle
 character temp*20
-if (ifgridortho()==0) then
-    write(*,"(/,a)") " Warning: The current grid is not orthogonal, in this case the isosurfaces cannot be normally shown in the GUI window of Multiwfn. &
-    However, you can export grid data and visualize its isosurface via other softwares such as VMD and VESTA"
-    write(*,*) "Press ENTER button to continue"
-    read(*,*)
-end if
 idrawisosur=1
 GUI_mode=3 !Use GUI_mode setting in dislin response routine
 isavepic=0
@@ -1285,39 +1277,43 @@ end subroutine
 subroutine rotleft(id)
 integer,intent (in) :: id
 character tmpstr*20
-XVU=XVU+10
+call rotate_view_screen(XVU,YVU,camrotang,10D0,0D0,0D0)
 if (GUI_mode/=2) then
 	call drawmol
 else if (GUI_mode==2) then
 	call drawplane(dp_init1,dp_end1,dp_init2,dp_end2,dp_init3,dp_end3)
 	write(tmpstr,"(f8.2)") XVU
 	call SWGTXT(idissetplaneXVU,tmpstr)
+	write(tmpstr,"(f8.2)") YVU
+	call SWGTXT(idissetplaneYVU,tmpstr)
 end if
 end subroutine
 
 subroutine rotright(id)
 integer,intent (in) :: id
 character tmpstr*20
-XVU=XVU-10
+call rotate_view_screen(XVU,YVU,camrotang,-10D0,0D0,0D0)
 if (GUI_mode/=2) then
 	call drawmol
 else if (GUI_mode==2) then
 	call drawplane(dp_init1,dp_end1,dp_init2,dp_end2,dp_init3,dp_end3)
 	write(tmpstr,"(f8.2)") XVU
 	call SWGTXT(idissetplaneXVU,tmpstr)
+	write(tmpstr,"(f8.2)") YVU
+	call SWGTXT(idissetplaneYVU,tmpstr)
 end if
 end subroutine
 
 subroutine rotup(id)
 integer,intent (in) :: id
 character tmpstr*20
-if (YVU<90D0) YVU=YVU+10 !I found value range of YVU is -90 to 90, the viewpoint outside this range is equivalent to that within this range
-!YVU=YVU+10
-!write(*,*) YVU
+call rotate_view_screen(XVU,YVU,camrotang,0D0,10D0,0D0)
 if (GUI_mode/=2) then
 	call drawmol
 else if (GUI_mode==2) then
 	call drawplane(dp_init1,dp_end1,dp_init2,dp_end2,dp_init3,dp_end3)
+	write(tmpstr,"(f8.2)") XVU
+	call SWGTXT(idissetplaneXVU,tmpstr)
 	write(tmpstr,"(f8.2)") YVU
 	call SWGTXT(idissetplaneYVU,tmpstr)
 end if
@@ -1326,11 +1322,13 @@ end subroutine
 subroutine rotdown(id)
 integer,intent (in) :: id
 character tmpstr*20
-if (YVU>-90D0) YVU=YVU-10
+call rotate_view_screen(XVU,YVU,camrotang,0D0,-10D0,0D0)
 if (GUI_mode/=2) then
 	call drawmol
 else if (GUI_mode==2) then
 	call drawplane(dp_init1,dp_end1,dp_init2,dp_end2,dp_init3,dp_end3)
+	write(tmpstr,"(f8.2)") XVU
+	call SWGTXT(idissetplaneXVU,tmpstr)
 	write(tmpstr,"(f8.2)") YVU
 	call SWGTXT(idissetplaneYVU,tmpstr)
 end if
@@ -1679,7 +1677,7 @@ subroutine showorbsel(id,iorb)
 use functions
 use defvar
 integer id,iorb
-real*8 molxlen,molylen,molzlen
+real*8 molxlen,molylen,molzlen,v1(3),v2(3),v3(3),pmin,pmax,grdspc
 character(len=3) :: orbtype(0:2)=(/ "A+B"," A "," B " /)
 character :: symstr*6,tmpstr*10
 !Set grid for calculating cube data
@@ -1690,26 +1688,51 @@ if (aug3D_main0>=0) then !Normal case
     orgx=minval(a%x)-aug3D_main0
     orgy=minval(a%y)-aug3D_main0
     orgz=minval(a%z)-aug3D_main0
-else if (aug3D_main0==-1) then !PBC case
-    orgx=0
-    orgy=0
-    orgz=0
-    molxlen=cellv1(1)
-    molylen=cellv2(2)
-    molzlen=cellv3(3)
+    dx=(molxlen*molylen*molzlen/dfloat(nprevorbgrid))**(1D0/3D0)
+    dy=dx
+    dz=dx
+    gridv1=0;gridv1(1)=dx
+    gridv2=0;gridv2(2)=dy
+    gridv3=0;gridv3(3)=dz
+    nx=nint(molxlen/dx)+1
+    ny=nint(molylen/dy)+1
+    nz=nint(molzlen/dz)+1
+else if (aug3D_main0==-1) then !PBC case, align grid box with cell vectors
+    orgx=0D0; orgy=0D0; orgz=0D0
+    v1=cellv1; v2=cellv2; v3=cellv3
+    if (ifPBC<2) then
+        pmin=minval(a%x*v2(1)+a%y*v2(2)+a%z*v2(3))-6D0
+        pmax=maxval(a%x*v2(1)+a%y*v2(2)+a%z*v2(3))+6D0
+        orgx=orgx+pmin*v2(1); orgy=orgy+pmin*v2(2); orgz=orgz+pmin*v2(3)
+        v2=(pmax-pmin)*v2
+    end if
+    if (ifPBC<3) then
+        pmin=minval(a%x*v3(1)+a%y*v3(2)+a%z*v3(3))-6D0
+        pmax=maxval(a%x*v3(1)+a%y*v3(2)+a%z*v3(3))+6D0
+        orgx=orgx+pmin*v3(1); orgy=orgy+pmin*v3(2); orgz=orgz+pmin*v3(3)
+        v3=(pmax-pmin)*v3
+    end if
+    molxlen=dsqrt(sum(v1**2))
+    molylen=dsqrt(sum(v2**2))
+    molzlen=dsqrt(sum(v3**2))
+    grdspc=(molxlen*molylen*molzlen/dfloat(nprevorbgrid))**(1D0/3D0)
+    nx=max(2,nint(molxlen/grdspc))
+    ny=max(2,nint(molylen/grdspc))
+    nz=max(2,nint(molzlen/grdspc))
+    gridv1=v1/nx
+    if (ifPBC>=2) then
+        gridv2=v2/ny
+    else
+        ny=ny+1; gridv2=v2/(ny-1)
+    end if
+    if (ifPBC>=3) then
+        gridv3=v3/nz
+    else
+        nz=nz+1; gridv3=v3/(nz-1)
+    end if
+    dx=gridv1(1); dy=gridv2(2); dz=gridv3(3)
 end if
-endx=orgx+molxlen !Defining endx/y/z is used to show box frame for PBC case
-endy=orgy+molylen
-endz=orgz+molzlen
-dx=(molxlen*molylen*molzlen/dfloat(nprevorbgrid))**(1D0/3D0)
-dy=dx
-dz=dx
-gridv1=0;gridv1(1)=dx
-gridv2=0;gridv2(2)=dy
-gridv3=0;gridv3(3)=dz
-nx=nint(molxlen/dx)+1
-ny=nint(molylen/dy)+1
-nz=nint(molzlen/dz)+1
+call getgridend
 if (iorb==0) then !Namely "None" in the orbital list
 	if (isosursec==0) then
 		idrawisosur=0
@@ -3398,6 +3421,7 @@ write(10,*) "clrBcub1samemeshpt",clrBcub1samemeshpt
 write(10,*) "clrRcub1oppomeshpt",clrRcub1oppomeshpt
 write(10,*) "clrGcub1oppomeshpt",clrGcub1oppomeshpt
 write(10,*) "clrBcub1oppomeshpt",clrBcub1oppomeshpt
+write(10,*) "camrotang         ",camrotang
 close(10)
 end subroutine
 
@@ -3456,6 +3480,8 @@ if (alive1.or.alive2) then
     read(10,*) c30tmp,clrRcub1oppomeshpt
     read(10,*) c30tmp,clrGcub1oppomeshpt
     read(10,*) c30tmp,clrBcub1oppomeshpt
+    camrotang=0D0
+    call readoption_float(10,"camrotang",' ',camrotang)
     close(10)
     call drawmol
     if (alive1) then

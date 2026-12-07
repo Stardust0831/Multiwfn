@@ -156,6 +156,7 @@ cubmat=0
 !$OMP PARALLEL DO SHARED(cubmat,ifinish,ishowprog) PRIVATE(i,j,k,tmpx,tmpy,tmpz,densval) schedule(dynamic) NUM_THREADS(nthreads) collapse(2)
 do k=1,nz
 	do j=1,ny
+		!In the very safe and routine case of ESP calculation, use specifically optimized code to greatly accelerate calculation
 		if (functype==12.and.ifPBC==0.and.ESPrhoiso==0.and.iESPcode==2.and.if_initlibreta==1) then
 			call eleesp2_xline(nx,xarr,yarr(j),zarr(k),cubmat(1:nx,j,k))
 			do i=1,nx
@@ -270,9 +271,9 @@ else
 			write(*,*) "3 High-quality grid,   covering whole system, about 1728000 points in total"
 			write(*,*) "4 Input the number of points or grid spacing in X,Y,Z, covering whole system"
         else
-			write(*,"(a,f4.2,a,i11)") " 1 Low-quality grid, covering whole cell,    spacing=",spclowqual," Bohr, grids:",ntotlow
-			write(*,"(a,f4.2,a,i11)") " 2 Medium-quality grid, covering whole cell, spacing=",spcmedqual," Bohr, grids:",ntotmed
-			write(*,"(a,f4.2,a,i11)") " 3 High-quality grid, covering whole cell,   spacing=",spchighqual," Bohr, grids:",ntothigh
+			write(*,"(a,f4.2,a,i10)") " 1 Low-quality grid, covering whole cell,    spacing=",spclowqual," Bohr, grids:",ntotlow
+			write(*,"(a,f4.2,a,i10)") " 2 Medium-quality grid, covering whole cell, spacing=",spcmedqual," Bohr, grids:",ntotmed
+			write(*,"(a,f4.2,a,i10)") " 3 High-quality grid, covering whole cell,   spacing=",spchighqual," Bohr, grids:",ntothigh
 			write(*,*) "4 Input the number of points or grid spacing in X,Y,Z, covering whole cell"
         end if
 		write(*,*) "5 Input original point, grid spacings, and the number of points"

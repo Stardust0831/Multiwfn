@@ -1549,6 +1549,7 @@ planestpz=(drawuplim-drawlowlim)/10
 XVU=150D0 !Reinitialize view
 YVU=30D0
 ZVU=7D0 !More suitable than 6D0 for drawing plane
+camrotang=0D0
 iatmcontri=0 !=0 means haven't define atomic contribution
 idrawintbasple=0 !Refresh (3,-1) information
 nple3n1path=0

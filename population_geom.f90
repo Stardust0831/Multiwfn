@@ -1,0 +1,3834 @@
+!!!-------- Summary of routines for atomic charges solely depending on geometry information
+!EEM !Calculate EEM charges, including interface (calcEEM_core, genEEMparm)
+!gasteiger !Calculate Gasteiger (PEOE) charges
+!QEq !Calculate Charge Equilibration (QEq) and EQEq charges, including interface and shared PBC/solver helpers
+!EEQBC !Calculate EEQBC charges, including interface (calcEEQBC_core, genEEQBCparm, eeqbc_rvdw)
+
+
+!!----------------------------------------
+!!--------- Calculate EEM charge ---------
+!!----------------------------------------
+subroutine EEM
+use defvar
+use util
+implicit real*8 (a-h,o-z)
+integer,parameter :: maxBO=3 !Maximum of possible bond order
+character c200tmp*200
+real*8 xyz_bohr(3,ncenter),atmA(ncenter),atmB(ncenter),qarr(ncenter),cellv(3,3),dipvec(3),tvec_tmp(3)
+real*8 kappa,Aparm(nelesupp,maxBO),Bparm(nelesupp,maxBO) !If parameter is -1, means undefined parameter
+real*8 chgnet,chieq,dipnorm,tmpchg,rself,rselfmin
+integer iele,ierr,nlim1,nlim2,nlim3,n1,n2,n3
+
+if (ifiletype/=11.and.ifiletype/=13) then
+	write(*,"(/,a)") " Warning: Commonly MDL Molfile (.mol) or .mol2 file should be used as input file, &
+	&because it contains bond information, which is needed by present function. If you want to let Multiwfn &
+	&guess interatomic connectivity and then calculate EEM charges, you can input ""g"", however bond &
+	&multiplicity cannot be determined in this way, and thus the EEM charges may be problematic if the &
+	&employed EEM parameters explicitly involve bond multiplicity"
+	write(*,*) "If you simply want to return, press ENTER button"
+	read(*,"(a)") c200tmp
+	if (index(c200tmp,'g')/=0.or.index(c200tmp,'G')/=0) then
+		call genconnmat(1,1)
+	else
+		return
+	end if
+end if
+
+!Determine default net charge from loaded file information if available
+if (loadcharge/=-99) then
+	chgnet=dble(loadcharge)
+else if (nelec>0D0) then
+	tmpchg=sum(a(:)%charge)-nelec
+	if (abs(tmpchg-nint(tmpchg))<1D-3) then
+		chgnet=dble(nint(tmpchg))
+	else
+		chgnet=tmpchg
+	end if
+else
+	chgnet=0D0
+end if
+
+iparmset=2
+call genEEMparm(iparmset,kappa,Aparm,Bparm)
+isel2=-10
+	
+EEMcyc: do while(.true.)
+	write(*,*)
+	write(*,*) "           ------ Electronegativity Equalization Method (EEM) ------"
+	write(*,*) "-1 Return"
+	write(*,*) "0 Start calculation"
+	write(*,*) "1 Choose EEM parameters"
+	write(*,"(a,f8.3)") " 2 Set net charge, current:",chgnet
+	read(*,*) isel
+	if (isel==-1) then
+		return
+	else if (isel==1) then
+		do while(.true.)
+			if (isel2/=-1) then
+				write(*,*)
+				write(*,*) "Present EEM parameters:"
+				write(*,"(' kappa',f12.6)") kappa
+				do iele=1,nelesupp
+					do imulti=1,maxBO
+						if (Aparm(iele,imulti)/=-1) write(*,"(1x,a,'  Multiplicity:',i2,'    A:',f9.5, '    B:',f9.5)") &
+						ind2name(iele),imulti,Aparm(iele,imulti),Bparm(iele,imulti)
+					end do
+				end do
+			end if
+			write(*,*)
+			write(*,*) "-2 Return"
+			write(*,*) "-1 Export present parameters to external file"
+			write(*,*) "0 Load parameters from external file"
+			write(*,*) "1 Use parameters fitted to HF/STO-3G Mulliken charge, IJMS, 8, 572 (2007)"
+			write(*,*) "2 Use parameters fitted to B3LYP/6-31G* CHELPG charge, JCC, 30, 1174 (2009)"
+			write(*,*) "3 Use parameters fitted to HF/6-31G* CHELPG charge, JCC, 30, 1174 (2009)"
+			write(*,*) "4 Use parameters fitted to B3LYP/6-311G* NPA charge, J Cheminform, 8, 57(2016)"
+			read(*,*) isel2
+			if (isel2==-2) then
+				exit
+			else if (isel2==-1) then
+				open(10,file="EEMparm.txt",status="replace")
+				write(10,"(f12.6)") kappa
+				do iele=1,nelesupp
+					do imulti=1,maxBO
+						if (Aparm(iele,imulti)/=-1) write(10,"(1x,a,i3,2f9.5)") ind2name(iele),imulti,Aparm(iele,imulti),Bparm(iele,imulti)
+					end do
+				end do
+				close(10)
+				write(*,*) "Parameters have been exported to EEMparm.txt in current folder"
+			else if (isel2==0) then
+				write(*,*) "Input path of parameter file, e.g. C:\aqours.txt"
+				do while(.true.)
+					read(*,"(a)") c200tmp
+					inquire(file=c200tmp,exist=alive)
+					if (alive) exit
+					write(*,*) "Cannot find the file, input again"
+				end do
+				Aparm=-1
+				Bparm=-1
+				open(10,file=c200tmp,status="old")
+				read(10,*) kappa
+				nload=0
+				do while(.true.)
+					read(10,*,iostat=ierror) c200tmp,imulti,tmpA,tmpB
+					if (ierror/=0) exit
+                    call elename2idx(c200tmp,iele)
+					Aparm(iele,imulti)=tmpA
+					Bparm(iele,imulti)=tmpB
+					nload=nload+1
+				end do
+				write(*,"(' Loaded',i5,' entries')") nload
+				close(10)
+			else
+				call genEEMparm(isel2,kappa,Aparm,Bparm)
+			end if
+		end do
+	else if (isel==2) then
+		write(*,*) "Input net charge of the system, e.g. -1"
+		read(*,*) chgnet
+	else if (isel==0) then
+		write(*,*) "Calculating..."
+		write(*,*)
+		!Assign per-atom EEM parameters and coordinates
+		do iatm=1,ncenter
+			iele=a(iatm)%index
+			if (iele<1.or.iele>nelesupp) then
+				write(*,"(' Error: Atom',i6,'(',a2,') is not a supported element (index=',i4,')!')") &
+				iatm,a(iatm)%name,iele
+				cycle EEMcyc
+			end if
+			imulti=maxval(connmat(iatm,:))
+			if (imulti==0.and.ifPBC>0) then
+				nlim1=1
+				if (ifPBC>=2) then
+					nlim2=1
+				else
+					nlim2=0
+				end if
+				if (ifPBC==3) then
+					nlim3=1
+				else
+					nlim3=0
+				end if
+				rselfmin=1D99
+				do n1=-nlim1,nlim1
+					do n2=-nlim2,nlim2
+						do n3=-nlim3,nlim3
+							if (n1==0.and.n2==0.and.n3==0) cycle
+							tvec_tmp=dble(n1)*cellv1(:)+dble(n2)*cellv2(:)+dble(n3)*cellv3(:)
+							rself=sqrt(sum(tvec_tmp**2))
+							if (rself<rselfmin) rselfmin=rself
+						end do
+					end do
+				end do
+				if (rselfmin<bondcrit*2D0*covr(iele)) imulti=1
+			end if
+			if (imulti>maxBO) then
+				write(*,"(' Error: Multiplicity of atom',i5,' (',i2,') exceeded upper limit (',i2,')!')") iatm,imulti,maxBO
+                write(*,"(a)") " The present EEM parameters do not support such bonding status, &
+                &or connectivity in your input file is wrong"
+				cycle EEMcyc
+            else if (imulti<=0) then
+				write(*,"(' Error: Atom',i5,'(',a,') is not bonded to any atom!')") iatm,a(iatm)%name
+                write(*,"(a)") " The present EEM parameters do not support such bonding status, &
+                &or connectivity in your input file is wrong"
+				cycle EEMcyc
+			end if
+			if (Aparm(iele,imulti)==-1D0.or.Bparm(iele,imulti)==-1D0) then
+				write(*,"(' Error: Parameter for atom',i5,'(',a,') is unavailable!')") iatm,a(iatm)%name
+				cycle EEMcyc
+			end if
+			atmA(iatm)=Aparm(iele,imulti)
+			atmB(iatm)=Bparm(iele,imulti)
+			xyz_bohr(1,iatm)=a(iatm)%x
+			xyz_bohr(2,iatm)=a(iatm)%y
+			xyz_bohr(3,iatm)=a(iatm)%z
+		end do
+
+		cellv(:,1)=cellv1(:)
+		cellv(:,2)=cellv2(:)
+		cellv(:,3)=cellv3(:)
+
+		if (ifPBC==3) then
+			write(*,"(/,a)") " 3D periodic boundary condition is enabled (Ewald summation)"
+		else if (ifPBC==2) then
+			write(*,"(/,a)") " 2D periodic boundary condition is enabled (2D-corrected Ewald summation)"
+		else if (ifPBC==1) then
+			write(*,"(/,a)") " 1D periodic boundary condition is enabled (1D periodic lattice summation)"
+		end if
+		if ((ifPBC==1.or.ifPBC==2).and.abs(chgnet)>1D-6) then
+			write(*,"(a)") " Warning: Net charge is non-zero under 1D/2D PBC; periodic EEM assumes neutral cells."
+		end if
+
+		call calcEEM_core(ncenter,xyz_bohr,atmA,atmB,kappa,chgnet,ifPBC,cellv,&
+		b2a,nthreads,qarr,chieq,ierr)
+		if (ierr==2) then
+			write(*,*) "Error: Overlapping atoms detected (interatomic distance < 1E-6 Bohr)!"
+			cycle EEMcyc
+		else if (ierr==3) then
+			write(*,*) "Error: Linear system solver (DGESV) failed (singular matrix)!"
+			cycle EEMcyc
+		else if (ierr==5) then
+			write(*,*) "Error: Invalid or degenerate periodic cell vectors!"
+			cycle EEMcyc
+		end if
+
+		do iatm=1,ncenter
+			write(*,"(' EEM charge of atom',i8,'(',a,'):',f15.10)") iatm,a(iatm)%name,qarr(iatm)
+		end do
+		write(*,"(/,' Sum of atomic charges:',f14.8)") sum(qarr(:))
+		write(*,"(' Electronegativity:',f12.6)") chieq
+		if (ifPBC==0.and.abs(chgnet)<1D-6) then
+			dipvec(1)=sum(qarr(:)*xyz_bohr(1,:))
+			dipvec(2)=sum(qarr(:)*xyz_bohr(2,:))
+			dipvec(3)=sum(qarr(:)*xyz_bohr(3,:))
+			dipnorm=sqrt(sum(dipvec(:)**2))*au2debye
+			write(*,"(' Dipole moment (X/Y/Z):',3f10.4,' Debye   Total:',f10.4,' Debye')") &
+			dipvec(:)*au2debye,dipnorm
+		end if
+		if (allocated(frag1)) then
+			write(*,"(' Fragment charge:',f14.8)") sum(qarr(frag1))
+		end if
+        call outatmchg(10,qarr(:))
+	end if
+
+end do EEMcyc
+end subroutine
+
+!!---- Core computational engine for EEM atomic charges
+!! Supports isolated (ifpbc_in=0) and 1D/2D/3D periodic systems (ifpbc_in=1,2,3).
+!! ierr=0: success; 2: overlapping atoms; 3: singular linear system;
+!!      5: invalid or degenerate periodic cell vectors
+subroutine calcEEM_core(natm,xyz_bohr,atmA,atmB,kappa,chgnet,ifpbc_in,cellv,&
+b2a_val,nthr,qarr,chieq,ierr)
+implicit none
+integer,intent(in) :: natm,ifpbc_in,nthr
+real*8,intent(in) :: xyz_bohr(3,natm),atmA(natm),atmB(natm),kappa,chgnet,cellv(3,3),b2a_val
+real*8,intent(out) :: qarr(natm),chieq
+integer,intent(out) :: ierr
+
+integer i,j,noverlap,nclamped,isolerr
+real*8,allocatable :: Jmat(:,:),J_LR(:,:)
+real*8 atmqmin(natm),atmqmax(natm),cellv_eff(3,3),Hinv(3,3),hperp(3)
+real*8 a1(3),a2(3),c12(3),z_axis(3)
+real*8 r2,r_ang,k_ang,area,zmin,zmax,zval,al1,al2,Lz,alen,rcut_ewald
+logical clamped(natm)
+
+ierr=0
+qarr=0D0
+chieq=0D0
+atmqmin=-14D0
+atmqmax=14D0
+k_ang=kappa/b2a_val
+
+if (ifpbc_in==0) then
+    if (natm==1) then
+        qarr(1)=chgnet
+        chieq=atmA(1)+atmB(1)*qarr(1)
+        return
+    end if
+
+    allocate(Jmat(natm,natm))
+    Jmat=0D0
+    do i=1,natm
+        Jmat(i,i)=atmB(i)
+    end do
+
+    noverlap=0
+    !$OMP parallel do shared(Jmat,xyz_bohr,natm,b2a_val,kappa) &
+    !$OMP private(i,j,r2,r_ang) reduction(+:noverlap) schedule(dynamic) num_threads(nthr)
+    do i=1,natm-1
+        do j=i+1,natm
+            r2=(xyz_bohr(1,i)-xyz_bohr(1,j))**2+(xyz_bohr(2,i)-xyz_bohr(2,j))**2+&
+               (xyz_bohr(3,i)-xyz_bohr(3,j))**2
+            if (r2<1D-12) then
+                noverlap=noverlap+1
+                cycle
+            end if
+            r_ang=sqrt(r2)*b2a_val
+            Jmat(i,j)=kappa/r_ang
+            Jmat(j,i)=Jmat(i,j)
+        end do
+    end do
+    !$OMP end parallel do
+    if (noverlap>0) then
+        deallocate(Jmat)
+        ierr=2
+        return
+    end if
+else
+    allocate(J_LR(natm,natm),Jmat(natm,natm))
+    J_LR=0D0
+    Jmat=0D0
+    cellv_eff=0D0
+    Hinv=0D0
+    hperp=1D0
+
+    if (ifpbc_in==3) then
+        cellv_eff=cellv
+        z_axis=0D0
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.false.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==2) then
+        a1=cellv(:,1)
+        a2=cellv(:,2)
+        c12(1)=a1(2)*a2(3)-a1(3)*a2(2)
+        c12(2)=a1(3)*a2(1)-a1(1)*a2(3)
+        c12(3)=a1(1)*a2(2)-a1(2)*a2(1)
+        area=sqrt(sum(c12**2))
+        if (area<1D-8) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        z_axis=c12/area
+        zmin=dot_product(xyz_bohr(:,1),z_axis)
+        zmax=zmin
+        do i=2,natm
+            zval=dot_product(xyz_bohr(:,i),z_axis)
+            if (zval<zmin) zmin=zval
+            if (zval>zmax) zmax=zval
+        end do
+        al1=sqrt(sum(a1**2))
+        al2=sqrt(sum(a2**2))
+        Lz=max(3D0*(zmax-zmin)+40D0,3D0*max(al1,al2))
+        cellv_eff(:,1)=a1
+        cellv_eff(:,2)=a2
+        cellv_eff(:,3)=Lz*z_axis
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.true.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==1) then
+        alen=sqrt(sum(cellv(:,1)**2))
+        if (alen<1D-6) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        call build_qeq_pbc1d(natm,xyz_bohr,cellv(:,1),nthr,J_LR,ierr)
+    else
+        deallocate(J_LR,Jmat)
+        ierr=5
+        return
+    end if
+
+    if (ierr/=0) then
+        deallocate(J_LR,Jmat)
+        return
+    end if
+
+    do j=1,natm
+        do i=1,natm
+            Jmat(i,j)=k_ang*J_LR(i,j)
+        end do
+        Jmat(j,j)=Jmat(j,j)+atmB(j)
+    end do
+    deallocate(J_LR)
+end if
+
+call solve_QEq_system(natm,Jmat,atmA,atmqmin,atmqmax,chgnet,0,qarr,chieq,clamped,nclamped,isolerr)
+if (isolerr/=0) ierr=3
+deallocate(Jmat)
+end subroutine
+
+!---- Generate EEM parameters
+subroutine genEEMparm(iset,kappa,Aparm,Bparm)
+use defvar
+integer,parameter :: maxBO=3 !Maximum of bond order
+real*8 kappa,Aparm(nelesupp,maxBO),Bparm(nelesupp,maxBO)
+Aparm=-1
+Bparm=-1
+if (iset==1) then !Parameters fitted to Mulliken charge at HF/STO-3G, Int. J. Mol. Sci., 8, 572-582 (2007)
+	write(*,"(a)") " Parameters have been set to those fitted to Mulliken charges at HF/STO-3G, see Int. J. Mol. Sci., 8, 572-582 (2007)"
+	kappa=0.44D0
+	Aparm(1,1)= 2.396D0  !H
+	Bparm(1,1)= 0.959D0
+	Aparm(6,1)= 2.459D0  !C,multi=1
+	Bparm(6,1)= 0.611D0
+	Aparm(7,1)= 2.597D0  !N,multi=1
+	Bparm(7,1)= 0.790D0
+	Aparm(8,1)= 2.625D0  !O,multi=1
+	Bparm(8,1)= 0.858D0
+	Aparm(16,1)= 2.407D0  !S,multi=1
+	Bparm(16,1)= 0.491D0
+	Aparm(6,2)= 2.464D0  !C,multi=2
+	Bparm(6,2)= 0.565D0
+	Aparm(7,2)= 2.554D0  !N,multi=2
+	Bparm(7,2)= 0.611D0
+	Aparm(8,2)= 2.580D0  !O,multi=2
+	Bparm(8,2)= 0.691D0
+else if (iset==2) then !Parameters fitted to MK charges at B3LYP/6-31G*, J. Comput. Chem., 30, 1174 (2009)
+	write(*,"(a)") " Parameters have been set to those fitted to MK charges at B3LYP/6-31G*, see J. Comput. Chem., 30, 1174 (2009)"
+	kappa=0.302D0
+	Aparm(35,1)= 2.659D0  !Br,multi=1
+	Bparm(35,1)= 1.802D0
+	Aparm(6,1)= 2.482D0  !C,multi=1
+	Bparm(6,1)= 0.464D0
+	Aparm(17,1)= 2.519D0  !Cl,multi=1
+	Bparm(17,1)= 1.450D0
+	Aparm(9,1)= 3.577D0  !F,multi=1
+	Bparm(9,1)= 3.419D0
+	Aparm(1,1)= 2.385D0  !H,multi=1
+	Bparm(1,1)= 0.737D0
+	Aparm(7,1)= 2.595D0  !N,multi=1
+	Bparm(7,1)= 0.468D0
+	Aparm(8,1)= 2.825D0  !O,multi=1
+	Bparm(8,1)= 0.844D0
+	Aparm(16,1)= 2.452D0  !S,multi=1
+	Bparm(16,1)= 0.362D0
+	Aparm(30,1)= 2.298D0  !Zn,multi=1
+	Bparm(30,1)= 0.420D0
+	Aparm(6,2)= 2.464D0  !C,multi=2
+	Bparm(6,2)= 0.392D0
+	Aparm(7,2)= 2.556D0  !N,multi=2
+	Bparm(7,2)= 0.377D0
+	Aparm(8,2)= 2.789D0  !O,multi=2
+	Bparm(8,2)= 0.834D0
+else if (iset==3) then !Parameters fitted to MK charges at HF/6-31G*, J. Comput. Chem., 30, 1174 (2009)
+	write(*,"(a)") " Parameters have been set to those fitted to MK charges at HF/6-31G*, see J. Comput. Chem., 30, 1174 (2009)"
+	kappa=0.227D0
+	Aparm(35,1)= 2.615D0  !Br,multi=1
+	Bparm(35,1)= 1.436D0
+	Aparm(6,1)= 2.481D0  !C,multi=1
+	Bparm(6,1)= 0.373D0
+	Aparm(17,1)= 2.517D0  !Cl,multi=1
+	Bparm(17,1)= 1.043D0
+	Aparm(9,1)= 3.991D0  !F,multi=1
+	Bparm(9,1)= 3.594D0
+	Aparm(1,1)= 2.357D0  !H,multi=1
+	Bparm(1,1)= 0.688D0
+	Aparm(7,1)= 2.585D0  !N,multi=1
+	Bparm(7,1)= 0.329D0
+	Aparm(8,1)= 2.870D0  !O,multi=1
+	Bparm(8,1)= 0.717D0
+	Aparm(16,1)= 2.450D0  !S,multi=1
+	Bparm(16,1)= 0.269D0
+	Aparm(30,1)= 2.185D0  !Zn,multi=1
+	Bparm(30,1)= 0.375D0
+	Aparm(6,2)= 2.475D0  !C,multi=2
+	Bparm(6,2)= 0.292D0
+	Aparm(7,2)= 2.556D0  !N,multi=2
+	Bparm(7,2)= 0.288D0
+	Aparm(8,2)= 2.757D0  !O,multi=2
+	Bparm(8,2)= 0.621D0
+else if (iset==4) then !Parameters fitted to NPA charges at B3LYP/6-311G*, see J. Cheminform., 8, 57 (2016)
+!The data were taken from "13321_2016_171_MOESM5_ESM.rar Additional file 5" of supplmental material
+!13321_2016_171_MOESM5_ESM\neemp\ideal_q1\set3_DE_RMSD_B3LYP_6311Gd_NPA_cross_ideal\output_set3_DE_RMSD_B3LYP_6311Gd_NPA_cross_ideal_all
+	write(*,"(a)") " Parameters have been set to those fitted to NPA charges at B3LYP/6-311G*, they were extracted from SI of J. Cheminform., 8, 57 (2016)"
+	kappa=0.4024D0
+	Aparm(1,1)= 2.4598D0  !H,multi=1
+	Bparm(1,1)= 0.9120D0
+	Aparm(6,1)= 2.5957D0  !C,multi=1
+	Bparm(6,1)= 0.5083D0
+	Aparm(6,2)= 2.6029D0  !C,multi=2
+	Bparm(6,2)= 0.5021D0
+	Aparm(6,3)= 2.5326D0  !C,multi=3
+	Bparm(6,3)= 0.5932D0
+	Aparm(7,1)= 2.7802D0  !N,multi=1
+	Bparm(7,1)= 0.7060D0
+	Aparm(7,2)= 2.7141D0  !N,multi=2
+	Bparm(7,2)= 0.5366D0
+	Aparm(7,3)= 2.6391D0  !N,multi=3
+	Bparm(7,3)= 0.5171D0
+	Aparm(8,1)= 2.9496D0  !O,multi=1
+	Bparm(8,1)= 0.8264D0
+	Aparm(8,2)= 2.8595D0  !O,multi=2
+	Bparm(8,2)= 0.6589D0
+	Aparm(9,1)= 2.9165D0  !F,multi=1
+	Bparm(9,1)= 0.8427D0
+	Aparm(15,2)= 2.1712D0  !P,multi=2
+	Bparm(15,2)= 0.4802D0
+	Aparm(16,1)= 2.5234D0  !S,multi=1
+	Bparm(16,1)= 0.3726D0
+	Aparm(16,2)= 2.5334D0  !S,multi=2
+	Bparm(16,2)= 0.3519D0
+	Aparm(17,1)= 2.5625D0  !Cl,multi=1
+	Bparm(17,1)= 0.9863D0
+	Aparm(35,1)= 2.4772D0  !Br,multi=1
+	Bparm(35,1)= 1.2131D0
+end if
+end subroutine
+
+
+
+!!--------------- Calculate Gasteiger charges
+!Parameter comes from its original paper: Tetrahedron, 36, 3219 (1980)
+!
+!Can compare: obabel 1.mol -osmi --partialcharge gasteiger --print (result is always identical to Avogadro)
+!But for conjugated systems, the result of present code is somewhat different to those.
+!
+!Can also compare: antechamber -i 1.mol2 -fi mol2 -o test.prepin -fo prepi -c gas
+!The charges produced by present code are identical and directly comparable to those in the intermediate file ANTECHAMBER_PREP.AC
+subroutine gasteiger
+use defvar
+use util
+implicit real*8 (a-h,o-z)
+character selectyn
+integer,parameter :: maxbond=4
+integer eleidx
+!The a,b,c and initial charge. Row is element index, column corresponds to number of bonds (hybridzation state)
+real*8 parma(nelesupp,maxbond),parmb(nelesupp,maxbond),parmc(nelesupp,maxbond),initchg(nelesupp,maxbond)
+real*8 atom_a(ncenter),atom_b(ncenter),atom_c(ncenter),delta_q(ncenter),eleneg(ncenter),elenegQ1(ncenter),charge(ncenter)
+integer nbond(ncenter) !Number of bonds of each atom
+integer bondlist(ncenter,maxbond) !(i,j) element is the index of the jth atom that connected to atom i
+
+!Parameters are extracted from original paper, while a few are supplemented by consulting GASPARM.dat in AmberTools
+!Despite nearly ionic atom type is available in GASPARM.dat, they are not taken into account, because they only occur in very rare cases such H2SO4, H3PO4...
+parma=0;parmb=0;parmc=0;initchg=0
+!H
+parma(1,1)=7.17D0; parmb(1,1)=6.24D0; parmc(1,1)=-0.56D0 !One bond
+!C
+parma(6,1:2)=10.39D0; parmb(6,1:2)=9.45D0; parmc(6,1:2)=0.73D0 !1 or 2 bonds
+parma(6,3)=8.79D0;  parmb(6,3)=9.32D0; parmc(6,3)=1.51D0 !3 bonds
+parma(6,4)=7.98D0;  parmb(6,4)=9.18D0; parmc(6,4)=1.88D0 !4 bonds
+!N
+parma(7,1)=15.68D0; parmb(7,1)=11.70D0; parmc(7,1)=-0.27D0 !One bond
+parma(7,2)=12.87D0; parmb(7,2)=11.15D0; parmc(7,2)=0.85D0 !Two bonds
+parma(7,3)=11.54D0; parmb(7,3)=10.82D0; parmc(7,3)=1.36D0 !Three bonds. The parameter of N in sp2 state will be assigned later
+parma(7,4)= 0.00D0; parmb(7,4)=11.86D0; parmc(7,4)=11.86D0 !Four bonds
+!P
+parma(15,:)=8.90D0; parmb(15,:)=8.24D0; parmc(15,:)=0.96D0
+!O
+parma(8,1)=17.07D0; parmb(8,1)=13.79D0; parmc(8,1)=0.47D0 !One bond
+parma(8,2)=14.18D0; parmb(8,2)=12.92D0; parmc(8,2)=1.39D0 !Two bonds
+!S
+parma(16,1)=10.88D0; parmb(16,1)=9.485D0; parmc(16,1)=1.325D0 !One bond
+parma(16,2:3)=10.14D0; parmb(16,2:3)=9.13D0; parmc(16,2:3)=1.38D0 !Two or three bonds
+parma(16,4)=12.00D0; parmb(16,4)=10.805D0; parmc(16,4)=1.195D0 !Four bonds
+!F
+parma(9,1)=14.66D0; parmb(9,1)=13.85D0; parmc(9,1)=2.31D0 !One bond
+!Cl
+parma(17,1)=11.00D0; parmb(17,1)=9.69D0; parmc(17,1)=1.35D0 !One bond
+!Br
+parma(35,1)=10.08D0; parmb(35,1)=8.47D0; parmc(35,1)=1.16D0 !One bond
+!I
+parma(53,1)=9.90D0; parmb(53,1)=7.96D0; parmc(53,1)=0.96D0 !One bond
+
+!Below are GASPARM.dat in AmberTools. The ones not explicitly taken into account in Multiwfn is labelled with *
+!Antechamber first determines Amber atom types, then convert to Gasgeiter types according to ATOMTYPE_GAS.DEF,&
+!then checks GASPARM.DAT to determine actual parameters, finally invokes "charge.c" to carry out Gasteiger calculation.&
+!The resulting Gasteiger type can be found from intermediate file ANTECHAMBER_GAS_AT.AC
+!The O1 in the following information corresponds to oxygen in =O case
+!                  a       b       c      d     formal_charge
+! GASPARM	h	  7.17	  6.24	 -0.56	 20.02	  0.00  !numbond=1
+! GASPARM	c1	 10.39	  9.45	  0.73	 20.57	  0.00  !numbond=1 or 2
+! GASPARM	c2	  8.79	  9.32	  1.51	 19.62	  0.00  !numbond=3
+! GASPARM	c3	  7.98	  9.18	  1.88	 19.04	  0.00  !numbond=4
+!*GASPARM	cg	  8.79	  9.32	  1.51	 19.62	  0.04  !numbond=3 (N3,N3,N3)
+! GASPARM	n1	 15.68	 11.70	 -0.27	 27.11	  0.00  !numbond=1
+! GASPARM	n2	 12.87	 11.15	  0.85	 24.87	  0.00  !numbond=2
+! GASPARM	n3	 11.54	 10.82	  1.36	 23.72	  0.00  !numbond=3
+! GASPARM	na 	 12.32	 11.20	  1.34	 24.86	  0.00  !numbond=3 Sp2 N with three connected atoms, e.g. piptide bond
+!*GASPARM	na+	 12.32	 11.20	  1.34	 24.86	  1.00  !numbond=3 charged na
+!*GASPARM	ng	 12.32	 11.20	  1.34	 24.86	  0.32  !numbond=3 (C3(N3,N3))
+! GASPARM	n4	  0.00	 11.86	 11.86	 23.72	  1.00  !numbond=4
+! GASPARM	o2	 17.07	 13.79	  0.47	 31.33	  0.00  !numbond=1
+! GASPARM	o3	 14.18	 12.92	  1.39	 28.49	  0.00  !numbond=2
+!*GASPARM	o-1	 17.07	 13.79	  0.47	 31.33	 -1.00  !numbond=1 (C4)
+!*GASPARM	o-2	 17.07	 13.79	  0.47	 31.33	 -0.50  !numbond=1 (C3(O1))
+! GASPARM	os	 17.07	 13.79	  0.47	 31.33	 -1.00  !numbond=1 (S4) or (S3)
+!*GASPARM	op#	 17.07	 13.79	  0.47	 31.33	 -1.00  !numbond=1 (P4(O1,O1,O1))
+!*GASPARM	op	 17.07	 13.79	  0.47	 31.33	 -0.50  !numbond=1 (P4(O1))
+!*GASPARM	op=	 17.07	 13.79	  0.47	 31.33	 -0.67  !numbond=1 (P4(O1,O1))
+! GASPARM	s	 10.14	  9.13	  1.38	 20.65	  0.00  !General, numbond=2
+! GASPARM	s3	 10.14	  9.13	  1.38	 20.65	  0.00  !General, numbond=2
+! GASPARM	s2	 10.88	  9.485	  1.325	 21.69	  0.00  !numbond=1
+!*GASPARM	s-1	 10.88	  9.485	  1.325	 21.69	 -1.00  !numbond=1 (C4)
+! GASPARM	so	 10.14	  9.13	  1.38	 20.65	  1.00  !numbond=3 (O1)
+! GASPARM	so1	 12.00	 10.805	  1.195	 24.00	  1.00  !numbond=4 (O1)
+! GASPARM	so2	 12.00	 10.805	  1.195	 24.00	  2.00  !numbond=4 (O1,O1)
+! GASPARM	so3	 12.00	 10.805	  1.195	 24.00	  3.00  !numbond=4 (O1,O1,O1)
+! GASPARM	so4	 12.00	 10.805	  1.195	 24.00	  4.00  !numbond=4 (O1,O1,O1,O1)
+! GASPARM	f	 14.66	 13.85	  2.31	 30.82	  0.00  !numbond=1
+! GASPARM	cl	 11.00	  9.69	  1.35	 22.04	  0.00  !numbond=1
+! GASPARM	br	 10.08	  8.47	  1.16	 19.71	  0.00  !numbond=1
+! GASPARM	i	  9.90	  7.96	  0.96	 18.82	  0.00  !numbond=1
+! GASPARM	p	  8.90	  8.24	  0.96	 18.10	  0.00  !General P
+!*GASPARM	p#	  8.90	  8.24	  0.96	 18.10	  1.00  !numbond=4 (O1,O1,O1,O1)
+!*GASPARM	p=	  8.90	  8.24	  0.96	 18.10	  0.01  !numbond=4 (O1,O1,O1)
+!*GASPARM	pn	  8.90	  8.24	  0.96	 18.10	  0.00  !numbond=4 (O1,O1)
+!Note: It is not necessary to consider p=, pn, p#, op#, op op=. &
+!I tested H3PO4, H2CH3PO4, Antechamber identify all phosporous as p, &
+!hydroxyl oxygen is identified as o3, =O as o2, the result is identical to Antechamber. It seems that only when P connected to multiple =O &
+!the case will be come more complicated, but this situation is quite rare and thus not needed to consider
+
+call genconnmat(1,1)
+write(*,*)
+
+nbond=0
+charge=0
+!Assign a,b,c parameters to each atom
+!nbond array is fully constructed after this looping
+write(*,*) "Determined parameters:"
+do iatm=1,ncenter
+    do jatm=1,ncenter
+        if (connmat(iatm,jatm)/=0) then
+            nbond(iatm)=nbond(iatm)+1
+            if (nbond(iatm)>maxbond) then
+                write(*,"(a,i5,a)") " Error: Number of bonds of atom",iatm," exceeded 4, in this case Gasteiger charge cannot be calculated!"
+                write(*,*) "Press ENTER button to return"
+                read(*,*)
+                return
+            end if
+            bondlist(iatm,nbond(iatm))=jatm
+        end if
+    end do
+    eleidx=a(iatm)%index
+    atom_a(iatm)=parma(eleidx,nbond(iatm))
+    atom_b(iatm)=parmb(eleidx,nbond(iatm))
+    atom_c(iatm)=parmc(eleidx,nbond(iatm))
+    
+    !Special case: Sp2 N with three bonds, i.e. "GASPARM na"
+    !Determine this according to distance of N to the plane defined by the connected three atoms
+    !This rule is different to Antechamber, which determines based on complicated connectivity and atomic property, meantime .mol2 must be used
+    !Evidently, the current rule is more strict and any format could be used, however the geometry should be optimized first, e.g. PM7
+    if (eleidx==7.and.nbond(iatm)==3) then
+        i1=bondlist(iatm,1)
+        i2=bondlist(iatm,2)
+        i3=bondlist(iatm,3)
+        dist=potpledis(a(i1)%x,a(i1)%y,a(i1)%z,a(i2)%x,a(i2)%y,a(i2)%z,a(i3)%x,a(i3)%y,a(i3)%z,a(iatm)%x,a(iatm)%y,a(iatm)%z)
+        if (dist<0.5D0) then !The nitrogen is close to the local plane, regarding it as sp2
+            atom_a(iatm)=12.32D0
+            atom_b(iatm)=11.20D0
+            atom_c(iatm)=1.34D0
+        end if
+    end if
+    !Special case: N with four bonds, i.e. "GASPARM n4", make it carry +1 charge
+    if (eleidx==7.and.nbond(iatm)==4) charge(iatm)=1D0
+    !Special case: O only connected to sulfur, i.e. "GASPARM os"
+    if (eleidx==8.and.nbond(iatm)==1) then
+        if (a(bondlist(iatm,1))%index==16) charge(iatm)=-1D0
+    end if
+    !Special case, -COO, make each O has initial charge of -1 and C has +1
+    if (eleidx==6.and.nbond(iatm)==3) then
+		!Check if there are two terminal oxygens
+		ncheck=0
+		do itmp=1,3
+			idx=bondlist(iatm,itmp)
+			if (a(idx)%index==8.and.count(connmat(:,idx)/=0)==1) ncheck=ncheck+1
+        end do
+        if (ncheck==2) then
+			charge(iatm)=1D0
+			do itmp=1,3
+				idx=bondlist(iatm,itmp)
+				if (a(idx)%index==8) charge(idx)=-1D0
+            end do
+        end if
+    end if
+    
+    write(*,"(i5,'(',a,')  numbond=',i2,'   a=',f8.3,'   b=',f8.3,'   c=',f8.3)") &
+    iatm,ind2name(eleidx),nbond(iatm),atom_a(iatm),atom_b(iatm),atom_c(iatm)
+    if (atom_a(iatm)+atom_b(iatm)+atom_c(iatm)==0) then
+        write(*,*) "Error: Parameter is missing for this atom!"
+        write(*,*) "Press ENTER button to exit"
+        read(*,*)
+        return
+    end if
+end do
+
+!Special case: Assign initial charge for S according to the number of coordinates and connected =O atoms
+do iatm=1,ncenter
+    if (a(iatm)%index/=16) cycle
+    noxy=0 !Count the number of connected =O atoms
+    do jdx=1,nbond(iatm)
+        jatm=bondlist(iatm,jdx)
+        if (a(jatm)%index==8.and.nbond(jatm)==1) noxy=noxy+1
+    end do
+    if (nbond(iatm)==3.and.noxy==1) then !"GASPARM so"
+        charge(iatm)=1D0
+    else if (nbond(iatm)==4) then !"GASPARM so1,so2,so3,so4"
+        charge(iatm)=noxy
+    end if
+end do
+
+write(*,*)
+inquire(file="PEOEinit.txt",exist=alive)
+if (alive) then
+	write(*,"(a)") " PEOEinit.txt has been found in current folder, read initial charges from it to override default ones? (y/n)"
+    read(*,*) selectyn
+    if (selectyn=='y'.or.selectyn=="Y") then
+		open(10,file="PEOEinit.txt",status="old")
+		nread=0
+		do while(.true.)
+			read(10,*,iostat=ierror) iatm,tmp
+			if (ierror/=0) exit
+			charge(iatm)=tmp
+			nread=nread+1
+		end do
+		close(10)
+		write(*,"(i8,a)") nread," initial charges have been loaded"
+    end if
+else
+	write(*,"(a)") " Note: If you want to manually set initial charges, you can prepare PEOEinit.txt &
+    &in current folder, see Section 3.9.17 of manual"
+end if
+
+write(*,*)
+if (any(charge/=0)) then
+	write(*,*) "Nonzero initial charges:"
+	do iatm=1,ncenter
+		if (charge(iatm)/=0) write(*,"(i5,'(',a,')  q=',f12.6)") iatm,ind2name(a(iatm)%index),charge(iatm)
+	end do
+else
+	write(*,"(a)") " All initial charges are zero"
+end if
+
+!Calculate atom electronegativity at q=1 state
+do iatm=1,ncenter
+    if (a(iatm)%index==1) then !X(q=1) of hydrogen is special, as mentioned in right side of page 3220 of Tetrahedron, 36, 3219 (1980)
+        elenegQ1(iatm) = 20.02D0
+    else
+        elenegQ1(iatm) = atom_a(iatm) + atom_b(iatm) + atom_c(iatm)
+    end if
+end do
+
+fdamp=0.5D0
+convcrit=0.0001D0 !This criterion is more strict than OpenBabel and Avogadro. It seems that their criteria are about 0.002
+maxcyc=50
+if (outmedinfo==0) write(*,"(/,a)") " Note: If you want to print atomic charges, amount of charge transfers and &
+&atomic electronegativity in each cycle, set ""outmedinfo"" in settings.ini to 1"
+write(*,*)
+write(*,"(' Max cycles:',i3,'  Charge convergence criterion:',f8.5,'  Damping factor:',f6.3)") maxcyc,convcrit,fdamp
+write(*,*)
+do icyc=1,maxcyc
+    write(*,"(' Cycle',i5)",advance="no") icyc
+    
+    !Calculate atom electronegativity
+    do iatm=1,ncenter
+        eleneg(iatm) = atom_a(iatm) + atom_b(iatm)*charge(iatm) + atom_c(iatm)*charge(iatm)**2
+    end do
+    
+    !Calculate transfered charge
+    delta_q=0
+    do iatm=1,ncenter
+        do jatm=1,ncenter
+            if (connmat(iatm,jatm)/=0) then
+                if (eleneg(jatm)>eleneg(iatm)) then
+                    delta_q(iatm)=delta_q(iatm) + (eleneg(jatm)-eleneg(iatm))/elenegQ1(iatm)
+                else
+                    delta_q(iatm)=delta_q(iatm) + (eleneg(jatm)-eleneg(iatm))/elenegQ1(jatm)
+                end if
+            end if
+        end do
+    end do
+    delta_q=delta_q*fdamp**icyc
+    
+    deltamax=maxval(abs(delta_q))
+    write(*,"('    Maximum change of charges:',f12.6)") deltamax
+    charge=charge+delta_q
+    if (outmedinfo==1) then
+        do iatm=1,ncenter
+	        write(*,"(i6,'(',a,')  Δq=',f10.6,'  X=',f10.3,' eV  q=',f12.6)") iatm,ind2name(a(iatm)%index),delta_q(iatm),eleneg(iatm),charge(iatm)
+        end do
+    end if
+    if (deltamax<convcrit) exit
+end do
+if (icyc==maxcyc+1) then
+    write(*,*) "Error: The convergence is failed!"
+    write(*,*) "Press ENTER button to return"
+    read(*,*)
+else
+    write(*,"(' Convergence succeeded after',i4,' cycles')") icyc
+    write(*,*)
+    write(*,*) "   Atom        Charge"
+    do iatm=1,ncenter
+	    write(*,"(i6,'(',a,')',f14.8)") iatm,ind2name(a(iatm)%index),charge(iatm)
+    end do
+    write(*,"(/,a,f12.6)") " Total charge:",sum(charge(:))
+	if (allocated(frag1)) then
+		write(ides,"(/,' Fragment charge:',f14.8)") sum(charge(frag1))
+	end if
+    call outatmchg(10,charge(:))
+end if
+
+end subroutine
+
+
+
+
+!!--------- Calculate Charge Equilibration (QEq) and EQEq atomic charges ---------
+!! Reference: A. K. Rappe, W. A. Goddard III, J. Phys. Chem., 95, 3358-3363 (1991)
+!! Parameters for elements beyond Table I (up to Lr, Z=103) use the generalized
+!! Mulliken-Pauling (GMP) / UFF QEq parameter set (Rappe et al., JACS 114, 10024, 1992).
+!! Two-center shielded Coulomb integrals J_AB(R) are evaluated analytically and exactly
+!! over normalized valence ns Slater-type orbitals (STOs)
+subroutine QEq
+use defvar
+use util
+implicit real*8 (a-h,o-z)
+integer nparm(nelesupp),eleidx(ncenter)
+real*8 chiparm(nelesupp),Jparm(nelesupp),Rparm(nelesupp)
+real*8 qminparm(nelesupp),qmaxparm(nelesupp)
+real*8 chiparm_eq(nelesupp),Jparm_eq(nelesupp)
+real*8 xyz_bohr(3,ncenter),qarr(ncenter),dipvec(3),cellv(3,3)
+logical clamped(ncenter)
+real*8 chgnet,flambda,jhh_scale,convcrit,chieq,dipnorm,tmpchg
+integer iqeqimpl,ihydscf,ichgbound,maxcyc,ncyc,nclamped,ierr
+integer isel,isel2,iatm,iele,ifound
+
+write(*,*)
+write(*,"(a)") " Citation of QEq method:  A. K. Rappe, W. A. Goddard III, J. Phys. Chem., 95, 3358-3363 (1991)"
+write(*,"(a)") " Citation of EQEq method: C. E. Wilmer, K. C. Kim, R. Q. Snurr, J. Phys. Chem. Lett., 3, 2506-2511 (2012)"
+
+!Determine default net charge from loaded file information if available
+if (loadcharge/=-99) then
+    chgnet=dble(loadcharge)
+else if (nelec>0D0) then
+    tmpchg=sum(a(:)%charge)-nelec
+    if (abs(tmpchg-nint(tmpchg))<1D-3) then
+        chgnet=dble(nint(tmpchg))
+    else
+        chgnet=tmpchg
+    end if
+else
+    chgnet=0D0
+end if
+
+iqeqimpl=1 !1: Original QEq (1991); 2: QEq^HF (1991, eq. 24); 3: Gaussian =OldQEq
+flambda=0.5D0
+jhh_scale=1D0
+ihydscf=1
+ichgbound=1
+convcrit=1D-6
+maxcyc=200
+
+call genQEqparm(1,nparm,chiparm,Jparm,Rparm,qminparm,qmaxparm)
+call genEQeqparm(chiparm_eq,Jparm_eq)
+
+do iatm=1,ncenter
+    eleidx(iatm)=a(iatm)%index
+    xyz_bohr(1,iatm)=a(iatm)%x
+    xyz_bohr(2,iatm)=a(iatm)%y
+    xyz_bohr(3,iatm)=a(iatm)%z
+end do
+
+QEqcyc: do while(.true.)
+    write(*,*)
+    call menutitle("Charge Equilibration (QEq / EQEq)",15,1)
+    write(*,*) "-1 Return"
+    write(*,"(a,f8.3)") "  0 Set net charge of system, current:",chgnet
+    write(*,*) " 1 Start QEq calculation"
+    if (iqeqimpl==1) then
+        write(*,*) " 2 Choose QEq implementation, current: Original QEq (Rappe & Goddard, 1991)"
+    else if (iqeqimpl==2) then
+        write(*,*) " 2 Choose QEq implementation, current: QEq^HF (Rappe & Goddard, 1991, HF-fitted H)"
+    else
+        write(*,*) " 2 Choose QEq implementation, current: Gaussian =OldQEq (G09 Rev. C / G16 OldQEq style)"
+    end if
+    write(*,*) " 3 Start EQEq calculation (Wilmer, Kim & Snurr, 2012)"
+    read(*,*) isel
+
+    if (isel==-1) then
+        return
+    else if (isel==0) then
+        write(*,*) "Input net charge of the system, e.g. 0 or -1"
+        read(*,*) chgnet
+    else if (isel==2) then
+        write(*,*) "Select QEq implementation:"
+        write(*,*) "1 Original QEq (Rappe & Goddard, J. Phys. Chem. 1991, 95, 3358) [Default]"
+        write(*,*) "2 QEq^HF (Rappe & Goddard 1991, HF ESP-fitted H parameters, eq. 24)"
+        write(*,*) "3 Gaussian =OldQEq (Rappe & Goddard 1991, G09 Rev. C / G16 OldQEq style)"
+        read(*,*) isel2
+        if (isel2==1) then
+            iqeqimpl=1
+            flambda=0.5D0
+            jhh_scale=1D0
+            call genQEqparm(1,nparm,chiparm,Jparm,Rparm,qminparm,qmaxparm)
+        else if (isel2==2) then
+            iqeqimpl=2
+            flambda=0.5D0
+            jhh_scale=1D0
+            call genQEqparm(2,nparm,chiparm,Jparm,Rparm,qminparm,qmaxparm)
+        else if (isel2==3) then
+            iqeqimpl=3
+            flambda=0.4913D0
+            jhh_scale=1D0/1.0698D0
+            call genQEqparm(1,nparm,chiparm,Jparm,Rparm,qminparm,qmaxparm)
+        else
+            write(*,*) "Error: Invalid choice! Keeping current implementation."
+        end if
+    else if (isel==1.or.isel==3) then
+        !Verify all atoms have valid parameters
+        ifound=1
+        do iatm=1,ncenter
+            iele=eleidx(iatm)
+            if (iele<1.or.iele>nelesupp) then
+                write(*,"(' Error: Atom',i6,'(',a2,') is not a supported element (index=',i4,')!')") &
+                iatm,a(iatm)%name,iele
+                ifound=0
+                exit
+            else if (isel==3) then
+                if (Jparm_eq(iele)<=0D0) then
+                    write(*,"(' Error: EQEq parameter for atom',i6,'(',a2,') is unavailable!')") &
+                    iatm,a(iatm)%name
+                    ifound=0
+                    exit
+                end if
+            else if (nparm(iele)<=0.or.Jparm(iele)<=0D0.or.Rparm(iele)<=0D0) then
+                write(*,"(' Error: QEq parameter for atom',i6,'(',a2,') is unavailable!')") &
+                iatm,a(iatm)%name
+                ifound=0
+                exit
+            end if
+        end do
+        if (ifound==0) cycle QEqcyc
+
+        cellv(:,1)=cellv1(:)
+        cellv(:,2)=cellv2(:)
+        cellv(:,3)=cellv3(:)
+
+        if (ifPBC==3) then
+            write(*,"(/,a)") " 3D periodic boundary condition is enabled (Ewald summation)"
+        else if (ifPBC==2) then
+            write(*,"(/,a)") " 2D periodic boundary condition is enabled (2D-corrected Ewald summation)"
+        else if (ifPBC==1) then
+            write(*,"(/,a)") " 1D periodic boundary condition is enabled (1D periodic lattice summation)"
+        end if
+        if ((ifPBC==1.or.ifPBC==2).and.abs(chgnet)>1D-6) then
+            write(*,"(a)") " Warning: Net charge is non-zero under 1D/2D PBC; periodic QEq/EQEq assumes neutral cells."
+        end if
+
+        if (isel==3) then
+            write(*,*) "Calculating EQEq charges..."
+            call calcEQeq_core(ncenter,eleidx,xyz_bohr,nelesupp,chiparm_eq,Jparm_eq,chgnet,&
+            ifPBC,cellv,b2a,nthreads,qarr,chieq,ierr)
+            ncyc=1
+            clamped=.false.
+            nclamped=0
+        else
+            write(*,*) "Calculating QEq charges..."
+            call calcQEq_core(ncenter,eleidx,xyz_bohr,nelesupp,nparm,chiparm,Jparm,Rparm,&
+            qminparm,qmaxparm,chgnet,flambda,jhh_scale,ihydscf,ichgbound,ifPBC,cellv,&
+            maxcyc,convcrit,b2a,au2eV,nthreads,outmedinfo,qarr,chieq,ncyc,clamped,nclamped,ierr)
+        end if
+
+        if (ierr==1) then
+            write(*,*) "Error: Total net charge lies outside feasible valence-shell charge bounds!"
+            cycle QEqcyc
+        else if (ierr==2) then
+            write(*,*) "Error: Overlapping atoms detected (interatomic distance < 1E-6 Bohr)!"
+            cycle QEqcyc
+        else if (ierr==3) then
+            write(*,*) "Error: Linear system solver (DGESV) failed (singular matrix)!"
+            cycle QEqcyc
+        else if (ierr==5) then
+            write(*,*) "Error: Invalid or degenerate periodic cell vectors!"
+            cycle QEqcyc
+        else if (ierr==4) then
+            write(*,"(' Warning: Hydrogen SCF did not fully converge within',i5,' cycles!')") maxcyc
+        else
+            if (ncyc>1) then
+                write(*,"(' Hydrogen SCF converged after',i4,' cycles')") ncyc
+            else
+                write(*,*) "Solved directly in 1 step"
+            end if
+        end if
+
+        if (nclamped>0) then
+            write(*,"(' Note:',i5,' atom(s) reached valence-shell charge bounds (marked with *)')") nclamped
+        end if
+
+        write(*,*)
+        if (isel==3) then
+            write(*,*) "   Atom       EQEq charge"
+        else
+            write(*,*) "   Atom        QEq charge"
+        end if
+        do iatm=1,ncenter
+            if (clamped(iatm)) then
+                write(*,"(i6,'(',a2,')',f15.8,' *')") iatm,a(iatm)%name,qarr(iatm)
+            else
+                write(*,"(i6,'(',a2,')',f15.8)") iatm,a(iatm)%name,qarr(iatm)
+            end if
+        end do
+        write(*,"(/,' Sum of atomic charges:',f14.8)") sum(qarr(:))
+        write(*,"(' Equilibrated electronegativity:',f12.6,' eV')") chieq
+        if (ifPBC==0.and.abs(chgnet)<1D-6) then
+            dipvec(1)=sum(qarr(:)*xyz_bohr(1,:))
+            dipvec(2)=sum(qarr(:)*xyz_bohr(2,:))
+            dipvec(3)=sum(qarr(:)*xyz_bohr(3,:))
+            dipnorm=sqrt(sum(dipvec(:)**2))*au2debye
+            write(*,"(' Dipole moment (X/Y/Z):',3f10.4,' Debye   Total:',f10.4,' Debye')") &
+            dipvec(:)*au2debye,dipnorm
+        end if
+        if (allocated(frag1)) then
+            write(*,"(' Fragment charge:',f14.8)") sum(qarr(frag1))
+        end if
+        call outatmchg(10,qarr(:))
+    end if
+end do QEqcyc
+end subroutine
+
+
+!!---- Generate built-in QEq parameters (Z = 1..103)
+!! iset=1: Original Rappe & Goddard QEq (J. Phys. Chem. 95, 3358, 1991; exptl H fit, eq. 22)
+!! iset=2: Rappe & Goddard QEq^HF (HF ESP-fitted H parameters, eq. 24)
+!! Elements beyond Table I use the Rappe-Goddard GMP/UFF parameter set through Lr (Z=103).
+subroutine genQEqparm(iset,nparm,chiparm,Jparm,Rparm,qminparm,qmaxparm)
+use defvar
+implicit none
+integer,intent(in) :: iset
+integer,intent(out) :: nparm(nelesupp)
+real*8,intent(out) :: chiparm(nelesupp),Jparm(nelesupp),Rparm(nelesupp)
+real*8,intent(out) :: qminparm(nelesupp),qmaxparm(nelesupp)
+
+integer,parameter :: n_init(103)=(/ &
+    1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3, &
+    4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4, &
+    5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5, &
+    6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6, &
+    6,6,6,6,6,6,6,6,6,6,6,6,6,6,7,7,7,7, &
+    7,7,7,7,7,7,7,7,7,7,7,7,7 /)
+
+real*8,parameter :: chi_init(103)=(/ &
+    4.5280D0, 9.6600D0, 3.0060D0, 4.8770D0, 5.1100D0, 5.3430D0, 6.8990D0, 8.7410D0, &
+   10.8740D0,11.0400D0, 2.8430D0, 3.9510D0, 4.0600D0, 4.1680D0, 5.4630D0, 6.9280D0, &
+    8.5640D0, 9.4650D0, 2.4210D0, 3.2310D0, 3.3950D0, 3.4700D0, 3.6500D0, 3.4150D0, &
+    3.3250D0, 3.7600D0, 4.1050D0, 4.4650D0, 4.2000D0, 5.1060D0, 3.6410D0, 4.0510D0, &
+    5.1880D0, 6.4280D0, 7.7900D0, 8.5050D0, 2.3310D0, 3.0240D0, 3.8300D0, 3.4000D0, &
+    3.5500D0, 3.4650D0, 3.2900D0, 3.5750D0, 3.9750D0, 4.3200D0, 4.4360D0, 5.0340D0, &
+    3.5060D0, 3.9870D0, 4.8990D0, 5.8160D0, 6.8220D0, 7.5950D0, 2.1830D0, 2.8140D0, &
+    2.8355D0, 2.7740D0, 2.8580D0, 2.8685D0, 2.8810D0, 2.9115D0, 2.8785D0, 3.1665D0, &
+    3.0180D0, 3.0555D0, 3.1270D0, 3.1865D0, 3.2514D0, 3.2889D0, 2.9629D0, 3.7000D0, &
+    5.1000D0, 4.6300D0, 3.9600D0, 5.1400D0, 5.0000D0, 4.7900D0, 4.8940D0, 6.2700D0, &
+    3.2000D0, 3.9000D0, 4.6900D0, 4.2100D0, 4.7500D0, 5.3700D0, 2.0000D0, 2.8430D0, &
+    2.8350D0, 3.1750D0, 2.9850D0, 3.3410D0, 3.5490D0, 3.2430D0, 2.9895D0, 2.8315D0, &
+    3.1935D0, 3.1970D0, 3.3330D0, 3.4000D0, 3.4700D0, 3.4750D0, 3.5000D0 /)
+
+real*8,parameter :: J_init(103)=(/ &
+   13.8904D0,29.8400D0, 4.7720D0, 8.8860D0, 9.5000D0,10.1260D0,11.7600D0,13.3640D0, &
+   14.9480D0,21.1000D0, 4.5920D0, 7.3860D0, 7.1800D0, 6.9740D0, 8.0000D0, 8.9720D0, &
+    9.8920D0,12.7100D0, 3.8400D0, 5.7600D0, 6.1600D0, 6.7600D0, 6.8200D0, 7.7300D0, &
+    8.2100D0, 8.2800D0, 8.3500D0, 8.4100D0, 8.4400D0, 8.5700D0, 6.3200D0, 6.8760D0, &
+    7.6180D0, 8.2620D0, 8.8500D0,11.4300D0, 3.6920D0, 4.8800D0, 5.6200D0, 7.1000D0, &
+    6.7600D0, 7.5100D0, 7.9800D0, 8.0300D0, 8.0100D0, 8.0000D0, 6.2680D0, 7.9140D0, &
+    5.7920D0, 6.2480D0, 6.6840D0, 7.0520D0, 7.5240D0, 9.9500D0, 3.4220D0, 4.7920D0, &
+    5.4830D0, 5.3840D0, 5.1280D0, 5.2410D0, 5.3460D0, 5.4390D0, 5.5750D0, 5.9490D0, &
+    5.6680D0, 5.7430D0, 5.7820D0, 5.8290D0, 5.8658D0, 5.9300D0, 4.9258D0, 6.8000D0, &
+    5.7000D0, 6.6200D0, 7.8400D0, 7.2600D0, 8.0000D0, 8.8600D0, 5.1720D0, 8.3200D0, &
+    5.8000D0, 7.0600D0, 7.4800D0, 8.4200D0, 9.5000D0,10.7400D0, 4.0000D0, 4.8680D0, &
+    5.6700D0, 5.8100D0, 5.8100D0, 5.7060D0, 5.4340D0, 5.6380D0, 6.0070D0, 6.3790D0, &
+    6.0710D0, 6.2020D0, 6.1780D0, 6.2000D0, 6.2200D0, 6.3500D0, 6.4000D0 /)
+
+real*8,parameter :: R_init(103)=(/ &
+    0.371D0, 1.300D0, 1.557D0, 1.240D0, 0.822D0, 0.759D0, 0.715D0, 0.669D0, &
+    0.706D0, 1.768D0, 2.085D0, 1.500D0, 1.201D0, 1.176D0, 1.102D0, 1.047D0, &
+    0.994D0, 2.108D0, 2.586D0, 2.000D0, 1.750D0, 1.607D0, 1.470D0, 1.402D0, &
+    1.533D0, 1.393D0, 1.406D0, 1.398D0, 1.434D0, 1.400D0, 1.211D0, 1.189D0, &
+    1.204D0, 1.224D0, 1.141D0, 2.270D0, 2.770D0, 2.415D0, 1.998D0, 1.758D0, &
+    1.603D0, 1.530D0, 1.500D0, 1.500D0, 1.509D0, 1.544D0, 1.622D0, 1.600D0, &
+    1.404D0, 1.354D0, 1.404D0, 1.380D0, 1.333D0, 2.459D0, 2.984D0, 2.442D0, &
+    2.071D0, 1.925D0, 2.007D0, 2.007D0, 2.000D0, 1.978D0, 2.227D0, 1.968D0, &
+    1.954D0, 1.934D0, 1.925D0, 1.915D0, 2.000D0, 2.158D0, 1.896D0, 1.759D0, &
+    1.605D0, 1.538D0, 1.600D0, 1.700D0, 1.866D0, 1.557D0, 1.618D0, 1.600D0, &
+    1.530D0, 1.444D0, 1.514D0, 1.480D0, 1.470D0, 2.200D0, 2.300D0, 2.200D0, &
+    2.108D0, 2.018D0, 1.800D0, 1.713D0, 1.800D0, 1.840D0, 1.942D0, 1.900D0, &
+    1.900D0, 1.900D0, 1.900D0, 1.900D0, 1.900D0, 1.900D0, 1.900D0 /)
+
+real*8,parameter :: qmin_init(103)=(/ &
+   -1D0, 0D0,-7D0,-6D0,-5D0,-4D0,-3D0,-2D0,-1D0, 0D0,-7D0,-6D0,-5D0,-4D0,-3D0,-2D0, &
+   -1D0, 0D0,-7D0,-6D0,-15D0,-14D0,-13D0,-12D0,-11D0,-10D0,-9D0,-8D0,-7D0,-6D0,-5D0,-4D0, &
+   -3D0,-2D0,-1D0, 0D0,-7D0,-6D0,-15D0,-14D0,-13D0,-12D0,-11D0,-10D0,-9D0,-8D0,-7D0,-6D0, &
+   -5D0,-4D0,-3D0,-2D0,-1D0, 0D0,-7D0,-6D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0, &
+  -14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-13D0,-12D0,-11D0,-10D0,-9D0,-8D0,-7D0,-6D0, &
+   -5D0,-4D0,-3D0,-2D0,-1D0, 0D0,-7D0,-6D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0, &
+  -14D0,-14D0,-14D0,-14D0,-14D0,-14D0,-14D0 /)
+
+real*8,parameter :: qmax_init(103)=(/ &
+    1D0, 2D0, 1D0, 2D0, 3D0, 4D0, 5D0, 6D0, 7D0, 8D0, 1D0, 2D0, 3D0, 4D0, 5D0, 6D0, &
+    7D0, 8D0, 1D0, 2D0, 3D0, 4D0, 5D0, 6D0, 7D0, 8D0, 9D0,10D0,11D0,12D0, 3D0, 4D0, &
+    5D0, 6D0, 7D0, 8D0, 1D0, 2D0, 3D0, 4D0, 5D0, 6D0, 7D0, 8D0, 9D0,10D0,11D0,12D0, &
+    3D0, 4D0, 5D0, 6D0, 7D0, 8D0, 1D0, 2D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, &
+    6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 4D0, 5D0, 6D0, 7D0, 8D0, 9D0,10D0,11D0,12D0, &
+    3D0, 4D0, 5D0, 6D0, 7D0, 8D0, 1D0, 2D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0, &
+    6D0, 6D0, 6D0, 6D0, 6D0, 6D0, 6D0 /)
+
+nparm=0
+chiparm=0D0
+Jparm=-1D0
+Rparm=-1D0
+qminparm=-14D0
+qmaxparm=14D0
+
+nparm(1:103)=n_init(1:103)
+chiparm(1:103)=chi_init(1:103)
+Jparm(1:103)=J_init(1:103)
+Rparm(1:103)=R_init(1:103)
+qminparm(1:103)=qmin_init(1:103)
+qmaxparm(1:103)=qmax_init(1:103)
+
+if (iset==2) then !QEq^HF: Hydrogen parameters fitted to HF ESP charges, eq. (24)
+    chiparm(1)=4.7174D0
+    Jparm(1)=13.4725D0
+end if
+end subroutine
+
+
+!!---- Generate built-in EQEq parameters (Z = 1..84) from Wilmer, Kim & Snurr (2012)
+!! Uses experimental electron affinities (Andersen 1999) and ionization potentials (Moore 1970)
+!! expanded around oxidation charge centers cc_init, with fitted H electron affinity hI0 = -2.0 eV.
+subroutine genEQeqparm(chiparm,Jparm)
+use defvar
+implicit none
+real*8,intent(out) :: chiparm(nelesupp),Jparm(nelesupp)
+
+integer i
+integer,parameter :: cc_init(84)=(/ &
+     0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, &
+     0, 0, 0, 0, 1, 2, 3, 4, 4, 3, 2, 2, 2, 2, &
+     2, 2, 3, 0, 0, 0, 0, 0, 1, 2, 3, 4, 4, 4, &
+     2, 2, 2, 2, 1, 2, 3, 2, 0, 0, 0, 0, 1, 1, &
+     2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, &
+     1, 3, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 3, 0 /)
+real*8,parameter :: Ic_init(84)=(/ &
+    -2.00000D0,  0.00000D0,  5.39200D0, 18.21100D0,  0.27972D0,  1.26212D0, -0.07000D0, &
+     1.46111D0,  3.40119D0,  0.00000D0,  5.13900D0, 15.03500D0, 28.44700D0,  1.38952D0, &
+     0.74650D0,  2.07710D0,  3.61272D0,  0.00000D0,  4.34100D0, 11.87100D0, 24.76000D0, &
+    43.26600D0, 46.70700D0, 30.96000D0, 15.64000D0, 16.18000D0, 17.06000D0, 18.16800D0, &
+    20.29200D0, 17.96400D0, 30.71000D0,  1.23271D0,  0.81400D0,  2.02070D0,  3.36359D0, &
+     0.00000D0,  4.17700D0, 11.03000D0, 20.52000D0, 34.34000D0, 38.30000D0, 46.40000D0, &
+    15.26000D0, 16.76000D0, 18.08000D0, 19.43000D0,  7.57600D0, 16.90800D0, 28.03000D0, &
+    14.63200D0,  1.04740D0,  1.97088D0,  3.05904D0,  0.00000D0,  3.89400D0,  5.21200D0, &
+    11.06000D0, 20.20000D0, 21.62000D0,  5.49000D0,  5.55000D0,  5.63000D0,  5.67000D0, &
+     6.14000D0,  5.85000D0,  5.93000D0,  6.02000D0,  6.10000D0, 12.05000D0, 12.17000D0, &
+     5.42600D0, 23.30000D0,  0.32200D0,  0.81500D0,  0.01500D0,  1.07780D0,  1.56436D0, &
+     9.00000D0,  9.22500D0, 10.43700D0,  6.10800D0, 15.03200D0, 25.56000D0,  1.90000D0 /)
+real*8,parameter :: Ic1_init(84)=(/ &
+    13.59800D0, 24.58700D0, 75.63800D0,153.89300D0,  8.29800D0, 11.26000D0, 14.53400D0, &
+    13.61800D0, 17.42200D0, 21.56400D0, 47.28600D0, 80.14300D0,119.99000D0,  8.15100D0, &
+    10.45800D0, 10.36000D0, 12.96700D0, 15.75900D0, 31.62500D0, 50.90800D0, 73.47000D0, &
+    99.22000D0, 65.23000D0, 49.10000D0, 33.66700D0, 30.65100D0, 33.50000D0, 35.17000D0, &
+    36.83000D0, 39.72200D0, 64.00000D0,  7.89900D0,  9.81000D0,  9.75200D0, 11.81400D0, &
+    13.99900D0, 27.28000D0, 43.60000D0, 61.80000D0, 81.50000D0, 50.55000D0, 61.20000D0, &
+    29.54000D0, 28.47000D0, 31.06000D0, 32.93000D0, 21.49000D0, 37.48000D0, 54.00000D0, &
+    30.50200D0,  8.64100D0,  9.00900D0, 10.45100D0, 12.13000D0, 25.10000D0, 10.00400D0, &
+    19.17500D0, 36.72000D0, 38.95000D0, 10.72000D0, 10.90000D0, 11.07000D0, 11.25000D0, &
+    12.10000D0, 11.52000D0, 11.67000D0, 11.80000D0, 11.93000D0, 23.71000D0, 25.20000D0, &
+    13.90000D0, 33.30000D0,  7.89000D0,  7.98000D0,  7.88000D0,  8.70000D0,  9.10000D0, &
+    18.56300D0, 20.50000D0, 18.75600D0, 20.42800D0, 31.93700D0, 45.30000D0,  8.42000D0 /)
+
+chiparm=0D0
+Jparm=-1D0
+do i=1,84
+    Jparm(i)=Ic1_init(i)-Ic_init(i)
+    chiparm(i)=0.5D0*(Ic1_init(i)+Ic_init(i))-dble(cc_init(i))*Jparm(i)
+end do
+end subroutine
+
+
+!!---- Core computational engine for Charge Equilibration (QEq)
+!! Supports isolated (ifpbc_in=0) and 1D/2D/3D periodic systems (ifpbc_in=1,2,3).
+!! ierr=0: success; 1: infeasible charge bounds; 2: overlapping atoms;
+!!      3: singular linear system; 4: hydrogen SCF did not converge;
+!!      5: invalid or degenerate periodic cell vectors
+subroutine calcQEq_core(natm,eleidx,xyz_bohr,maxele,nparm,chiparm,Jparm,Rparm,&
+qminparm,qmaxparm,chgnet,flambda,jhh_scale,ihydscf,ichgbound,ifpbc_in,cellv,&
+maxcyc,convcrit,b2a_val,au2eV_val,nthr,ioutmed,qarr,chieq,ncyc,clamped,nclamped,ierr)
+implicit none
+integer,intent(in) :: natm,maxele,ihydscf,ichgbound,ifpbc_in,maxcyc,nthr,ioutmed
+integer,intent(in) :: eleidx(natm),nparm(maxele)
+real*8,intent(in) :: xyz_bohr(3,natm),cellv(3,3)
+real*8,intent(in) :: chiparm(maxele),Jparm(maxele),Rparm(maxele)
+real*8,intent(in) :: qminparm(maxele),qmaxparm(maxele)
+real*8,intent(in) :: chgnet,flambda,jhh_scale,convcrit,b2a_val,au2eV_val
+real*8,intent(out) :: qarr(natm),chieq
+integer,intent(out) :: ncyc,nclamped,ierr
+logical,intent(out) :: clamped(natm)
+
+real*8,external :: J_slater_ns,qeq_pbc_dJ_sto,qeq_pbc3d_Jpair
+integer i,j,icyc,iele,nhyd,isolerr,noverlap
+integer atmn(natm)
+real*8 atmchi(natm),atmJ0(natm),atmJ_self0(natm),atmz0(natm),atmz(natm),atmr2(natm)
+real*8 atmqmin(natm),atmqmax(natm)
+real*8 qold(natm),qnew(natm),dq(natm),prev_dq(natm)
+real*8,allocatable :: rmat(:,:),Jmat(:,:),J_LR(:,:),sfrac(:,:)
+real*8 cellv_eff(3,3),Hinv(3,3),hperp(3),a1(3),a2(3),c12(3),c23(3),z_axis(3),u1(3)
+real*8 b1(3),b2(3),b3(3),d0(3),ds(3),rij(3)
+real*8 vol,rdist,val,qheff,zheff,deltamax,prevdelta,fdamp,area,zmin,zmax,zval,Lz
+real*8 rcut_ewald,rcut_cap,dJval,alen,al2,al3
+real*8,parameter :: twopi=6.28318530717958647692D0
+logical do_scf
+
+ierr=0
+ncyc=0
+nclamped=0
+clamped=.false.
+qarr=0D0
+chieq=0D0
+
+!Assign per-atom parameters
+nhyd=0
+do i=1,natm
+    iele=eleidx(i)
+    atmn(i)=nparm(iele)
+    atmchi(i)=chiparm(iele)
+    atmJ0(i)=Jparm(iele)
+    if (iele==1) then
+        atmJ_self0(i)=atmJ0(i)*jhh_scale
+        nhyd=nhyd+1
+    else
+        atmJ_self0(i)=atmJ0(i)
+    end if
+    atmz0(i)=flambda*dble(2*atmn(i)+1)/(2D0*Rparm(iele)/b2a_val)
+    atmz(i)=atmz0(i)
+    atmr2(i)=dble((2*atmn(i)+1)*(2*atmn(i)+2))/(4D0*atmz(i)*atmz(i))
+    atmqmin(i)=qminparm(iele)
+    atmqmax(i)=qmaxparm(iele)
+end do
+
+if (ichgbound==1) then
+    if (chgnet<sum(atmqmin)-1D-8.or.chgnet>sum(atmqmax)+1D-8) then
+        ierr=1
+        return
+    end if
+end if
+
+do_scf=(ihydscf==1.and.nhyd>0)
+
+if (ifpbc_in==0) then
+    !Single atom non-periodic trivial case
+    if (natm==1) then
+        qarr(1)=chgnet
+        if (eleidx(1)==1.and.ihydscf==1) then
+            qheff=min(max(qarr(1),-1D0),1D0)
+            zheff=max(atmz0(1)+qheff,0.05D0)
+            chieq=atmchi(1)+atmJ_self0(1)*(zheff/atmz0(1))*qarr(1)
+        else
+            chieq=atmchi(1)+atmJ_self0(1)*qarr(1)
+        end if
+        ncyc=1
+        return
+    end if
+
+    allocate(rmat(natm,natm),Jmat(natm,natm))
+    rmat=0D0
+    Jmat=0D0
+
+    !Compute interatomic distance matrix (Bohr)
+    do i=1,natm
+        do j=i+1,natm
+            rdist=sqrt((xyz_bohr(1,i)-xyz_bohr(1,j))**2+&
+                       (xyz_bohr(2,i)-xyz_bohr(2,j))**2+&
+                       (xyz_bohr(3,i)-xyz_bohr(3,j))**2)
+            if (rdist<1D-6) then
+                deallocate(rmat,Jmat)
+                ierr=2
+                return
+            end if
+            rmat(i,j)=rdist
+            rmat(j,i)=rdist
+        end do
+    end do
+
+    !Precompute diagonal and initial off-diagonal Coulomb integrals J_AB (eV)
+    do i=1,natm
+        Jmat(i,i)=atmJ_self0(i)
+    end do
+
+    !$OMP parallel do shared(Jmat,rmat,atmn,atmz,natm,au2eV_val) private(i,j,val) schedule(dynamic) num_threads(nthr)
+    do i=1,natm-1
+        do j=i+1,natm
+            val=J_slater_ns(atmn(i),atmz(i),atmn(j),atmz(j),rmat(i,j))*au2eV_val
+            Jmat(i,j)=val
+            Jmat(j,i)=val
+        end do
+    end do
+    !$OMP end parallel do
+else
+    !Periodic system (ifpbc_in = 1, 2, or 3): build long-range 1/R lattice matrix + short-range STO shielding
+    allocate(J_LR(natm,natm),Jmat(natm,natm))
+    J_LR=0D0
+    Jmat=0D0
+    cellv_eff=0D0
+    Hinv=0D0
+    hperp=1D0
+    u1=0D0
+    vol=1D0
+    b1=0D0
+    b2=0D0
+    b3=0D0
+
+    if (ifpbc_in==3) then
+        cellv_eff=cellv
+        z_axis=0D0
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.false.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==2) then
+        a1=cellv(:,1)
+        a2=cellv(:,2)
+        c12(1)=a1(2)*a2(3)-a1(3)*a2(2)
+        c12(2)=a1(3)*a2(1)-a1(1)*a2(3)
+        c12(3)=a1(1)*a2(2)-a1(2)*a2(1)
+        area=sqrt(sum(c12**2))
+        if (area<1D-8) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        z_axis=c12/area
+        zmin=dot_product(xyz_bohr(:,1),z_axis)
+        zmax=zmin
+        do i=2,natm
+            zval=dot_product(xyz_bohr(:,i),z_axis)
+            if (zval<zmin) zmin=zval
+            if (zval>zmax) zmax=zval
+        end do
+        al2=sqrt(sum(a1**2))
+        al3=sqrt(sum(a2**2))
+        Lz=max(3D0*(zmax-zmin)+40D0,3D0*max(al2,al3))
+        cellv_eff(:,1)=a1
+        cellv_eff(:,2)=a2
+        cellv_eff(:,3)=Lz*z_axis
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.true.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==1) then
+        cellv_eff(:,1)=cellv(:,1)
+        alen=sqrt(sum(cellv(:,1)**2))
+        if (alen<1D-6) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        hperp(1)=alen
+        u1=cellv(:,1)/alen
+        call build_qeq_pbc1d(natm,xyz_bohr,cellv(:,1),nthr,J_LR,ierr)
+        rcut_ewald=40D0
+    else
+        deallocate(J_LR,Jmat)
+        ierr=5
+        return
+    end if
+
+    if (ierr/=0) then
+        deallocate(J_LR,Jmat)
+        return
+    end if
+
+    J_LR=J_LR*au2eV_val
+    if (ifpbc_in==3) then
+        b1=twopi*Hinv(1,:)
+        b2=twopi*Hinv(2,:)
+        b3=twopi*Hinv(3,:)
+        c23(1)=cellv_eff(2,2)*cellv_eff(3,3)-cellv_eff(3,2)*cellv_eff(2,3)
+        c23(2)=cellv_eff(3,2)*cellv_eff(1,3)-cellv_eff(1,2)*cellv_eff(3,3)
+        c23(3)=cellv_eff(1,2)*cellv_eff(2,3)-cellv_eff(2,2)*cellv_eff(1,3)
+        vol=abs(dot_product(cellv_eff(:,1),c23))
+        rcut_cap=max(80D0,2D0*rcut_ewald)
+    else if (ifpbc_in==2) then
+        rcut_cap=max(400D0,2D0*rcut_ewald)
+    else
+        rcut_cap=1000D0
+    end if
+
+    if (ifpbc_in>=2) then
+        allocate(sfrac(3,natm))
+        do i=1,natm
+            sfrac(:,i)=matmul(Hinv,xyz_bohr(:,i))
+        end do
+    end if
+
+    !Verify no same-atom periodic images overlap and compute initial full Coulomb matrix Jmat (eV)
+    noverlap=0
+    !$OMP parallel do shared(Jmat,J_LR,cellv_eff,b1,b2,b3,vol,hperp,sfrac,xyz_bohr,u1,atmn,atmz,atmr2,&
+    !$OMP atmJ_self0,natm,ifpbc_in,au2eV_val,rcut_cap) private(i,j,d0,ds,rij,dJval) reduction(+:noverlap) &
+    !$OMP schedule(dynamic) num_threads(nthr)
+    do i=1,natm
+        do j=i,natm
+            if (i==j) then
+                d0=0D0
+                if (hperp(1)<1D-6.and.ifpbc_in==1) noverlap=noverlap+1
+                if (ifpbc_in==3) then
+                    dJval=qeq_pbc3d_Jpair(cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),b1,b2,b3,hperp,vol,&
+                    d0,.true.,atmn(i),atmz(i),atmr2(i),atmn(i),atmz(i),atmr2(i),J_LR(i,i),au2eV_val)
+                    Jmat(i,i)=atmJ_self0(i)+dJval
+                else
+                    dJval=qeq_pbc_dJ_sto(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),hperp,&
+                    d0,.true.,atmn(i),atmz(i),atmn(i),atmz(i),rcut_cap)*au2eV_val
+                    Jmat(i,i)=atmJ_self0(i)+J_LR(i,i)+dJval
+                end if
+            else
+                if (ifpbc_in>=2) then
+                    ds=sfrac(:,j)-sfrac(:,i)
+                    ds(1)=ds(1)-dble(nint(ds(1)))
+                    ds(2)=ds(2)-dble(nint(ds(2)))
+                    if (ifpbc_in==3) ds(3)=ds(3)-dble(nint(ds(3)))
+                    d0=ds(1)*cellv_eff(:,1)+ds(2)*cellv_eff(:,2)+ds(3)*cellv_eff(:,3)
+                else
+                    rij=xyz_bohr(:,j)-xyz_bohr(:,i)
+                    d0=rij-dble(nint(dot_product(rij,u1)/hperp(1)))*cellv_eff(:,1)
+                end if
+                if (ifpbc_in==3) then
+                    dJval=qeq_pbc3d_Jpair(cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),b1,b2,b3,hperp,vol,&
+                    d0,.false.,atmn(i),atmz(i),atmr2(i),atmn(j),atmz(j),atmr2(j),J_LR(i,j),au2eV_val)
+                    Jmat(i,j)=dJval
+                else
+                    dJval=qeq_pbc_dJ_sto(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),hperp,&
+                    d0,.false.,atmn(i),atmz(i),atmn(j),atmz(j),rcut_cap)*au2eV_val
+                    Jmat(i,j)=J_LR(i,j)+dJval
+                end if
+                Jmat(j,i)=Jmat(i,j)
+            end if
+        end do
+    end do
+    !$OMP end parallel do
+    if (noverlap>0) then
+        if (allocated(sfrac)) deallocate(sfrac)
+        deallocate(J_LR,Jmat)
+        ierr=2
+        return
+    end if
+end if
+
+if (.not.do_scf) then
+    call solve_QEq_system(natm,Jmat,atmchi,atmqmin,atmqmax,chgnet,ichgbound,&
+    qarr,chieq,clamped,nclamped,isolerr)
+    if (isolerr/=0) then
+        ierr=3
+    else
+        ncyc=1
+    end if
+    if (allocated(rmat)) deallocate(rmat)
+    if (allocated(J_LR)) deallocate(J_LR)
+    if (allocated(sfrac)) deallocate(sfrac)
+    deallocate(Jmat)
+    return
+end if
+
+!Self-consistent iteration for charge-dependent hydrogen parameters (eqs. 20-21)
+qarr=0D0
+prev_dq=0D0
+fdamp=0.5D0
+prevdelta=1D99
+
+do icyc=1,maxcyc
+    qold=qarr
+    if (icyc>1) then
+        do i=1,natm
+            if (eleidx(i)==1) then
+                qheff=min(max(qarr(i),-1D0),1D0)
+                zheff=max(atmz0(i)+qheff,0.05D0)
+                atmz(i)=zheff
+                atmr2(i)=dble((2*atmn(i)+1)*(2*atmn(i)+2))/(4D0*zheff*zheff)
+                if (ifpbc_in==0) then
+                    Jmat(i,i)=atmJ_self0(i)*(zheff/atmz0(i))
+                end if
+            end if
+        end do
+
+        if (ifpbc_in==0) then
+            !Only recompute off-diagonal integrals involving at least one hydrogen atom
+            !$OMP parallel do shared(Jmat,rmat,eleidx,atmn,atmz,natm,au2eV_val) private(i,j,val) schedule(dynamic) num_threads(nthr)
+            do i=1,natm-1
+                do j=i+1,natm
+                    if (eleidx(i)==1.or.eleidx(j)==1) then
+                        val=J_slater_ns(atmn(i),atmz(i),atmn(j),atmz(j),rmat(i,j))*au2eV_val
+                        Jmat(i,j)=val
+                        Jmat(j,i)=val
+                    end if
+                end do
+            end do
+            !$OMP end parallel do
+        else
+            !Recompute periodic STO shielding only for pairs involving at least one H atom
+            !$OMP parallel do shared(Jmat,J_LR,cellv_eff,b1,b2,b3,vol,hperp,sfrac,xyz_bohr,u1,eleidx,atmn,&
+            !$OMP atmz,atmr2,atmz0,atmJ_self0,natm,ifpbc_in,au2eV_val,rcut_cap) private(i,j,d0,ds,rij,dJval) &
+            !$OMP schedule(dynamic) num_threads(nthr)
+            do i=1,natm
+                do j=i,natm
+                    if (eleidx(i)/=1.and.eleidx(j)/=1) cycle
+                    if (i==j) then
+                        d0=0D0
+                        if (ifpbc_in==3) then
+                            dJval=qeq_pbc3d_Jpair(cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),b1,b2,b3,&
+                            hperp,vol,d0,.true.,atmn(i),atmz(i),atmr2(i),atmn(i),atmz(i),atmr2(i),&
+                            J_LR(i,i),au2eV_val)
+                            Jmat(i,i)=atmJ_self0(i)*(atmz(i)/atmz0(i))+dJval
+                        else
+                            dJval=qeq_pbc_dJ_sto(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),hperp,&
+                            d0,.true.,atmn(i),atmz(i),atmn(i),atmz(i),rcut_cap)*au2eV_val
+                            Jmat(i,i)=atmJ_self0(i)*(atmz(i)/atmz0(i))+J_LR(i,i)+dJval
+                        end if
+                    else
+                        if (ifpbc_in>=2) then
+                            ds=sfrac(:,j)-sfrac(:,i)
+                            ds(1)=ds(1)-dble(nint(ds(1)))
+                            ds(2)=ds(2)-dble(nint(ds(2)))
+                            if (ifpbc_in==3) ds(3)=ds(3)-dble(nint(ds(3)))
+                            d0=ds(1)*cellv_eff(:,1)+ds(2)*cellv_eff(:,2)+ds(3)*cellv_eff(:,3)
+                        else
+                            rij=xyz_bohr(:,j)-xyz_bohr(:,i)
+                            d0=rij-dble(nint(dot_product(rij,u1)/hperp(1)))*cellv_eff(:,1)
+                        end if
+                        if (ifpbc_in==3) then
+                            dJval=qeq_pbc3d_Jpair(cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),b1,b2,b3,&
+                            hperp,vol,d0,.false.,atmn(i),atmz(i),atmr2(i),atmn(j),atmz(j),atmr2(j),&
+                            J_LR(i,j),au2eV_val)
+                            Jmat(i,j)=dJval
+                        else
+                            dJval=qeq_pbc_dJ_sto(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),hperp,&
+                            d0,.false.,atmn(i),atmz(i),atmn(j),atmz(j),rcut_cap)*au2eV_val
+                            Jmat(i,j)=J_LR(i,j)+dJval
+                        end if
+                        Jmat(j,i)=Jmat(i,j)
+                    end if
+                end do
+            end do
+            !$OMP end parallel do
+        end if
+    end if
+
+    call solve_QEq_system(natm,Jmat,atmchi,atmqmin,atmqmax,chgnet,ichgbound,&
+    qnew,chieq,clamped,nclamped,isolerr)
+    if (isolerr/=0) then
+        ierr=3
+        if (allocated(rmat)) deallocate(rmat)
+        if (allocated(J_LR)) deallocate(J_LR)
+        if (allocated(sfrac)) deallocate(sfrac)
+        deallocate(Jmat)
+        return
+    end if
+
+    dq=qnew-qold
+    deltamax=maxval(abs(dq))
+    if (ioutmed==1) then
+        write(*,"(' QEq SCF cycle',i4,'   Max |dQ|:',f12.8,'   damp:',f6.3,'   chi_eq:',f10.5,' eV')") &
+        icyc,deltamax,fdamp,chieq
+    end if
+
+    if (deltamax<convcrit) then
+        qarr=qnew
+        ncyc=icyc
+        if (allocated(rmat)) deallocate(rmat)
+        if (allocated(J_LR)) deallocate(J_LR)
+        if (allocated(sfrac)) deallocate(sfrac)
+        deallocate(Jmat)
+        return
+    end if
+
+    if (icyc>1) then
+        if (dot_product(dq,prev_dq)<0D0) then
+            fdamp=max(0.02D0,fdamp*0.5D0)
+        else if (deltamax>prevdelta*1.001D0) then
+            fdamp=max(0.10D0,fdamp*0.75D0)
+        else if (deltamax<prevdelta) then
+            fdamp=min(0.95D0,fdamp*1.2D0)
+        end if
+    end if
+    prev_dq=dq
+    prevdelta=deltamax
+
+    qarr=(1D0-fdamp)*qold+fdamp*qnew
+end do
+
+ncyc=maxcyc
+ierr=4
+if (allocated(rmat)) deallocate(rmat)
+if (allocated(J_LR)) deallocate(J_LR)
+if (allocated(sfrac)) deallocate(sfrac)
+deallocate(Jmat)
+end subroutine
+
+
+!!---- Core computational engine for Extended Charge Equilibration (EQEq)
+!! Implements Wilmer, Kim & Snurr (J. Phys. Chem. Lett. 3, 2506, 2012) for 0D and 1D/2D/3D PBC.
+subroutine calcEQeq_core(natm,eleidx,xyz_bohr,maxele,chiparm,Jparm,chgnet,ifpbc_in,cellv,&
+b2a_val,nthr,qarr,chieq,ierr)
+implicit none
+integer,intent(in) :: natm,maxele,ifpbc_in,nthr
+integer,intent(in) :: eleidx(natm)
+real*8,intent(in) :: xyz_bohr(3,natm),chiparm(maxele),Jparm(maxele),chgnet,cellv(3,3),b2a_val
+real*8,intent(out) :: qarr(natm),chieq
+integer,intent(out) :: ierr
+
+real*8,external :: eqeq_pbc_ovlp
+real*8,parameter :: k_eqeq=14.4D0,lam_eqeq=1.2D0
+integer i,j,nclamped,isolerr,noverlap
+real*8 atmchi(natm),atmJ(natm),atmqmin(natm),atmqmax(natm)
+real*8,allocatable :: Jmat(:,:),J_LR(:,:),sfrac(:,:)
+real*8 cellv_eff(3,3),Hinv(3,3),hperp(3),a1(3),a2(3),c12(3),z_axis(3),u1(3),d0(3),ds(3),rij(3)
+real*8 pref,r2,r_bohr,r_ang,a_ang,x,ovlp,rcut_ewald,area,zmin,zmax,zval,Lz,al1,al2,alen
+logical clamped(natm)
+
+ierr=0
+qarr=0D0
+chieq=0D0
+pref=0.5D0*lam_eqeq*k_eqeq
+atmqmin=-14D0
+atmqmax=14D0
+
+do i=1,natm
+    atmchi(i)=chiparm(eleidx(i))
+    atmJ(i)=Jparm(eleidx(i))
+end do
+
+if (ifpbc_in==0) then
+    if (natm==1) then
+        qarr(1)=chgnet
+        chieq=atmchi(1)+atmJ(1)*qarr(1)
+        return
+    end if
+
+    allocate(Jmat(natm,natm))
+    Jmat=0D0
+    do i=1,natm
+        Jmat(i,i)=atmJ(i)
+    end do
+
+    noverlap=0
+    !$OMP parallel do shared(Jmat,xyz_bohr,atmJ,natm,b2a_val,pref) &
+    !$OMP private(i,j,r2,r_bohr,r_ang,a_ang,x,ovlp) reduction(+:noverlap) schedule(dynamic) num_threads(nthr)
+    do i=1,natm-1
+        do j=i+1,natm
+            r2=(xyz_bohr(1,i)-xyz_bohr(1,j))**2+(xyz_bohr(2,i)-xyz_bohr(2,j))**2+&
+               (xyz_bohr(3,i)-xyz_bohr(3,j))**2
+            if (r2<1D-12) then
+                noverlap=noverlap+1
+                cycle
+            end if
+            r_bohr=sqrt(r2)
+            r_ang=r_bohr*b2a_val
+            a_ang=sqrt(atmJ(i)*atmJ(j))/k_eqeq
+            x=a_ang*r_ang
+            if (x<25D0) then
+                ovlp=-((x-1D0)**2/r_ang)*exp(-x*x)
+            else
+                ovlp=0D0
+            end if
+            Jmat(i,j)=pref*(1D0/r_ang+ovlp)
+            Jmat(j,i)=Jmat(i,j)
+        end do
+    end do
+    !$OMP end parallel do
+    if (noverlap>0) then
+        deallocate(Jmat)
+        ierr=2
+        return
+    end if
+else
+    allocate(J_LR(natm,natm),Jmat(natm,natm))
+    J_LR=0D0
+    Jmat=0D0
+    cellv_eff=0D0
+    Hinv=0D0
+    hperp=1D0
+    u1=0D0
+
+    if (ifpbc_in==3) then
+        cellv_eff=cellv
+        z_axis=0D0
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.false.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==2) then
+        a1=cellv(:,1)
+        a2=cellv(:,2)
+        c12(1)=a1(2)*a2(3)-a1(3)*a2(2)
+        c12(2)=a1(3)*a2(1)-a1(1)*a2(3)
+        c12(3)=a1(1)*a2(2)-a1(2)*a2(1)
+        area=sqrt(sum(c12**2))
+        if (area<1D-8) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        z_axis=c12/area
+        zmin=dot_product(xyz_bohr(:,1),z_axis)
+        zmax=zmin
+        do i=2,natm
+            zval=dot_product(xyz_bohr(:,i),z_axis)
+            if (zval<zmin) zmin=zval
+            if (zval>zmax) zmax=zval
+        end do
+        al1=sqrt(sum(a1**2))
+        al2=sqrt(sum(a2**2))
+        Lz=max(3D0*(zmax-zmin)+40D0,3D0*max(al1,al2))
+        cellv_eff(:,1)=a1
+        cellv_eff(:,2)=a2
+        cellv_eff(:,3)=Lz*z_axis
+        call build_qeq_ewald3d(natm,xyz_bohr,cellv_eff,.true.,z_axis,nthr,J_LR,rcut_ewald,Hinv,hperp,ierr)
+    else if (ifpbc_in==1) then
+        cellv_eff(:,1)=cellv(:,1)
+        alen=sqrt(sum(cellv(:,1)**2))
+        if (alen<1D-6) then
+            deallocate(J_LR,Jmat)
+            ierr=5
+            return
+        end if
+        hperp(1)=alen
+        u1=cellv(:,1)/alen
+        call build_qeq_pbc1d(natm,xyz_bohr,cellv(:,1),nthr,J_LR,ierr)
+    else
+        deallocate(J_LR,Jmat)
+        ierr=5
+        return
+    end if
+
+    if (ierr/=0) then
+        deallocate(J_LR,Jmat)
+        return
+    end if
+
+    if (ifpbc_in>=2) then
+        allocate(sfrac(3,natm))
+        do i=1,natm
+            sfrac(:,i)=matmul(Hinv,xyz_bohr(:,i))
+        end do
+    end if
+
+    !$OMP parallel do shared(Jmat,J_LR,cellv_eff,hperp,sfrac,xyz_bohr,u1,atmJ,natm,&
+    !$OMP ifpbc_in,b2a_val,pref) private(i,j,a_ang,d0,ds,rij,ovlp) schedule(dynamic) num_threads(nthr)
+    do i=1,natm
+        do j=i,natm
+            a_ang=sqrt(atmJ(i)*atmJ(j))/k_eqeq
+            if (i==j) then
+                d0=0D0
+                ovlp=eqeq_pbc_ovlp(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),&
+                hperp,d0,.true.,a_ang,b2a_val)
+                Jmat(i,i)=atmJ(i)+pref*(J_LR(i,i)/b2a_val+ovlp)
+            else
+                if (ifpbc_in>=2) then
+                    ds=sfrac(:,j)-sfrac(:,i)
+                    ds(1)=ds(1)-dble(nint(ds(1)))
+                    ds(2)=ds(2)-dble(nint(ds(2)))
+                    if (ifpbc_in==3) ds(3)=ds(3)-dble(nint(ds(3)))
+                    d0=ds(1)*cellv_eff(:,1)+ds(2)*cellv_eff(:,2)+ds(3)*cellv_eff(:,3)
+                else
+                    rij=xyz_bohr(:,j)-xyz_bohr(:,i)
+                    d0=rij-dble(nint(dot_product(rij,u1)/hperp(1)))*cellv_eff(:,1)
+                end if
+                ovlp=eqeq_pbc_ovlp(ifpbc_in,cellv_eff(:,1),cellv_eff(:,2),cellv_eff(:,3),&
+                hperp,d0,.false.,a_ang,b2a_val)
+                Jmat(i,j)=pref*(J_LR(i,j)/b2a_val+ovlp)
+                Jmat(j,i)=Jmat(i,j)
+            end if
+        end do
+    end do
+    !$OMP end parallel do
+end if
+
+call solve_QEq_system(natm,Jmat,atmchi,atmqmin,atmqmax,chgnet,0,qarr,chieq,clamped,nclamped,isolerr)
+if (isolerr/=0) ierr=3
+if (allocated(J_LR)) deallocate(J_LR)
+if (allocated(sfrac)) deallocate(sfrac)
+deallocate(Jmat)
+end subroutine
+
+
+!!---- Periodic short-range Gaussian overlap correction sum' E_0ij(R) (in Angstrom^-1) for EQEq
+real*8 function eqeq_pbc_ovlp(ifpbc_in,a1,a2,a3,hperp,d0_bohr,same_atom,a_ang,b2a_val)
+implicit none
+integer,intent(in) :: ifpbc_in
+real*8,intent(in) :: a1(3),a2(3),a3(3),hperp(3),d0_bohr(3),a_ang,b2a_val
+logical,intent(in) :: same_atom
+
+real*8 rcut_bohr,rcut2,dv(3),r2,r_ang,x,val
+integer m1,m2,m3,n1,n2,n3
+
+rcut_bohr=7D0/(a_ang*b2a_val)
+rcut2=rcut_bohr*rcut_bohr
+m1=ceiling(rcut_bohr/hperp(1)+0.5D0)
+if (ifpbc_in>=2) then
+    m2=ceiling(rcut_bohr/hperp(2)+0.5D0)
+else
+    m2=0
+end if
+if (ifpbc_in==3) then
+    m3=ceiling(rcut_bohr/hperp(3)+0.5D0)
+else
+    m3=0
+end if
+
+val=0D0
+do n1=-m1,m1
+    do n2=-m2,m2
+        do n3=-m3,m3
+            if (same_atom.and.n1==0.and.n2==0.and.n3==0) cycle
+            dv=d0_bohr+dble(n1)*a1+dble(n2)*a2+dble(n3)*a3
+            r2=sum(dv**2)
+            if (r2<=rcut2.and.r2>1D-12) then
+                r_ang=sqrt(r2)*b2a_val
+                x=a_ang*r_ang
+                val=val-((x-1D0)**2/r_ang)*exp(-x*x)
+            end if
+        end do
+    end do
+end do
+eqeq_pbc_ovlp=val
+end function
+
+
+!!---- Build 3D Ewald bare 1/R Coulomb matrix J_LR (in Hartree) for arbitrary triclinic cell
+!! Optionally applies Yeh-Berkowitz 2D dipole slab correction along z_axis when do_2d_dip is .true.
+subroutine build_qeq_ewald3d(natm,xyz_bohr,cellv,do_2d_dip,z_axis,nthr,J_LR,rcut_out,Hinv,hperp,ierr)
+implicit none
+integer,intent(in) :: natm,nthr
+real*8,intent(in) :: xyz_bohr(3,natm),cellv(3,3),z_axis(3)
+logical,intent(in) :: do_2d_dip
+real*8,intent(out) :: J_LR(natm,natm),rcut_out,Hinv(3,3),hperp(3)
+integer,intent(out) :: ierr
+
+real*8,parameter :: pi=3.14159265358979323846D0
+real*8,parameter :: twopi=6.28318530717958647692D0
+real*8,parameter :: ewald_p=5.5D0
+real*8 a1(3),a2(3),a3(3),c23(3),c31(3),c12(3),b1(3),b2(3),b3(3)
+real*8 dv(3),d0(3),ds(3),kv(3),s(3,natm),zvals(natm)
+real*8 detH,vol,eta,rcut,rcut2,rcutL,rcutL2,kcut,kcut2
+real*8 bg,jreal_self,self_const,r2,r,val,k2,sum_wk,kr,sw,recip,zmean,fac2d
+integer nr1,nr2,nr3,nk1,nk2,nk3,n1,n2,n3,m1,m2,m3,nL,iL,iL0,nk,ik,i,j,noverlap
+real*8,allocatable :: Lvec(:,:),klist(:,:),wk(:),ck(:,:),sk(:,:)
+
+ierr=0
+J_LR=0D0
+Hinv=0D0
+hperp=0D0
+rcut_out=0D0
+
+a1=cellv(:,1)
+a2=cellv(:,2)
+a3=cellv(:,3)
+c23(1)=a2(2)*a3(3)-a2(3)*a3(2)
+c23(2)=a2(3)*a3(1)-a2(1)*a3(3)
+c23(3)=a2(1)*a3(2)-a2(2)*a3(1)
+c31(1)=a3(2)*a1(3)-a3(3)*a1(2)
+c31(2)=a3(3)*a1(1)-a3(1)*a1(3)
+c31(3)=a3(1)*a1(2)-a3(2)*a1(1)
+c12(1)=a1(2)*a2(3)-a1(3)*a2(2)
+c12(2)=a1(3)*a2(1)-a1(1)*a2(3)
+c12(3)=a1(1)*a2(2)-a1(2)*a2(1)
+
+detH=dot_product(a1,c23)
+vol=abs(detH)
+if (vol<1D-8) then
+    ierr=5
+    return
+end if
+
+b1=(twopi/detH)*c23
+b2=(twopi/detH)*c31
+b3=(twopi/detH)*c12
+Hinv(1,:)=b1/twopi
+Hinv(2,:)=b2/twopi
+Hinv(3,:)=b3/twopi
+hperp(1)=twopi/sqrt(sum(b1**2))
+hperp(2)=twopi/sqrt(sum(b2**2))
+hperp(3)=twopi/sqrt(sum(b3**2))
+
+eta=2D0/(vol**(1D0/3D0))
+rcut=ewald_p/eta
+rcut2=rcut*rcut
+rcut_out=rcut
+kcut=2D0*ewald_p*eta
+kcut2=kcut*kcut
+
+do i=1,natm
+    s(:,i)=matmul(Hinv,xyz_bohr(:,i))
+end do
+
+nr1=ceiling(rcut/hperp(1)+0.5D0)
+nr2=ceiling(rcut/hperp(2)+0.5D0)
+nr3=ceiling(rcut/hperp(3)+0.5D0)
+rcutL=rcut+0.5D0*(sqrt(sum(a1**2))+sqrt(sum(a2**2))+sqrt(sum(a3**2)))
+rcutL2=rcutL*rcutL
+
+nL=0
+do n1=-nr1,nr1
+    do n2=-nr2,nr2
+        do n3=-nr3,nr3
+            dv=dble(n1)*a1+dble(n2)*a2+dble(n3)*a3
+            if (sum(dv**2)<=rcutL2) nL=nL+1
+        end do
+    end do
+end do
+allocate(Lvec(3,nL))
+iL=0
+iL0=0
+do n1=-nr1,nr1
+    do n2=-nr2,nr2
+        do n3=-nr3,nr3
+            dv=dble(n1)*a1+dble(n2)*a2+dble(n3)*a3
+            if (sum(dv**2)<=rcutL2) then
+                iL=iL+1
+                Lvec(:,iL)=dv
+                if (n1==0.and.n2==0.and.n3==0) iL0=iL
+            end if
+        end do
+    end do
+end do
+
+jreal_self=0D0
+do iL=1,nL
+    if (iL==iL0) cycle
+    r2=sum(Lvec(:,iL)**2)
+    if (r2<=rcut2.and.r2>1D-12) then
+        r=sqrt(r2)
+        jreal_self=jreal_self+erfc(eta*r)/r
+    end if
+end do
+
+bg=-pi/(eta*eta*vol)
+self_const=jreal_self-2D0*eta/sqrt(pi)+bg
+do i=1,natm
+    J_LR(i,i)=self_const
+end do
+
+noverlap=0
+!$OMP parallel do shared(J_LR,s,a1,a2,a3,Lvec,nL,natm,rcut2,eta,bg) &
+!$OMP private(i,j,iL,ds,d0,dv,r2,r,val) reduction(+:noverlap) schedule(dynamic) num_threads(nthr)
+do i=1,natm-1
+    do j=i+1,natm
+        ds=s(:,j)-s(:,i)
+        ds=ds-dble(nint(ds))
+        d0=ds(1)*a1+ds(2)*a2+ds(3)*a3
+        val=bg
+        do iL=1,nL
+            dv=d0+Lvec(:,iL)
+            r2=sum(dv**2)
+            if (r2<1D-12) then
+                noverlap=noverlap+1
+                cycle
+            end if
+            if (r2<=rcut2) then
+                r=sqrt(r2)
+                val=val+erfc(eta*r)/r
+            end if
+        end do
+        J_LR(i,j)=val
+        J_LR(j,i)=val
+    end do
+end do
+!$OMP end parallel do
+deallocate(Lvec)
+if (noverlap>0) then
+    ierr=2
+    return
+end if
+
+!Reciprocal-space sum using half-space k vectors
+nk1=ceiling(sqrt(sum(a1**2))*kcut/twopi)
+nk2=ceiling(sqrt(sum(a2**2))*kcut/twopi)
+nk3=ceiling(sqrt(sum(a3**2))*kcut/twopi)
+
+nk=0
+do m1=-nk1,nk1
+    do m2=-nk2,nk2
+        do m3=-nk3,nk3
+            if (.not.(m1>0.or.(m1==0.and.m2>0).or.(m1==0.and.m2==0.and.m3>0))) cycle
+            kv=dble(m1)*b1+dble(m2)*b2+dble(m3)*b3
+            k2=sum(kv**2)
+            if (k2>0D0.and.k2<=kcut2) nk=nk+1
+        end do
+    end do
+end do
+
+if (nk>0) then
+    allocate(klist(3,nk),wk(nk),ck(nk,natm),sk(nk,natm))
+    ik=0
+    do m1=-nk1,nk1
+        do m2=-nk2,nk2
+            do m3=-nk3,nk3
+                if (.not.(m1>0.or.(m1==0.and.m2>0).or.(m1==0.and.m2==0.and.m3>0))) cycle
+                kv=dble(m1)*b1+dble(m2)*b2+dble(m3)*b3
+                k2=sum(kv**2)
+                if (k2>0D0.and.k2<=kcut2) then
+                    ik=ik+1
+                    klist(:,ik)=kv
+                    wk(ik)=(8D0*pi/vol)*exp(-k2/(4D0*eta*eta))/k2
+                end if
+            end do
+        end do
+    end do
+    sum_wk=sum(wk)
+    do i=1,natm
+        J_LR(i,i)=J_LR(i,i)+sum_wk
+    end do
+
+    !$OMP parallel do shared(ck,sk,klist,wk,xyz_bohr,nk,natm) private(i,ik,kr,sw) num_threads(nthr)
+    do i=1,natm
+        do ik=1,nk
+            kr=dot_product(klist(:,ik),xyz_bohr(:,i))
+            sw=sqrt(wk(ik))
+            ck(ik,i)=sw*cos(kr)
+            sk(ik,i)=sw*sin(kr)
+        end do
+    end do
+    !$OMP end parallel do
+
+    !$OMP parallel do shared(J_LR,ck,sk,natm) private(i,j,recip) schedule(dynamic) num_threads(nthr)
+    do i=1,natm-1
+        do j=i+1,natm
+            recip=dot_product(ck(:,i),ck(:,j))+dot_product(sk(:,i),sk(:,j))
+            J_LR(i,j)=J_LR(i,j)+recip
+            J_LR(j,i)=J_LR(i,j)
+        end do
+    end do
+    !$OMP end parallel do
+    deallocate(klist,wk,ck,sk)
+end if
+
+!Yeh-Berkowitz 2D dipole correction (+4*pi/vol * z_i * z_j) removes inter-slab dipole coupling
+if (do_2d_dip) then
+    do i=1,natm
+        zvals(i)=dot_product(xyz_bohr(:,i),z_axis)
+    end do
+    zmean=sum(zvals)/dble(natm)
+    zvals=zvals-zmean
+    fac2d=4D0*pi/vol
+    do i=1,natm
+        do j=1,natm
+            J_LR(i,j)=J_LR(i,j)+fac2d*zvals(i)*zvals(j)
+        end do
+    end do
+end if
+end subroutine
+
+
+!!---- Build 1D periodic bare 1/R Coulomb matrix J_LR (in Hartree) along a1
+subroutine build_qeq_pbc1d(natm,xyz_bohr,a1,nthr,J_LR,ierr)
+implicit none
+integer,intent(in) :: natm,nthr
+real*8,intent(in) :: xyz_bohr(3,natm),a1(3)
+real*8,intent(out) :: J_LR(natm,natm)
+integer,intent(out) :: ierr
+
+real*8 u1(3),rij(3),alen,zraw,dperp2,z,r02,val,na,c3,c5,m2
+integer i,j,n,nmax,noverlap
+
+ierr=0
+J_LR=0D0
+alen=sqrt(sum(a1**2))
+if (alen<1D-6) then
+    ierr=5
+    return
+end if
+u1=a1/alen
+
+noverlap=0
+!$OMP parallel do shared(J_LR,xyz_bohr,u1,alen,natm) &
+!$OMP private(i,j,rij,zraw,dperp2,z,r02,val,nmax,n,na,c3,c5,m2) reduction(+:noverlap) schedule(dynamic) num_threads(nthr)
+do i=1,natm-1
+    do j=i+1,natm
+        rij=xyz_bohr(:,j)-xyz_bohr(:,i)
+        zraw=dot_product(rij,u1)
+        dperp2=max(0D0,dot_product(rij,rij)-zraw*zraw)
+        z=zraw-alen*dble(nint(zraw/alen))
+        r02=dperp2+z*z
+        if (r02<1D-12) then
+            noverlap=noverlap+1
+            cycle
+        end if
+        val=1D0/sqrt(r02)
+        nmax=max(100,int(10D0*sqrt(r02)/alen)+10)
+        do n=1,nmax
+            na=dble(n)*alen
+            val=val+1D0/sqrt(dperp2+(na+z)**2)+1D0/sqrt(dperp2+(na-z)**2)-2D0/na
+        end do
+        !Midpoint Euler-Maclaurin asymptotic tail for sum_{n>nmax} (c3/n^3 + c5/n^5)
+        c3=(2D0*z*z-dperp2)/(alen**3)
+        c5=(3D0*dperp2*dperp2-24D0*dperp2*z*z+8D0*z**4)/(4D0*alen**5)
+        m2=(dble(nmax)+0.5D0)**2
+        val=val+c3*(0.5D0/m2-1D0/(8D0*m2*m2))+c5*(0.25D0/(m2*m2))
+        J_LR(i,j)=val
+        J_LR(j,i)=val
+    end do
+end do
+!$OMP end parallel do
+if (noverlap>0) ierr=2
+end subroutine
+
+
+!!---- Periodic short-range Slater shielding correction sum' [J_AB^STO(r) - 1/r] (in Hartree)
+real*8 function qeq_pbc_dJ_sto(ifpbc_in,a1,a2,a3,hperp,d0,same_atom,nA,zA,nB,zB,rcut_cap)
+implicit none
+integer,intent(in) :: ifpbc_in,nA,nB
+real*8,intent(in) :: a1(3),a2(3),a3(3),hperp(3),d0(3),zA,zB,rcut_cap
+logical,intent(in) :: same_atom
+
+real*8,external :: J_slater_ns
+real*8 aR_cut,rshld,rshld2,dv(3),r2,r,val
+integer m1,m2,m3,n1,n2,n3
+
+aR_cut=28D0+4D0*dble(max(nA,nB))
+rshld=min(aR_cut/(2D0*min(zA,zB)),rcut_cap)
+rshld2=rshld*rshld
+
+m1=ceiling(rshld/hperp(1)+0.5D0)
+if (ifpbc_in>=2) then
+    m2=ceiling(rshld/hperp(2)+0.5D0)
+else
+    m2=0
+end if
+if (ifpbc_in==3) then
+    m3=ceiling(rshld/hperp(3)+0.5D0)
+else
+    m3=0
+end if
+
+val=0D0
+do n1=-m1,m1
+    do n2=-m2,m2
+        do n3=-m3,m3
+            if (same_atom.and.n1==0.and.n2==0.and.n3==0) cycle
+            dv=d0+dble(n1)*a1+dble(n2)*a2+dble(n3)*a3
+            r2=sum(dv**2)
+            if (r2<=rshld2.and.r2>1D-12) then
+                r=sqrt(r2)
+                val=val+(J_slater_ns(nA,zA,nB,zB,r)-1D0/r)
+            end if
+        end do
+    end do
+end do
+qeq_pbc_dJ_sto=val
+end function
+
+
+!!---- Exact 3D Fourier form factor of a normalized ns Slater-type orbital
+real*8 function qeq_sto_form_factor(n,z,k)
+implicit none
+integer,intent(in) :: n
+real*8,intent(in) :: z,k
+real*8 u
+
+u=k/(2D0*z)
+if (u<1D-5) then
+    qeq_sto_form_factor=1D0-dble((2*n+1)*(2*n+2))*u*u/6D0
+else if (n==1) then
+    qeq_sto_form_factor=1D0/((1D0+u*u)**2)
+else
+    qeq_sto_form_factor=sin(dble(2*n)*atan(u))/(dble(2*n)*u*((1D0+u*u)**n))
+end if
+end function
+
+
+!!---- Exact 3D periodic STO Coulomb integral in reciprocal space (zero k=0 convention, in Hartree)
+real*8 function qeq_pbc3d_sto_recip(a1,a2,a3,b1,b2,b3,vol,d0,same_atom,nA,zA,nB,zB,kcut)
+implicit none
+real*8,intent(in) :: a1(3),a2(3),a3(3),b1(3),b2(3),b3(3),vol,d0(3),zA,zB,kcut
+integer,intent(in) :: nA,nB
+logical,intent(in) :: same_atom
+
+real*8,external :: J_slater_ns,qeq_sto_form_factor
+real*8,parameter :: pi=3.14159265358979323846D0,twopi=6.28318530717958647692D0
+real*8 kcut2,kv(3),k2,kn,fA,fB,val
+integer nk1,nk2,nk3,m1,m2,m3
+
+kcut2=kcut*kcut
+nk1=ceiling(sqrt(sum(a1**2))*kcut/twopi)
+nk2=ceiling(sqrt(sum(a2**2))*kcut/twopi)
+nk3=ceiling(sqrt(sum(a3**2))*kcut/twopi)
+val=0D0
+do m1=-nk1,nk1
+    do m2=-nk2,nk2
+        do m3=-nk3,nk3
+            if (.not.(m1>0.or.(m1==0.and.m2>0).or.(m1==0.and.m2==0.and.m3>0))) cycle
+            kv=dble(m1)*b1+dble(m2)*b2+dble(m3)*b3
+            k2=sum(kv**2)
+            if (k2>0D0.and.k2<=kcut2) then
+                kn=sqrt(k2)
+                fA=qeq_sto_form_factor(nA,zA,kn)
+                if (same_atom) then
+                    val=val+(fA*fA)/k2
+                else
+                    fB=qeq_sto_form_factor(nB,zB,kn)
+                    val=val+(fA*fB*cos(dot_product(kv,d0)))/k2
+                end if
+            end if
+        end do
+    end do
+end do
+val=(8D0*pi/vol)*val
+if (same_atom) val=val-J_slater_ns(nA,zA,nA,zA,0D0)
+qeq_pbc3d_sto_recip=val
+end function
+
+
+!!---- Exact 3D periodic STO pair integral (minus J_self on diagonal, zero k=0 convention, in eV)
+!! Chooses between real-space Ewald + quadrupole-corrected STO shielding and reciprocal-space STO form factors
+real*8 function qeq_pbc3d_Jpair(a1,a2,a3,b1,b2,b3,hperp,vol,d0,same_atom,nA,zA,r2A,nB,zB,r2B,J_LR_eV,au2eV_val)
+implicit none
+real*8,intent(in) :: a1(3),a2(3),a3(3),b1(3),b2(3),b3(3),hperp(3),vol,d0(3)
+real*8,intent(in) :: zA,r2A,zB,r2B,J_LR_eV,au2eV_val
+integer,intent(in) :: nA,nB
+logical,intent(in) :: same_atom
+
+real*8,external :: qeq_pbc_dJ_sto,qeq_pbc3d_sto_recip
+real*8,parameter :: pi=3.14159265358979323846D0
+real*8 aR_cut,rshld,est_nL,a1s,a2s,log_kcut,kcut,est_nk,val_au
+integer ppow
+
+aR_cut=28D0+4D0*dble(max(nA,nB))
+rshld=aR_cut/(2D0*min(zA,zB))
+est_nL=(4D0*pi/3D0)*(rshld**3)/vol
+if (est_nL>4000D0) then
+    a1s=2D0*zA
+    a2s=2D0*zB
+    ppow=2*nA+2*nB+3
+    log_kcut=(log(2D11/(pi*dble(ppow)))+dble(2*nA+2)*log(a1s)+dble(2*nB+2)*log(a2s))/dble(ppow)
+    kcut=max(2.5D0*max(a1s,a2s),exp(log_kcut))
+    est_nk=(kcut**3*vol)/(12D0*pi*pi)
+    if (est_nk<est_nL) then
+        val_au=qeq_pbc3d_sto_recip(a1,a2,a3,b1,b2,b3,vol,d0,same_atom,nA,zA,nB,zB,kcut)
+        qeq_pbc3d_Jpair=val_au*au2eV_val
+        return
+    end if
+end if
+
+val_au=qeq_pbc_dJ_sto(3,a1,a2,a3,hperp,d0,same_atom,nA,zA,nB,zB,rshld+1D0)+&
+       (2D0*pi/(3D0*vol))*(r2A+r2B)
+qeq_pbc3d_Jpair=J_LR_eV+val_au*au2eV_val
+end function
+
+
+!!---- Solve QEq linear system with optional active-set valence-shell bounds (eqs. 5, 13)
+!! Solves: sum_j J_ij Q_j - chi_eq = -chi_i^0,  sum_j Q_j = Q_tot
+!! subject to qmin_i <= Q_i <= qmax_i when ichgbound == 1.
+subroutine solve_QEq_system(natm,Jmat,atmchi,atmqmin,atmqmax,chgnet,ichgbound,&
+qarr,chieq,clamped,nclamped,ierr)
+implicit none
+integer,intent(in) :: natm,ichgbound
+real*8,intent(in) :: Jmat(natm,natm),atmchi(natm),atmqmin(natm),atmqmax(natm),chgnet
+real*8,intent(out) :: qarr(natm),chieq
+logical,intent(out) :: clamped(natm)
+integer,intent(out) :: nclamped,ierr
+
+integer i,j,u,v,nfree,ndim,info,ias,maxas,iworst,irel,nlo,nhi
+integer freeidx(natm),btype(natm)
+integer,allocatable :: ipiv(:)
+real*8,allocatable :: Amat(:,:),rhs(:)
+real*8 qfixedsum,viol,maxviol,chii,kktviol,maxkkt,chi_lo,chi_hi
+logical is_pd
+real*8,parameter :: btol=1D-9
+
+ierr=0
+clamped=.false.
+btype=0 !0: free; -1: clamped at qmin; +1: clamped at qmax
+qarr=0D0
+chieq=0D0
+
+if (natm==1) then
+    qarr(1)=chgnet
+    chieq=atmchi(1)+Jmat(1,1)*qarr(1)
+    if (ichgbound==1.and.atmqmax(1)-atmqmin(1)>btol) then
+        if (qarr(1)<=atmqmin(1)+btol.or.qarr(1)>=atmqmax(1)-btol) clamped(1)=.true.
+    end if
+    nclamped=count(clamped)
+    return
+end if
+
+if (ichgbound==1) then
+    call qeq_solve_reduced_pd(natm,Jmat,atmchi,chgnet,is_pd,qarr)
+    if (.not.is_pd) then
+        call qeq_solve_indef_qp(natm,Jmat,atmchi,atmqmin,atmqmax,chgnet,qarr,chieq,clamped,nclamped)
+        return
+    end if
+    if (all(qarr>=atmqmin-btol.and.qarr<=atmqmax+btol)) then
+        chieq=sum(atmchi+matmul(Jmat,qarr))/dble(natm)
+        clamped=.false.
+        nclamped=0
+        return
+    end if
+    qarr=0D0
+end if
+
+maxas=max(20,4*natm)
+
+do ias=1,maxas
+    nfree=0
+    qfixedsum=0D0
+    do i=1,natm
+        if (.not.clamped(i)) then
+            nfree=nfree+1
+            freeidx(nfree)=i
+        else
+            qfixedsum=qfixedsum+qarr(i)
+        end if
+    end do
+
+    if (nfree==0) then
+        !All atoms clamped at boundaries; use KKT midpoint chemical potential before release check
+        chi_lo=-1D99
+        chi_hi=1D99
+        nlo=0
+        nhi=0
+        do i=1,natm
+            chii=atmchi(i)+dot_product(Jmat(i,:),qarr(:))
+            if (btype(i)==-1) then
+                nlo=nlo+1
+                if (chii<chi_hi) chi_hi=chii
+            else if (btype(i)==1) then
+                nhi=nhi+1
+                if (chii>chi_lo) chi_lo=chii
+            end if
+        end do
+        if (nlo>0.and.nhi>0) then
+            chieq=0.5D0*(chi_lo+chi_hi)
+        else
+            chieq=0D0
+            do i=1,natm
+                chieq=chieq+atmchi(i)+dot_product(Jmat(i,:),qarr(:))
+            end do
+            chieq=chieq/dble(natm)
+        end if
+    else
+        ndim=nfree+1
+        allocate(Amat(ndim,ndim),rhs(ndim),ipiv(ndim))
+        Amat=0D0
+        rhs=0D0
+
+        do u=1,nfree
+            i=freeidx(u)
+            do v=1,nfree
+                Amat(u,v)=Jmat(i,freeidx(v))
+            end do
+            Amat(u,ndim)=-1D0
+            Amat(ndim,u)=1D0
+            rhs(u)=-atmchi(i)
+            do j=1,natm
+                if (clamped(j)) rhs(u)=rhs(u)-Jmat(i,j)*qarr(j)
+            end do
+        end do
+        rhs(ndim)=chgnet-qfixedsum
+
+        call dgesv(ndim,1,Amat,ndim,ipiv,rhs,ndim,info)
+        if (info/=0) then
+            deallocate(Amat,rhs,ipiv)
+            ierr=info
+            return
+        end if
+
+        do u=1,nfree
+            qarr(freeidx(u))=rhs(u)
+        end do
+        chieq=rhs(ndim)
+        deallocate(Amat,rhs,ipiv)
+
+        if (ichgbound==0) exit
+
+        !Check if any free atom violates valence-shell charge bounds
+        iworst=0
+        maxviol=btol
+        do u=1,nfree
+            i=freeidx(u)
+            if (qarr(i)<atmqmin(i)-maxviol) then
+                maxviol=atmqmin(i)-qarr(i)
+                iworst=i
+            else if (qarr(i)>atmqmax(i)+maxviol) then
+                maxviol=qarr(i)-atmqmax(i)
+                iworst=i
+            end if
+        end do
+
+        if (iworst>0) then
+            clamped(iworst)=.true.
+            if (qarr(iworst)<atmqmin(iworst)) then
+                qarr(iworst)=atmqmin(iworst)
+                btype(iworst)=-1
+            else
+                qarr(iworst)=atmqmax(iworst)
+                btype(iworst)=1
+            end if
+            cycle
+        end if
+    end if
+
+    !All free atoms satisfy bounds; verify KKT optimality for clamped atoms
+    irel=0
+    maxkkt=1D-7
+    do i=1,natm
+        if (.not.clamped(i)) cycle
+        chii=atmchi(i)+dot_product(Jmat(i,:),qarr(:))
+        if (btype(i)==-1) then
+            !Optimal at lower bound iff chii >= chieq
+            kktviol=chieq-chii
+            if (kktviol>maxkkt) then
+                maxkkt=kktviol
+                irel=i
+            end if
+        else if (btype(i)==1) then
+            !Optimal at upper bound iff chii <= chieq
+            kktviol=chii-chieq
+            if (kktviol>maxkkt) then
+                maxkkt=kktviol
+                irel=i
+            end if
+        end if
+    end do
+
+    if (irel>0.and.ias<maxas-2) then
+        clamped(irel)=.false.
+        btype(irel)=0
+        cycle
+    end if
+
+    exit
+end do
+
+nclamped=count(clamped)
+end subroutine
+
+
+!!---- Test strict positive-definiteness of charge-conserving reduced QEq Hessian and solve if PD
+subroutine qeq_solve_reduced_pd(nf,Jsub,gsub,qtot_sub,is_pd,qsub)
+implicit none
+integer,intent(in) :: nf
+real*8,intent(in) :: Jsub(nf,nf),gsub(nf),qtot_sub
+logical,intent(out) :: is_pd
+real*8,intent(out) :: qsub(nf)
+
+real*8,allocatable :: Hred(:,:),u(:),p(:),w(:),g0(:),y(:)
+real*8 beta,alpha,s,qmean,mindiag
+integer i,j,m,info
+
+is_pd=.false.
+qsub=0D0
+if (nf==1) then
+    is_pd=.true.
+    qsub(1)=qtot_sub
+    return
+end if
+
+m=nf-1
+allocate(Hred(m,m),u(nf),p(nf),w(nf),g0(nf),y(m))
+u=1D0
+u(1)=1D0+sqrt(dble(nf))
+beta=1D0/(dble(nf)+sqrt(dble(nf)))
+p=beta*matmul(Jsub,u)
+alpha=0.5D0*beta*dot_product(u,p)
+w=p-alpha*u
+do j=1,m
+    do i=1,j
+        Hred(i,j)=Jsub(i+1,j+1)-w(i+1)-w(j+1)
+    end do
+end do
+
+call dpotrf('U',m,Hred,m,info)
+if (info/=0) then
+    deallocate(Hred,u,p,w,g0,y)
+    return
+end if
+mindiag=Hred(1,1)
+do i=2,m
+    if (Hred(i,i)<mindiag) mindiag=Hred(i,i)
+end do
+if (mindiag<1D-6) then
+    deallocate(Hred,u,p,w,g0,y)
+    return
+end if
+
+qmean=qtot_sub/dble(nf)
+g0=gsub+qmean*sum(Jsub,dim=2)
+s=beta*dot_product(u,g0)
+do i=1,m
+    y(i)=-(g0(i+1)-s)
+end do
+call dpotrs('U',m,1,Hred,m,y,m,info)
+if (info/=0) then
+    deallocate(Hred,u,p,w,g0,y)
+    return
+end if
+
+is_pd=.true.
+s=beta*sum(y)
+qsub(1)=qmean-s*u(1)
+do i=1,m
+    qsub(i+1)=qmean+y(i)-s
+end do
+deallocate(Hred,u,p,w,g0,y)
+end subroutine
+
+
+!!---- Exact Euclidean projection onto {q : sum(q) = qtot, l <= q <= u}
+!! Note: zin and qout must NOT alias the same actual array
+subroutine qeq_project_box_simplex(natm,zin,l,u,qtot,qout,mu)
+implicit none
+integer,intent(in) :: natm
+real*8,intent(in) :: zin(natm),l(natm),u(natm),qtot
+real*8,intent(out) :: qout(natm),mu
+
+real*8 mulo,muhi,s,munew,qi
+integer i,it,nact
+
+mulo=minval(zin-u)-1D0
+muhi=maxval(zin-l)+1D0
+mu=0.5D0*(mulo+muhi)
+do it=1,100
+    s=0D0
+    nact=0
+    do i=1,natm
+        qi=zin(i)-mu
+        if (qi<=l(i)) then
+            qout(i)=l(i)
+        else if (qi>=u(i)) then
+            qout(i)=u(i)
+        else
+            qout(i)=qi
+            nact=nact+1
+        end if
+        s=s+qout(i)
+    end do
+    if (abs(s-qtot)<=1D-14*max(1D0,abs(qtot))) exit
+    if (s>qtot) then
+        mulo=mu
+    else
+        muhi=mu
+    end if
+    if (muhi-mulo<=1D-14*max(1D0,abs(mu))) exit
+    if (nact>0) then
+        munew=mu+(s-qtot)/dble(nact)
+        if (munew>mulo.and.munew<muhi) then
+            mu=munew
+        else
+            mu=0.5D0*(mulo+muhi)
+        end if
+    else
+        mu=0.5D0*(mulo+muhi)
+    end if
+end do
+end subroutine
+
+
+!!---- Bound- and neutrality-constrained QEq energy minimizer for indefinite or nearly singular Hessians
+subroutine qeq_solve_indef_qp(natm,Jmat,atmchi,l,u,qtot,qarr,chieq,clamped,nclamped)
+implicit none
+integer,intent(in) :: natm
+real*8,intent(in) :: Jmat(natm,natm),atmchi(natm),l(natm),u(natm),qtot
+real*8,intent(out) :: qarr(natm),chieq
+logical,intent(out) :: clamped(natm)
+integer,intent(out) :: nclamped
+
+real*8,parameter :: btol=1D-9
+real*8 q(natm),qproj(natm),qnew(natm),qtmp(natm),g(natm),gnew(natm),d(natm),Jd(natm)
+real*8 z0(natm),svec(natm),yvec(natm)
+real*8 mu,alpha,L_est,gd,dJd,tmax,t,ss,sy,kkt_err,chi_lo,chi_hi,err_i,qfixedsum,tnew
+integer i,j,it,maxit,nfree,nlo,nhi,same_act,freeidx(natm)
+logical is_free(natm),prev_free(natm),sub_pd
+real*8,allocatable :: Jsub(:,:),gsub(:),qsub(:),dq(:)
+
+z0=0D0
+call qeq_project_box_simplex(natm,z0,l,u,qtot,q,mu)
+g=atmchi+matmul(Jmat,q)
+L_est=max(maxval(abs(Jmat)),1D0)
+alpha=1D0/L_est
+prev_free=.false.
+same_act=0
+chieq=0D0
+maxit=max(500,4*natm)
+
+do it=1,maxit
+    nfree=0
+    nlo=0
+    nhi=0
+    chi_lo=-1D99
+    chi_hi=1D99
+    is_free=.false.
+    do i=1,natm
+        if (u(i)-l(i)<=btol) then
+            !Fixed range variable
+        else if (q(i)<=l(i)+btol) then
+            nlo=nlo+1
+            if (g(i)<chi_hi) chi_hi=g(i)
+        else if (q(i)>=u(i)-btol) then
+            nhi=nhi+1
+            if (g(i)>chi_lo) chi_lo=g(i)
+        else
+            is_free(i)=.true.
+            nfree=nfree+1
+            freeidx(nfree)=i
+        end if
+    end do
+    if (nfree>0) then
+        chieq=0D0
+        do i=1,nfree
+            chieq=chieq+g(freeidx(i))
+        end do
+        chieq=chieq/dble(nfree)
+    else if (nlo>0.and.nhi>0) then
+        chieq=0.5D0*(chi_lo+chi_hi)
+    else
+        chieq=sum(g)/dble(natm)
+    end if
+
+    kkt_err=0D0
+    do i=1,natm
+        if (u(i)-l(i)<=btol) cycle
+        if (is_free(i)) then
+            err_i=abs(g(i)-chieq)
+        else if (q(i)<=l(i)+btol) then
+            err_i=max(0D0,chieq-g(i))
+        else
+            err_i=max(0D0,g(i)-chieq)
+        end if
+        if (err_i>kkt_err) kkt_err=err_i
+    end do
+    if (kkt_err<1D-10) exit
+
+    if (all(is_free.eqv.prev_free)) then
+        same_act=same_act+1
+    else
+        same_act=0
+        prev_free=is_free
+    end if
+
+    if (same_act>=2.and.nfree>=2) then
+        allocate(Jsub(nfree,nfree),gsub(nfree),qsub(nfree),dq(nfree))
+        qfixedsum=0D0
+        do i=1,natm
+            if (.not.is_free(i)) qfixedsum=qfixedsum+q(i)
+        end do
+        do i=1,nfree
+            gsub(i)=atmchi(freeidx(i))
+            do j=1,natm
+                if (.not.is_free(j)) gsub(i)=gsub(i)+Jmat(freeidx(i),j)*q(j)
+            end do
+            do j=1,nfree
+                Jsub(i,j)=Jmat(freeidx(i),freeidx(j))
+            end do
+        end do
+        call qeq_solve_reduced_pd(nfree,Jsub,gsub,qtot-qfixedsum,sub_pd,qsub)
+        if (sub_pd) then
+            do i=1,nfree
+                dq(i)=qsub(i)-q(freeidx(i))
+            end do
+            tnew=1D0
+            do i=1,nfree
+                j=freeidx(i)
+                if (dq(i)>1D-15) tnew=min(tnew,(u(j)-q(j))/dq(i))
+                if (dq(i)<-1D-15) tnew=min(tnew,(l(j)-q(j))/dq(i))
+            end do
+            tnew=max(0D0,min(1D0,tnew))
+            if (tnew>1D-12) then
+                do i=1,nfree
+                    j=freeidx(i)
+                    q(j)=min(max(q(j)+tnew*dq(i),l(j)),u(j))
+                end do
+                qtmp=q
+                call qeq_project_box_simplex(natm,qtmp,l,u,qtot,q,mu)
+                g=atmchi+matmul(Jmat,q)
+                same_act=0
+                deallocate(Jsub,gsub,qsub,dq)
+                cycle
+            end if
+        end if
+        deallocate(Jsub,gsub,qsub,dq)
+    end if
+
+    qtmp=q-alpha*g
+    call qeq_project_box_simplex(natm,qtmp,l,u,qtot,qproj,mu)
+    d=qproj-q
+    if (maxval(abs(d))<1D-14) then
+        qtmp=q-g
+        call qeq_project_box_simplex(natm,qtmp,l,u,qtot,qproj,mu)
+        d=qproj-q
+        if (maxval(abs(d))<1D-14) exit
+    end if
+    Jd=matmul(Jmat,d)
+    gd=dot_product(g,d)
+    dJd=dot_product(d,Jd)
+    tmax=1D30
+    do i=1,natm
+        if (d(i)>1D-15) tmax=min(tmax,(u(i)-q(i))/d(i))
+        if (d(i)<-1D-15) tmax=min(tmax,(l(i)-q(i))/d(i))
+    end do
+    tmax=max(1D0,tmax)
+    if (dJd<=1D-14*dot_product(d,d)) then
+        t=tmax
+    else
+        t=min(tmax,-gd/dJd)
+    end if
+    qnew=min(max(q+t*d,l),u)
+    if (mod(it,20)==0.or.abs(t-tmax)<1D-12) then
+        qtmp=qnew
+        call qeq_project_box_simplex(natm,qtmp,l,u,qtot,qnew,mu)
+        gnew=atmchi+matmul(Jmat,qnew)
+    else
+        gnew=g+t*Jd
+    end if
+    svec=qnew-q
+    yvec=gnew-g
+    ss=dot_product(svec,svec)
+    sy=dot_product(svec,yvec)
+    if (sy>1D-14*ss) then
+        alpha=min(max(ss/sy,1D-6),1D4)
+    else
+        alpha=min(max(alpha*2D0,1D0/L_est),1D4)
+    end if
+    q=qnew
+    g=gnew
+end do
+
+call qeq_project_box_simplex(natm,q,l,u,qtot,qarr,mu)
+clamped=.false.
+do i=1,natm
+    if (u(i)-l(i)>btol) then
+        if (qarr(i)<=l(i)+btol.or.qarr(i)>=u(i)-btol) clamped(i)=.true.
+    end if
+end do
+nclamped=count(clamped)
+end subroutine
+
+
+!!---- Exact two-center Coulomb integral J_AB(R) between normalized ns Slater-type orbitals
+!! Computes J_AB(R) = int int |phi_A(r1)|^2 * (1/|r1-r2|) * |phi_B(r2)|^2 dr1 dr2
+!! where phi_A(r) = N_A * r^(nA-1) * exp(-zA * r) is a normalized valence ns STO.
+!! Inputs: nA_in, nB_in (principal quantum numbers >= 1), zA_in, zB_in (Bohr^-1), R (Bohr).
+!! Output: J_AB in Hartree (atomic units).
+!! Uses analytical spherical convolution + peak-centered strictly-positive Kummer 1F1 series
+!! for full 15-16 digit accuracy across all n=1..7, all R >= 0, and equal/unequal exponents.
+real*8 function J_slater_ns(nA_in,zA_in,nB_in,zB_in,R)
+implicit none
+integer,intent(in) :: nA_in,nB_in
+real*8,intent(in) :: zA_in,zB_in,R
+
+real*8,external :: lnfact
+integer nA,nB,p,q,k,j,m,l,l0
+real*8 zA,zB,a,b,ab,aR,bR,t,loga,logb,logab,logR
+real*8 val,s,log_term,sum_vb,term,VB,exp_maR,exp_mbR
+real*8 I_plus,I_out,I_in,sj,log_c,log_pref,log_T0,base,s_rel,tr,wj
+real*8 w(0:30)
+
+!Order so that zA <= zB (hence a <= b and t = (b-a)*R >= 0)
+if (zA_in<=zB_in) then
+    nA=nA_in; zA=zA_in; nB=nB_in; zB=zB_in
+else
+    nA=nB_in; zA=zB_in; nB=nA_in; zB=zA_in
+end if
+
+p=2*nA
+q=2*nB
+a=2D0*zA
+b=2D0*zB
+ab=a+b
+loga=log(a)
+logb=log(b)
+logab=log(ab)
+
+!Short-distance limit R -> 0
+if (R<1D-10) then
+    val=b/dble(q)
+    s=0D0
+    do k=0,p-1
+        log_term=lnfact(q+k-1)-lnfact(k)-lnfact(q)&
+                 +dble(k)*loga+dble(q+1)*logb-dble(q+k)*logab
+        s=s+(dble(p-k)/dble(p))*exp(log_term)
+    end do
+    J_slater_ns=val-s
+    return
+end if
+
+aR=a*R
+!Long-range asymptotic limit (both aR > 80 and bR >= aR > 80: overlap < 1e-19/R for n <= 7)
+if (aR>80D0) then
+    J_slater_ns=1D0/R
+    return
+end if
+
+bR=b*R
+logR=log(R)
+
+!Electrostatic potential of orbital B at distance R: V_B(R)
+if (bR>80D0) then
+    VB=1D0/R
+else
+    sum_vb=0D0
+    term=1D0
+    do k=0,q-1
+        sum_vb=sum_vb+(dble(q-k)/dble(q))*term
+        term=term*bR/dble(k+1)
+    end do
+    VB=(1D0-exp(-bR)*sum_vb)/R
+end if
+
+do j=0,p-1
+    w(j)=dble((p-j)*(p-j+1))/dble(2*p)
+end do
+
+!I_plus = int_0^inf (P_B(r)/r) * G_A(R+r) dr
+exp_maR=exp(-aR)
+I_plus=0D0
+do j=0,p-1
+    sj=0D0
+    do m=0,j
+        log_c=lnfact(q+m-1)-lnfact(q)-lnfact(m)-lnfact(j-m)&
+              +dble(j)*loga+dble(q+1)*logb-dble(q+m)*logab+dble(j-m)*logR
+        sj=sj+exp(log_c)
+    end do
+    I_plus=I_plus+w(j)*sj
+end do
+I_plus=I_plus*exp_maR/a
+
+!I_out = int_R^inf (P_B(r)/r) * G_A(r-R) dr
+I_out=0D0
+if (bR<=80D0) then
+    exp_mbR=exp(-bR)
+    do j=0,p-1
+        sj=0D0
+        do m=0,q-1
+            log_c=lnfact(q-1)-lnfact(m)-lnfact(q-1-m)&
+                  +lnfact(m+j)-lnfact(q)-lnfact(j)&
+                  +dble(j)*loga+dble(q+1)*logb-dble(m+j+1)*logab+dble(q-1-m)*logR
+            sj=sj+exp(log_c)
+        end do
+        I_out=I_out+w(j)*sj
+    end do
+    I_out=I_out*exp_mbR/a
+end if
+
+!I_in = int_0^R (P_B(r)/r) * G_A(R-r) dr via peak-centered strictly-positive Kummer 1F1 series
+t=(b-a)*R
+I_in=0D0
+do j=0,p-1
+    wj=w(j)
+    log_pref=log(wj)-log(a*dble(q))+dble(q+1)*logb+dble(j)*loga&
+             +dble(q+j)*logR-lnfact(j)-aR
+    if (t<1D-14) then
+        I_in=I_in+exp(log_pref+lnfact(j)-lnfact(q+j))
+    else
+        l0=max(0,int(t))
+        log_T0=-t+dble(l0)*log(t)+lnfact(j+l0)-lnfact(q+j+l0)-lnfact(l0)
+        if (log_pref+log_T0>-700D0) then
+            base=exp(log_pref+log_T0)
+            s_rel=1D0
+            !Sum upward from peak l0
+            tr=1D0
+            l=l0
+            do while(.true.)
+                l=l+1
+                tr=tr*dble(j+l)*t/(dble(q+j+l)*dble(l))
+                s_rel=s_rel+tr
+                if (tr<=1D-16*s_rel) exit
+            end do
+            !Sum downward from peak l0
+            tr=1D0
+            l=l0
+            do while(l>0)
+                tr=tr*dble(q+j+l)*dble(l)/(dble(j+l)*t)
+                s_rel=s_rel+tr
+                l=l-1
+                if (tr<=1D-16*s_rel) exit
+            end do
+            I_in=I_in+base*s_rel
+        end if
+    end if
+end do
+
+J_slater_ns=VB-(I_in+I_out-I_plus)/(2D0*R)
+end function
+
+
+!!--------- Calculate Bond Capacity Electronegativity Equilibration (EEQBC) atomic charges ---------
+!! Reference: T. Froitzheim, M. Mueller, A. Hansen, S. Grimme, J. Chem. Phys., 162, 214109 (2025)
+!! Parameters (Z = 1..103) and pairwise DFT-D3 vdW radii are taken from the open-source
+!! multicharge and mctc-lib packages (Apache-2.0 License, github.com/grimme-lab/multicharge).
+!!------------------------------------------------------------------------------------------------
+subroutine EEQBC
+use defvar
+use util
+implicit real*8 (a-h,o-z)
+integer eleidx(ncenter),isel,iatm,iele,ifound,ierr
+real*8 chiparm(nelesupp),etaparm(nelesupp),radparm(nelesupp)
+real*8 kcnchiparm(nelesupp),kqchiparm(nelesupp),kqetaparm(nelesupp)
+real*8 capparm(nelesupp),rcovparm(nelesupp),avgcnparm(nelesupp),enparm(nelesupp)
+real*8 xyz_bohr(3,ncenter),qarr(ncenter),dipvec(3),cellv(3,3)
+real*8 chgnet,rlambda,dipnorm,tmpchg
+
+write(*,*)
+write(*,"(a)") " Citation of EEQBC method: T. Froitzheim, M. Mueller, A. Hansen, S. Grimme, &
+&J. Chem. Phys., 162, 214109 (2025)"
+
+!Determine default net charge from loaded file information if available
+if (loadcharge/=-99) then
+    chgnet=dble(loadcharge)
+else if (nelec>0D0) then
+    tmpchg=sum(a(:)%charge)-nelec
+    if (abs(tmpchg-nint(tmpchg))<1D-3) then
+        chgnet=dble(nint(tmpchg))
+    else
+        chgnet=tmpchg
+    end if
+else
+    chgnet=0D0
+end if
+
+call genEEQBCparm(chiparm,etaparm,radparm,kcnchiparm,kqchiparm,kqetaparm,&
+capparm,rcovparm,avgcnparm,enparm)
+
+do iatm=1,ncenter
+    eleidx(iatm)=a(iatm)%index
+    xyz_bohr(1,iatm)=a(iatm)%x
+    xyz_bohr(2,iatm)=a(iatm)%y
+    xyz_bohr(3,iatm)=a(iatm)%z
+end do
+
+EEQBCcyc: do while(.true.)
+    write(*,*)
+    call menutitle("Bond Capacity Electronegativity Equilibration (EEQBC)",10,1)
+    write(*,*) "-1 Return"
+    write(*,*) " 0 Start calculation"
+    write(*,"(a,f8.3)") "  1 Set net charge of system, current:",chgnet
+    read(*,*) isel
+
+    if (isel==-1) then
+        return
+    else if (isel==1) then
+        write(*,*) "Input net charge of the system, e.g. 0 or -1"
+        read(*,*) chgnet
+    else if (isel==0) then
+        ifound=1
+        do iatm=1,ncenter
+            iele=eleidx(iatm)
+            if (iele<1.or.iele>103) then
+                write(*,"(' Error: Atom',i6,'(',a2,') is not supported by EEQBC (Z=1..103), index=',i4)") &
+                iatm,a(iatm)%name,iele
+                ifound=0
+                exit
+            end if
+        end do
+        if (ifound==0) cycle EEQBCcyc
+
+        cellv(:,1)=cellv1(:)
+        cellv(:,2)=cellv2(:)
+        cellv(:,3)=cellv3(:)
+
+        if (ifPBC==3) then
+            write(*,"(/,a)") " 3D periodic boundary condition is enabled (real-space lattice summation)"
+        else if (ifPBC==2) then
+            write(*,"(/,a)") " 2D periodic boundary condition is enabled (real-space lattice summation)"
+        else if (ifPBC==1) then
+            write(*,"(/,a)") " 1D periodic boundary condition is enabled (real-space lattice summation)"
+        end if
+
+        write(*,*) "Calculating EEQBC charges..."
+        call calcEEQBC_core(ncenter,eleidx,xyz_bohr,nelesupp,chiparm,etaparm,radparm,&
+        kcnchiparm,kqchiparm,kqetaparm,capparm,rcovparm,avgcnparm,enparm,&
+        chgnet,ifPBC,cellv,nthreads,qarr,rlambda,ierr)
+
+        if (ierr==2) then
+            write(*,*) "Error: Overlapping atoms detected (interatomic distance < 1E-6 Bohr)!"
+            cycle EEQBCcyc
+        else if (ierr==3) then
+            write(*,*) "Error: Linear system solver (DGESV) failed (singular matrix)!"
+            cycle EEQBCcyc
+        else if (ierr==5) then
+            write(*,*) "Error: Invalid or degenerate periodic cell vectors!"
+            cycle EEQBCcyc
+        end if
+
+        write(*,*)
+        write(*,*) "   Atom      EEQBC charge"
+        do iatm=1,ncenter
+            write(*,"(i6,'(',a2,')',f15.8)") iatm,a(iatm)%name,qarr(iatm)
+        end do
+        write(*,"(/,' Sum of atomic charges:',f14.8)") sum(qarr(:))
+        write(*,"(' Lagrange multiplier (electronegativity shift):',f12.6,' a.u.')") rlambda
+        if (ifPBC==0.and.abs(chgnet)<1D-6) then
+            dipvec(1)=sum(qarr(:)*xyz_bohr(1,:))
+            dipvec(2)=sum(qarr(:)*xyz_bohr(2,:))
+            dipvec(3)=sum(qarr(:)*xyz_bohr(3,:))
+            dipnorm=sqrt(sum(dipvec(:)**2))*au2debye
+            write(*,"(' Dipole moment (X/Y/Z):',3f10.4,' Debye   Total:',f10.4,' Debye')") &
+            dipvec(:)*au2debye,dipnorm
+        end if
+        if (allocated(frag1)) then
+            write(*,"(' Fragment charge:',f14.8)") sum(qarr(frag1))
+        end if
+        call outatmchg(10,qarr(:))
+    end if
+end do EEQBCcyc
+end subroutine
+
+
+!!---- Core computational engine for original EEQBC (Z = 1..103)
+!! Supports isolated (ifpbc_in=0) and 1D/2D/3D periodic systems (ifpbc_in=1,2,3).
+!! Reuses solve_QEq_system for the (N+1)x(N+1) linear solve and invmatsub_3x3 for PBC cell metrics.
+!! ierr=0: success; 2: overlapping atoms; 3: singular linear system; 5: invalid periodic cell vectors
+subroutine calcEEQBC_core(natm,eleidx,xyz_bohr,maxele,chiparm,etaparm,radparm,&
+kcnchiparm,kqchiparm,kqetaparm,capparm,rcovparm,avgcnparm,enparm,&
+chgnet,ifpbc_in,cellv,nthr,qarr,rlambda,ierr)
+use util,only:invmatsub_3x3
+implicit none
+integer,intent(in) :: natm,maxele,ifpbc_in,nthr
+integer,intent(in) :: eleidx(natm)
+real*8,intent(in) :: xyz_bohr(3,natm),cellv(3,3),chgnet
+real*8,intent(in) :: chiparm(maxele),etaparm(maxele),radparm(maxele)
+real*8,intent(in) :: kcnchiparm(maxele),kqchiparm(maxele),kqetaparm(maxele)
+real*8,intent(in) :: capparm(maxele),rcovparm(maxele),avgcnparm(maxele),enparm(maxele)
+real*8,intent(out) :: qarr(natm),rlambda
+integer,intent(out) :: ierr
+
+real*8,external :: eeqbc_rvdw
+real*8,parameter :: kcnrad=0.14D0,kbc=0.60D0,cn_exp=2.0D0,norm_exp=0.75D0
+real*8,parameter :: rcut_cn=25.0D0,rcut_cn2=625.0D0
+real*8,parameter :: sqrt2pi=0.79788456080286535588D0 !sqrt(2/pi)
+real*8,parameter :: invsqrt2=0.70710678118654752440D0
+
+integer i,j,iL,nL,iL0,iz,jz,noverlap,nclamped,isolerr
+real*8 cn(natm),qloc(natm),rad_eff(natm),eta_eff(natm),chi_tmp(natm)
+real*8 cdiag(natm),bvec(natm),aii_img(natm),atmqmin(natm),atmqmax(natm)
+real*8 cellv_eff(3,3),Hinv(3,3),hperp(3),u1(3),d0(3),ds(3),rij(3),dv(3)
+real*8 rvdw_max,rcut_bc,rcut_pair2,rc,inv_rcn,den,r2,r,cf
+real*8 rvdw,gam,cap_ij,cpair,c_sum,a_sum,dchi,chieq
+logical clamped(natm),elem_present(103)
+real*8,allocatable :: Amat(:,:),sfrac(:,:),Lvec(:,:)
+
+ierr=0
+qarr=0D0
+rlambda=0D0
+atmqmin=-14D0
+atmqmax=14D0
+
+if (ifpbc_in==0.and.natm==1) then
+    qarr(1)=chgnet
+    rlambda=-chgnet
+    return
+end if
+
+!Build real-space lattice vectors (nL=1 with zero shift for isolated systems)
+if (ifpbc_in==0) then
+    nL=1
+    iL0=1
+    allocate(Lvec(3,1))
+    Lvec=0D0
+    rcut_bc=rcut_cn
+else
+    elem_present=.false.
+    do i=1,natm
+        elem_present(eleidx(i))=.true.
+    end do
+    rvdw_max=0D0
+    do iz=1,103
+        if (.not.elem_present(iz)) cycle
+        do jz=iz,103
+            if (.not.elem_present(jz)) cycle
+            rvdw=eeqbc_rvdw(iz,jz)
+            if (rvdw>rvdw_max) rvdw_max=rvdw
+        end do
+    end do
+    rcut_bc=max(rcut_cn,11.0D0*rvdw_max)
+    call eeqbc_build_lvec(ifpbc_in,cellv,rcut_bc,cellv_eff,Hinv,hperp,u1,Lvec,nL,iL0,ierr)
+    if (ierr/=0) then
+        if (allocated(Lvec)) deallocate(Lvec)
+        return
+    end if
+    if (ifpbc_in>=2) then
+        allocate(sfrac(3,natm))
+        do i=1,natm
+            sfrac(:,i)=matmul(Hinv,xyz_bohr(:,i))
+        end do
+    end if
+end if
+
+!Pass 1: Error-function coordination numbers (CN) and EN-weighted local charges (qloc)
+cn=0D0
+qloc=0D0
+noverlap=0
+!$OMP parallel do shared(natm,eleidx,xyz_bohr,rcovparm,enparm,ifpbc_in,cellv_eff,&
+!$OMP hperp,u1,sfrac,Lvec,nL,iL0) &
+!$OMP private(i,j,iL,iz,jz,d0,ds,rij,dv,rc,inv_rcn,den,r2,r,cf) &
+!$OMP reduction(+:cn,qloc,noverlap) schedule(dynamic) num_threads(nthr)
+do i=1,natm
+    iz=eleidx(i)
+    if (ifpbc_in>0) then
+        rc=2D0*rcovparm(iz)
+        inv_rcn=1D0/(rc**norm_exp)
+        do iL=1,nL
+            if (iL==iL0) cycle
+            r2=sum(Lvec(:,iL)**2)
+            if (r2<1D-12) then
+                noverlap=noverlap+1
+                cycle
+            end if
+            if (r2<=rcut_cn2) then
+                r=sqrt(r2)
+                cn(i)=cn(i)+0.5D0*(1D0+erf(-cn_exp*(r-rc)*inv_rcn))
+            end if
+        end do
+    end if
+    do j=i+1,natm
+        jz=eleidx(j)
+        if (ifpbc_in==0) then
+            d0=xyz_bohr(:,j)-xyz_bohr(:,i)
+        else if (ifpbc_in>=2) then
+            ds=sfrac(:,j)-sfrac(:,i)
+            ds(1)=ds(1)-dble(nint(ds(1)))
+            ds(2)=ds(2)-dble(nint(ds(2)))
+            if (ifpbc_in==3) ds(3)=ds(3)-dble(nint(ds(3)))
+            d0=ds(1)*cellv_eff(:,1)+ds(2)*cellv_eff(:,2)+ds(3)*cellv_eff(:,3)
+        else
+            rij=xyz_bohr(:,j)-xyz_bohr(:,i)
+            d0=rij-dble(nint(dot_product(rij,u1)/hperp(1)))*cellv_eff(:,1)
+        end if
+        rc=rcovparm(iz)+rcovparm(jz)
+        inv_rcn=1D0/(rc**norm_exp)
+        den=enparm(jz)-enparm(iz)
+        do iL=1,nL
+            dv=d0+Lvec(:,iL)
+            r2=sum(dv**2)
+            if (r2<1D-12) then
+                noverlap=noverlap+1
+                cycle
+            end if
+            if (r2<=rcut_cn2) then
+                r=sqrt(r2)
+                cf=0.5D0*(1D0+erf(-cn_exp*(r-rc)*inv_rcn))
+                cn(i)=cn(i)+cf
+                cn(j)=cn(j)+cf
+                qloc(i)=qloc(i)+den*cf
+                qloc(j)=qloc(j)-den*cf
+            end if
+        end do
+    end do
+end do
+!$OMP end parallel do
+
+if (noverlap>0) then
+    deallocate(Lvec)
+    if (allocated(sfrac)) deallocate(sfrac)
+    ierr=2
+    return
+end if
+
+qloc(:)=qloc(:)+chgnet/dble(natm)
+
+!Compute environment-dependent atomic widths, hardnesses, and base electronegativities
+do i=1,natm
+    iz=eleidx(i)
+    rad_eff(i)=radparm(iz)*(1D0-kcnrad*cn(i)/(avgcnparm(iz)**norm_exp))
+    eta_eff(i)=etaparm(iz)+kqetaparm(iz)*qloc(i)
+    chi_tmp(i)=-chiparm(iz)+kcnchiparm(iz)*cn(i)+kqchiparm(iz)*qloc(i)
+end do
+
+!Pass 2: Assemble symmetric EEQBC matrix A and RHS vector b = C*chi (without storing C)
+allocate(Amat(natm,natm))
+Amat=0D0
+cdiag=0D0
+bvec=0D0
+aii_img=0D0
+!$OMP parallel do shared(Amat,aii_img,natm,eleidx,xyz_bohr,capparm,rad_eff,chi_tmp,&
+!$OMP ifpbc_in,cellv_eff,hperp,u1,sfrac,Lvec,nL,iL0) &
+!$OMP private(i,j,iL,iz,jz,d0,ds,rij,dv,rvdw,rcut_pair2,gam,cap_ij,r2,r,cpair,c_sum,a_sum,dchi) &
+!$OMP reduction(+:cdiag,bvec) schedule(dynamic) num_threads(nthr)
+do i=1,natm
+    iz=eleidx(i)
+    if (ifpbc_in>0) then
+        rvdw=eeqbc_rvdw(iz,iz)
+        rcut_pair2=(11.0D0*rvdw)**2
+        gam=invsqrt2/rad_eff(i)
+        cap_ij=capparm(iz)
+        c_sum=0D0
+        a_sum=0D0
+        do iL=1,nL
+            if (iL==iL0) cycle
+            r2=sum(Lvec(:,iL)**2)
+            if (r2>rcut_pair2.or.r2<1D-12) cycle
+            r=sqrt(r2)
+            cpair=cap_ij*0.5D0*(1D0+erf(-kbc*(r-rvdw)/rvdw))
+            c_sum=c_sum+cpair
+            a_sum=a_sum-cpair*erf(gam*r)/r
+        end do
+        cdiag(i)=cdiag(i)+c_sum
+        aii_img(i)=a_sum
+    end if
+    do j=i+1,natm
+        jz=eleidx(j)
+        if (ifpbc_in==0) then
+            d0=xyz_bohr(:,j)-xyz_bohr(:,i)
+        else if (ifpbc_in>=2) then
+            ds=sfrac(:,j)-sfrac(:,i)
+            ds(1)=ds(1)-dble(nint(ds(1)))
+            ds(2)=ds(2)-dble(nint(ds(2)))
+            if (ifpbc_in==3) ds(3)=ds(3)-dble(nint(ds(3)))
+            d0=ds(1)*cellv_eff(:,1)+ds(2)*cellv_eff(:,2)+ds(3)*cellv_eff(:,3)
+        else
+            rij=xyz_bohr(:,j)-xyz_bohr(:,i)
+            d0=rij-dble(nint(dot_product(rij,u1)/hperp(1)))*cellv_eff(:,1)
+        end if
+        rvdw=eeqbc_rvdw(iz,jz)
+        rcut_pair2=(11.0D0*rvdw)**2
+        gam=1D0/sqrt(rad_eff(i)**2+rad_eff(j)**2)
+        cap_ij=sqrt(capparm(iz)*capparm(jz))
+        c_sum=0D0
+        a_sum=0D0
+        do iL=1,nL
+            dv=d0+Lvec(:,iL)
+            r2=sum(dv**2)
+            if (ifpbc_in>0.and.r2>rcut_pair2) cycle
+            if (r2<1D-12) cycle
+            r=sqrt(r2)
+            cpair=cap_ij*0.5D0*(1D0+erf(-kbc*(r-rvdw)/rvdw))
+            c_sum=c_sum+cpair
+            a_sum=a_sum-cpair*erf(gam*r)/r
+        end do
+        Amat(i,j)=a_sum
+        Amat(j,i)=a_sum
+        cdiag(i)=cdiag(i)+c_sum
+        cdiag(j)=cdiag(j)+c_sum
+        dchi=chi_tmp(i)-chi_tmp(j)
+        bvec(i)=bvec(i)+c_sum*dchi
+        bvec(j)=bvec(j)-c_sum*dchi
+    end do
+end do
+!$OMP end parallel do
+
+do i=1,natm
+    Amat(i,i)=1D0+cdiag(i)*(eta_eff(i)+sqrt2pi/rad_eff(i))+aii_img(i)
+end do
+
+!Solve A*q + lambda*1 = b, sum(q) = chgnet by reusing solve_QEq_system (chi_eq = -lambda)
+bvec=-bvec
+call solve_QEq_system(natm,Amat,bvec,atmqmin,atmqmax,chgnet,0,qarr,chieq,clamped,nclamped,isolerr)
+if (isolerr/=0) then
+    ierr=3
+else
+    rlambda=-chieq
+end if
+
+deallocate(Amat,Lvec)
+if (allocated(sfrac)) deallocate(sfrac)
+
+contains
+
+subroutine eeqbc_build_lvec(ipbc,cellv_in,rcut_in,ceff,Hinv_o,hperp_o,u1_o,Lv,nLv,iL0_o,ier)
+integer,intent(in) :: ipbc
+real*8,intent(in) :: cellv_in(3,3),rcut_in
+real*8,intent(out) :: ceff(3,3),Hinv_o(3,3),hperp_o(3),u1_o(3)
+real*8,allocatable,intent(out) :: Lv(:,:)
+integer,intent(out) :: nLv,iL0_o,ier
+
+real*8 a1(3),a2(3),a3(3),c12(3),dv_l(3),detH,area,alen,rcutL,rcutL2
+integer m1,m2,m3,n1,n2,n3,idxL
+
+ier=0; ceff=0D0; Hinv_o=0D0; hperp_o=1D0; u1_o=0D0; nLv=0; iL0_o=0
+
+if (ipbc==3) then
+    ceff=cellv_in
+    call invmatsub_3x3(ceff,Hinv_o,detH)
+    if (abs(detH)<1D-8) then
+        ier=5; return
+    end if
+    hperp_o(1)=1D0/sqrt(sum(Hinv_o(1,:)**2))
+    hperp_o(2)=1D0/sqrt(sum(Hinv_o(2,:)**2))
+    hperp_o(3)=1D0/sqrt(sum(Hinv_o(3,:)**2))
+    m1=ceiling(rcut_in/hperp_o(1)+0.5D0)
+    m2=ceiling(rcut_in/hperp_o(2)+0.5D0)
+    m3=ceiling(rcut_in/hperp_o(3)+0.5D0)
+    rcutL=rcut_in+0.5D0*(sqrt(sum(ceff(:,1)**2))+sqrt(sum(ceff(:,2)**2))+sqrt(sum(ceff(:,3)**2)))
+else if (ipbc==2) then
+    a1=cellv_in(:,1); a2=cellv_in(:,2)
+    c12(1)=a1(2)*a2(3)-a1(3)*a2(2)
+    c12(2)=a1(3)*a2(1)-a1(1)*a2(3)
+    c12(3)=a1(1)*a2(2)-a1(2)*a2(1)
+    area=sqrt(sum(c12**2))
+    if (area<1D-8) then
+        ier=5; return
+    end if
+    ceff(:,1)=a1; ceff(:,2)=a2; ceff(:,3)=c12/area
+    call invmatsub_3x3(ceff,Hinv_o,detH)
+    if (abs(detH)<1D-8) then
+        ier=5; return
+    end if
+    hperp_o(1)=1D0/sqrt(sum(Hinv_o(1,:)**2))
+    hperp_o(2)=1D0/sqrt(sum(Hinv_o(2,:)**2))
+    m1=ceiling(rcut_in/hperp_o(1)+0.5D0)
+    m2=ceiling(rcut_in/hperp_o(2)+0.5D0)
+    m3=0
+    rcutL=rcut_in+0.5D0*(sqrt(sum(a1**2))+sqrt(sum(a2**2)))
+else if (ipbc==1) then
+    a1=cellv_in(:,1)
+    alen=sqrt(sum(a1**2))
+    if (alen<1D-6) then
+        ier=5; return
+    end if
+    ceff(:,1)=a1; hperp_o(1)=alen; u1_o=a1/alen
+    m1=ceiling(rcut_in/alen+0.5D0); m2=0; m3=0
+    rcutL=rcut_in+0.5D0*alen
+else
+    ier=5; return
+end if
+
+a1=ceff(:,1); a2=ceff(:,2); a3=ceff(:,3)
+rcutL2=rcutL*rcutL
+do n1=-m1,m1
+    do n2=-m2,m2
+        do n3=-m3,m3
+            dv_l=dble(n1)*a1+dble(n2)*a2+dble(n3)*a3
+            if (sum(dv_l**2)<=rcutL2) nLv=nLv+1
+        end do
+    end do
+end do
+allocate(Lv(3,nLv))
+idxL=0
+do n1=-m1,m1
+    do n2=-m2,m2
+        do n3=-m3,m3
+            dv_l=dble(n1)*a1+dble(n2)*a2+dble(n3)*a3
+            if (sum(dv_l**2)<=rcutL2) then
+                idxL=idxL+1
+                Lv(:,idxL)=dv_l
+                if (n1==0.and.n2==0.and.n3==0) iL0_o=idxL
+            end if
+        end do
+    end do
+end do
+end subroutine
+
+end subroutine
+
+
+!!---- Generate built-in EEQBC element parameters (Z = 1..103)
+!! Taken from grimme-lab/multicharge (eeqbc2025.f90, param.f90) and mctc-lib (paulingen.f90).
+subroutine genEEQBCparm(chiparm,etaparm,radparm,kcnchiparm,kqchiparm,kqetaparm,&
+capparm,rcovparm,avgcnparm,enparm)
+use defvar
+implicit none
+real*8,intent(out) :: chiparm(nelesupp),etaparm(nelesupp),radparm(nelesupp)
+real*8,intent(out) :: kcnchiparm(nelesupp),kqchiparm(nelesupp),kqetaparm(nelesupp)
+real*8,intent(out) :: capparm(nelesupp),rcovparm(nelesupp),avgcnparm(nelesupp),enparm(nelesupp)
+
+real*8,parameter :: chi_init(103)=(/ &
+    1.7500687479D0,0.7992983109D0,0.8817302909D0,1.2122559922D0,1.4042606312D0,1.7373300176D0, &
+    1.9224220861D0,2.0295674708D0,2.0914017724D0,0.2783743672D0,0.7909141712D0,0.9333749946D0, &
+    1.1280735350D0,1.3504642320D0,1.7084529806D0,1.9657999323D0,1.8796814465D0,0.8120477849D0, &
+    0.6229777212D0,0.8955669337D0,0.8887941055D0,0.9249293933D0,0.8910306356D0,0.8730274586D0, &
+    1.0692963783D0,1.1430792497D0,1.2352658732D0,1.2511161359D0,1.0995052580D0,1.0059572004D0, &
+    1.0390725738D0,1.2885924052D0,1.4638654613D0,1.7797597799D0,1.6400765990D0,0.8859889377D0, &
+    0.5142094052D0,0.8785352464D0,0.9716967887D0,0.8109573582D0,0.9361297862D0,0.9872048394D0, &
+    1.1290914832D0,1.0416755409D0,1.1579060755D0,1.1371382461D0,1.1490154759D0,1.0811257447D0, &
+    1.0201038561D0,1.2317318949D0,1.2546053590D0,1.6136334955D0,1.5949826440D0,0.8548714270D0, &
+    0.5116591821D0,0.8221154800D0,0.8992637384D0,0.7835477700D0,0.6865502434D0,0.6063027416D0, &
+    0.5428052646D0,0.4960578124D0,0.4660603851D0,0.4528129826D0,0.4563156049D0,0.4765682521D0, &
+    0.5135709241D0,0.5673236209D0,0.6378263425D0,0.7250790890D0,0.8290818603D0,0.8697550816D0, &
+    1.0442533196D0,1.1429836348D0,1.1622493128D0,1.2650483683D0,1.2650500943D0,1.3607929134D0, &
+    1.3186071563D0,1.0545750683D0,0.9074468503D0,1.0892548243D0,1.1983441731D0,1.3955974910D0, &
+    1.6266506350D0,0.9802627692D0,0.4952498716D0,0.7903508991D0,0.7482689572D0,0.8666000614D0, &
+    0.8153381406D0,0.7700731721D0,0.7308051560D0,0.6975340922D0,0.6702599807D0,0.6489828216D0, &
+    0.6337026148D0,0.6244193604D0,0.6211330583D0,0.6238437086D0,0.6325513112D0,0.6472558662D0, &
+    0.6679573735D0 /)
+real*8,parameter :: eta_init(103)=(/ &
+    0.3572813340D0,14.1713349136D0,-0.0335574715D0,-2.2617753890D0,-2.9993990603D0,-2.8456422314D0, &
+    -2.2316836385D0,-0.9048085573D0,-3.3402942035D0,11.6677100883D0,0.0461110187D0,-0.1623149426D0, &
+    -0.1976009198D0,-3.6156182254D0,-4.8040123811D0,-5.8989254120D0,-1.7918672558D0,3.2077831067D0, &
+    0.4598658365D0,-0.3196730368D0,-0.0066012997D0,-0.0650415781D0,0.0116105065D0,-0.2020240365D0, &
+    -0.0451985500D0,-0.8983846024D0,-0.5087624261D0,-0.9360254729D0,-0.3137611925D0,0.3714666864D0, &
+    -0.5637510788D0,-1.5811888792D0,-2.5680164043D0,-3.3791525742D0,-0.9039263250D0,2.6191171553D0, &
+    0.4517188832D0,-0.4737572247D0,-0.3291918172D0,-0.0641706161D0,-0.4365721167D0,-0.1388382729D0, &
+    0.0445179428D0,-0.3077776724D0,-0.1421769591D0,-0.3718332953D0,-0.9003899901D0,-0.5034953355D0, &
+    -0.3154724874D0,-1.2061278491D0,-1.0351395610D0,-2.4727516433D0,-0.5377076044D0,2.1647776210D0, &
+    0.3592585022D0,-0.6373016543D0,-0.1481956999D0,-0.4595916155D0,-0.6048435529D0,-0.7208619618D0, &
+    -0.8076468424D0,-0.8651981945D0,-0.8935160183D0,-0.8926003136D0,-0.8624510805D0,-0.8030683191D0, &
+    -0.7144520292D0,-0.5966022109D0,-0.4495188642D0,-0.2732019891D0,-0.0676515856D0,-0.1339322663D0, &
+    -0.7103642117D0,-0.1700796179D0,-0.1362891699D0,-1.0705189016D0,-0.8229572159D0,-1.3207540081D0, &
+    -2.0554362750D0,-0.2654477885D0,-0.0736143849D0,-1.1221956034D0,-0.1821999108D0,-0.7727065022D0, &
+    -0.4699768943D0,0.6377347433D0,0.4140010159D0,-0.2353223377D0,-0.1309097826D0,0.1881855179D0, &
+    0.2007222471D0,0.1912792246D0,0.1598564505D0,0.1064539248D0,0.0310716475D0,-0.0662903814D0, &
+    -0.1856321619D0,-0.3269536941D0,-0.4902549779D0,-0.6755360133D0,-0.8827968003D0,-1.1120373389D0, &
+    -1.3632576292D0 /)
+real*8,parameter :: rad_init(103)=(/ &
+    0.4537866920D0,0.8971879958D0,0.3987756594D0,0.2435934990D0,0.2119711703D0,0.2064066867D0, &
+    0.2398313485D0,0.3482853216D0,0.1479057386D0,1.4433940527D0,0.6317031456D0,0.7152255265D0, &
+    0.6920759433D0,0.1952261525D0,0.1478738486D0,0.1173410276D0,0.2188836429D0,0.7265491450D0, &
+    1.0062576628D0,0.6529550574D0,1.0787300626D0,1.0194369772D0,0.7673907688D0,0.8234907812D0, &
+    0.7956000862D0,0.4194926962D0,0.6577871621D0,0.4350022430D0,0.5436327263D0,1.2387687941D0, &
+    0.5125789654D0,0.3834386963D0,0.2781070074D0,0.2053677667D0,0.3191301456D0,3.4957602962D0, &
+    0.8847073217D0,0.6739335178D0,0.8092111775D0,0.8229663676D0,0.7341667740D0,0.8802988629D0, &
+    1.1234870897D0,0.5654595735D0,0.7749739189D0,0.6091511140D0,0.4788100227D0,0.6104947355D0, &
+    0.6518973596D0,0.4348284778D0,0.4885595700D0,0.2660054523D0,0.4274914591D0,2.3114324559D0, &
+    0.9734795056D0,0.6329900422D0,1.0109847900D0,0.6287499845D0,0.5401093486D0,0.4679527826D0, &
+    0.4122802864D0,0.3730918601D0,0.3503875036D0,0.3441672169D0,0.3544310001D0,0.3811788531D0, &
+    0.4244107759D0,0.4841267686D0,0.5603268311D0,0.6530109634D0,0.7621791656D0,1.0577606985D0, &
+    0.6844888492D0,0.9102124518D0,0.8550543040D0,0.4138761210D0,0.5593056202D0,0.3751752813D0, &
+    0.2949155601D0,0.6769971683D0,0.7124606732D0,0.4519163133D0,1.0405678353D0,0.6688421527D0, &
+    0.4838599292D0,0.9792188430D0,0.8793273061D0,0.8333325045D0,0.8202868436D0,1.7807640816D0, &
+    1.5641357264D0,1.3644976007D0,1.1818497047D0,1.0161920382D0,0.8675246014D0,0.7358473941D0, &
+    0.6211604164D0,0.5234636683D0,0.4427571498D0,0.3790408609D0,0.3323148016D0,0.3025789719D0, &
+    0.2898333718D0 /)
+real*8,parameter :: kcnchi_init(103)=(/ &
+    1.3415783494D0,2.4226307746D0,0.0910702713D0,-0.2802662922D0,-0.0464303067D0,0.3049790613D0, &
+    0.5014914830D0,0.7131712513D0,1.5978006993D0,4.6934800245D0,-0.2311835622D0,-0.5722047540D0, &
+    -0.1872404228D0,0.1355861183D0,0.5037598487D0,0.8257488249D0,1.5828922925D0,5.6324196990D0, &
+    -1.3574661808D0,-0.7114730764D0,-0.8412840531D0,-0.8100781799D0,-0.7321477749D0,-0.5690936866D0, &
+    -0.7978421025D0,-0.7081664947D0,-0.5311094926D0,-0.5561735098D0,0.1043470768D0,-0.2459258932D0, &
+    -0.2244771250D0,0.0378446029D0,0.2939641775D0,0.7336233202D0,1.1960377617D0,1.5974038323D0, &
+    -0.5630850954D0,-1.1059510466D0,-0.7830773028D0,-0.9114834757D0,-0.4093603622D0,-0.2717170095D0, &
+    -0.4691579275D0,-0.2257381361D0,-0.1375984198D0,0.3330053570D0,0.0221109296D0,-0.0920402467D0, &
+    -0.3096506887D0,0.0088013637D0,0.0730363100D0,0.4356094483D0,1.0199146044D0,1.0092039203D0, &
+    -0.7528024837D0,-1.1365506475D0,-0.9661197708D0,-1.1514088354D0,-1.1092964223D0,-1.0718762355D0, &
+    -1.0391482749D0,-1.0111125406D0,-0.9877690325D0,-0.9691177507D0,-0.9551586951D0,-0.9458918658D0, &
+    -0.9413172627D0,-0.9414348859D0,-0.9462447354D0,-0.9557468111D0,-0.9699411130D0,-0.9467711075D0, &
+    -0.5854657957D0,-0.1956906192D0,-0.3841246137D0,-0.2184058724D0,-0.2071244723D0,0.1769757167D0, &
+    0.5363613694D0,0.0342662426D0,-0.5074824777D0,-0.0048092213D0,-0.0546120433D0,0.0560290491D0, &
+    0.8822097689D0,0.9546406691D0,-1.8612818673D0,-1.2559850201D0,-0.8232940275D0,-0.7432092987D0, &
+    -0.9259469469D0,-1.0588247895D0,-1.1418428264D0,-1.1750010577D0,-1.1582994833D0,-1.0917381033D0, &
+    -0.9753169176D0,-0.8090359263D0,-0.5928951293D0,-0.3268945267D0,-0.0110341184D0,0.3546860955D0, &
+    0.7702661151D0 /)
+real*8,parameter :: kqchi_init(103)=(/ &
+    0.7122604774D0,-1.7351284097D0,3.0089829052D0,2.1166762050D0,1.5179774898D0,1.2180269092D0, &
+    1.0873609014D0,0.8994075937D0,0.1658248786D0,-2.5747028940D0,3.1762170214D0,2.3987338612D0, &
+    2.2469063726D0,1.5639940746D0,1.2412557993D0,1.6283237163D0,1.5628790844D0,-0.9249536928D0, &
+    3.0733040004D0,2.7596745507D0,2.9366708989D0,2.7004746183D0,2.2295030415D0,2.0304690076D0, &
+    1.9683561829D0,2.2302711526D0,1.8504904266D0,2.0575510119D0,2.2756603413D0,2.2094576537D0, &
+    2.1544064368D0,1.9327504630D0,1.4451438826D0,1.4813741556D0,2.0308095325D0,0.4032186085D0, &
+    3.6036894994D0,2.6513413398D0,2.6634586616D0,2.3940154835D0,2.3527262731D0,2.0735381213D0, &
+    1.7234564437D0,2.2302635382D0,2.1871313764D0,1.8061408427D0,1.9051691947D0,2.0424482278D0, &
+    2.8036578365D0,2.0783981020D0,2.0481231960D0,1.8544101088D0,2.1888387015D0,0.5779869189D0, &
+    3.2064625646D0,2.7406551784D0,2.5529621630D0,2.5391757608D0,2.4348800350D0,2.3484586230D0, &
+    2.2799115250D0,2.2292387408D0,2.1964402705D0,2.1815161141D0,2.1844662716D0,2.2052907430D0, &
+    2.2439895282D0,2.3005626274D0,2.3750100404D0,2.4673317674D0,2.5775278082D0,2.6463737671D0, &
+    2.3987259080D0,2.0862161326D0,1.8045334538D0,2.0382923920D0,1.6579982531D0,1.8353080915D0, &
+    1.8450710788D0,1.5696036105D0,2.8136219641D0,2.3784572290D0,1.9914691678D0,1.8625351100D0, &
+    2.1579257719D0,0.6206683275D0,3.5103871382D0,2.7327597379D0,2.7369312006D0,2.6004448612D0, &
+    2.7011486104D0,2.7879694953D0,2.8609075157D0,2.9199626718D0,2.9651349636D0,2.9964243909D0, &
+    3.0138309539D0,3.0173546524D0,3.0069954867D0,2.9827534565D0,2.9446285619D0,2.8926208030D0, &
+    2.8267301797D0 /)
+real*8,parameter :: kqeta_init(103)=(/ &
+    1.8222099473D0,-0.2575679643D0,0.4393826724D0,1.1102162003D0,1.2310070946D0,0.9818102022D0, &
+    0.1502230497D0,0.4134119032D0,2.5030512016D0,-0.4998596384D0,2.1023399046D0,1.1266337899D0, &
+    1.3785272689D0,0.9471745876D0,1.6601128471D0,-0.0156796346D0,0.6525286877D0,-2.8148211211D0, &
+    1.8730352397D0,0.4148795713D0,1.9811917137D0,1.3666346630D0,0.4773540249D0,0.6660383739D0, &
+    0.4949831426D0,0.9260098769D0,1.4071496248D0,0.7430722161D0,1.4792830405D0,1.4211880229D0, &
+    0.6613271421D0,1.3109487181D0,0.9539967321D0,0.0441858334D0,0.8506553360D0,-0.7778128954D0, &
+    2.4456255294D0,0.6279760783D0,0.8504097502D0,0.1275277215D0,1.0244946467D0,0.3991961865D0, &
+    0.3007399180D0,0.8892405348D0,1.0358999274D0,0.5910349581D0,1.3306044793D0,1.0116510919D0, &
+    1.2017335753D0,1.0749481071D0,1.5278450966D0,0.3830852785D0,0.8039617911D0,-1.6689377641D0, &
+    1.3153512507D0,0.6850807472D0,0.4068053082D0,0.2805275842D0,0.2612355874D0,0.2457254002D0, &
+    0.2339970224D0,0.2260504541D0,0.2218856952D0,0.2215027459D0,0.2249016061D0,0.2320822757D0, &
+    0.2430447548D0,0.2577890434D0,0.2763151415D0,0.2986230491D0,0.3247127662D0,0.9329386915D0, &
+    1.1124975975D0,0.3105056463D0,0.2119489274D0,0.3490965682D0,0.9303004996D0,0.6578893166D0, &
+    0.7625190003D0,0.6067448860D0,1.1098111282D0,0.9571986961D0,1.4674965889D0,0.7713149335D0, &
+    0.5513455799D0,-0.7227615433D0,1.2895674764D0,0.5960416182D0,0.1671277145D0,0.1575313114D0, &
+    0.2863965715D0,0.4002506248D0,0.4990934714D0,0.5829251111D0,0.6517455441D0,0.7055547703D0, &
+    0.7443527897D0,0.7681396024D0,0.7769152082D0,0.7706796073D0,0.7494327996D0,0.7131747852D0, &
+    0.6619055639D0 /)
+real*8,parameter :: cap_init(103)=(/ &
+    3.4358731613D0,0.2563012350D0,1.7336935111D0,1.4252599447D0,1.9821377790D0,7.9575330990D0, &
+    5.2650283958D0,5.3394223720D0,4.7702507597D0,0.5095753028D0,5.7961811482D0,2.8738819069D0, &
+    1.5730116016D0,0.7813507196D0,1.0337776163D0,1.4123845734D0,3.0340296817D0,0.5326667425D0, &
+    6.4794438076D0,4.1572236543D0,2.6197028418D0,1.9926557922D0,1.4258893003D0,3.4184301443D0, &
+    3.1337436912D0,4.5345735628D0,6.3426635435D0,4.8622181062D0,3.9658581319D0,2.4205042838D0, &
+    2.0153453160D0,1.3655709456D0,1.0879161652D0,0.8125045161D0,3.4331186365D0,1.1410555369D0, &
+    5.3302096260D0,8.9866820455D0,8.0879982654D0,1.3505819625D0,1.9761405818D0,4.8306789723D0, &
+    2.6167089975D0,4.9413659163D0,5.5889636514D0,3.7289038580D0,2.2978010245D0,2.9915912946D0, &
+    3.2084006372D0,2.4592286766D0,1.0482227697D0,1.4124670516D0,2.0699368746D0,2.3426022325D0, &
+    4.9766316345D0,4.7445931148D0,7.6556126582D0,2.2792827162D0,2.2265798615D0,2.2270872929D0, &
+    2.2808050104D0,2.3877330140D0,2.5478713036D0,2.7612198793D0,3.0277787411D0,3.3475478889D0, &
+    3.7205273228D0,4.1467170428D0,4.6261170489D0,5.1587273410D0,5.7445479192D0,1.9450532464D0, &
+    1.2082681633D0,5.4761913827D0,2.8688258387D0,3.4269533511D0,1.2827929585D0,4.2446334525D0, &
+    8.5466705292D0,2.7030553995D0,1.7482905639D0,4.5652515937D0,2.0750200204D0,2.1042278455D0, &
+    2.9249818593D0,1.1606670882D0,5.1339954989D0,5.4015367551D0,1.5278253705D0,0.7201439348D0, &
+    0.8778110607D0,1.0152634518D0,1.1325011080D0,1.2295240293D0,1.3063322158D0,1.3629256675D0, &
+    1.3993043843D0,1.4154683662D0,1.4114176133D0,1.3871521256D0,1.3426719030D0,1.2779769455D0, &
+    1.1930672532D0 /)
+real*8,parameter :: rcov_init(103)=0.5D0*(/ &
+    1.1980006149D0,2.2610217725D0,2.3787175190D0,2.4632164676D0,2.4613895807D0,2.6763007964D0, &
+    2.7655085211D0,2.6466398902D0,2.0647114131D0,2.2964278893D0,3.0473595746D0,3.3597126173D0, &
+    2.9413551863D0,3.3593150082D0,3.7124038217D0,3.7950496861D0,3.6218412465D0,2.3368507550D0, &
+    3.2678005729D0,2.6934639460D0,3.0942813806D0,3.1994190934D0,3.1865351525D0,3.0245247746D0, &
+    2.9516405455D0,2.7967091405D0,2.8624752847D0,2.9325871383D0,2.8750457420D0,3.2880254556D0, &
+    3.4129389757D0,3.5547538315D0,3.8824044195D0,4.1349986852D0,3.9489265588D0,3.6264077864D0, &
+    3.8936921777D0,3.5213571939D0,3.2417303558D0,3.5464510864D0,3.6460575764D0,3.4102131328D0, &
+    3.4469009914D0,3.3043609242D0,3.3574938698D0,3.4236287446D0,3.6341385880D0,3.8313216784D0, &
+    3.8271624151D0,4.1254263093D0,3.9895425056D0,4.5341418141D0,4.6758001321D0,4.3188262237D0, &
+    2.8314213049D0,4.8914010315D0,3.6004533315D0,2.8758092017D0,2.9967129499D0,3.1042023757D0, &
+    3.1982774792D0,3.2789382603D0,3.3461847191D0,3.4000168555D0,3.4404346695D0,3.4674381612D0, &
+    3.4810273305D0,3.4812021775D0,3.4679627021D0,3.4413089043D0,3.4012407842D0,3.5004027339D0, &
+    3.6576246465D0,3.2722427492D0,3.4847840299D0,3.3869572767D0,3.4600493844D0,3.5857257632D0, &
+    3.5138481825D0,4.0752898970D0,4.2705802544D0,4.3281934906D0,4.0616856521D0,4.3269140322D0, &
+    4.7950102995D0,4.0621301306D0,4.7045604278D0,4.3693314868D0,3.2349557337D0,2.0334056417D0, &
+    2.5551666814D0,3.0015806363D0,3.3726475065D0,3.6683672921D0,3.8887399930D0,4.0337656091D0, &
+    4.1034441406D0,4.0977755873D0,4.0167599494D0,3.8603972267D0,3.6286874194D0,3.3216305273D0, &
+    2.9392265506D0 /)
+real*8,parameter :: avgcn_init(103)=(/ &
+    0.3921100000D0,0.0810600000D0,0.9910100000D0,0.7499500000D0,1.1543700000D0,1.6691400000D0, &
+    1.4250300000D0,0.8718100000D0,0.6334000000D0,0.0876700000D0,0.8740600000D0,0.8754800000D0, &
+    1.2147200000D0,1.1335000000D0,1.6890600000D0,1.0221600000D0,0.5386400000D0,0.0827800000D0, &
+    1.4096300000D0,1.1954700000D0,1.5142100000D0,1.7892000000D0,2.0646100000D0,1.6905600000D0, &
+    1.6563700000D0,1.5128400000D0,1.3179000000D0,0.9749800000D0,0.5334600000D0,0.6585000000D0, &
+    0.9696500000D0,1.0083100000D0,1.0871000000D0,0.8222200000D0,0.5449300000D0,0.1647100000D0, &
+    1.2490800000D0,1.2198700000D0,1.5657400000D0,1.8697600000D0,1.8947900000D0,1.7085000000D0, &
+    1.5521300000D0,1.4903300000D0,1.3177400000D0,0.6991700000D0,0.5528200000D0,0.6642200000D0, &
+    0.9069800000D0,1.0976200000D0,1.2183000000D0,0.7321900000D0,0.5498700000D0,0.2467100000D0, &
+    1.5680600000D0,1.1677300000D0,1.6642500000D0,1.6032600000D0,1.6032600000D0,1.6032600000D0, &
+    1.6032600000D0,1.6032600000D0,1.6032600000D0,1.6032600000D0,1.6032600000D0,1.6032600000D0, &
+    1.6032600000D0,1.6032600000D0,1.6032600000D0,1.6032600000D0,1.6032600000D0,1.8191000000D0, &
+    1.8175100000D0,1.6802300000D0,1.5224100000D0,1.4602600000D0,1.1110400000D0,0.9102600000D0, &
+    0.5218000000D0,1.4895900000D0,0.8441800000D0,0.9426900000D0,1.5171900000D0,0.7287100000D0, &
+    0.5137000000D0,0.2678200000D0,1.2122500000D0,1.5797100000D0,1.7549800000D0,1.7549800000D0, &
+    1.7549800000D0,1.7549800000D0,1.7549800000D0,1.7549800000D0,1.7549800000D0,1.7549800000D0, &
+    1.7549800000D0,1.7549800000D0,1.7549800000D0,1.7549800000D0,1.7549800000D0,1.7549800000D0, &
+    1.7549800000D0 /)
+real*8,parameter :: en_init(103)=(/ &
+    2.20D0,3.00D0,0.98D0,1.57D0,2.04D0,2.55D0,3.04D0,3.44D0,3.98D0,4.50D0,0.93D0,1.31D0, &
+    1.61D0,1.90D0,2.19D0,2.58D0,3.16D0,3.50D0,0.82D0,1.00D0,1.36D0,1.54D0,1.63D0,1.66D0, &
+    1.55D0,1.83D0,1.88D0,1.91D0,1.90D0,1.65D0,1.81D0,2.01D0,2.18D0,2.55D0,2.96D0,3.00D0, &
+    0.82D0,0.95D0,1.22D0,1.33D0,1.60D0,2.16D0,1.90D0,2.20D0,2.28D0,2.20D0,1.93D0,1.69D0, &
+    1.78D0,1.96D0,2.05D0,2.10D0,2.66D0,2.60D0,0.79D0,0.89D0,1.10D0,1.12D0,1.13D0,1.14D0, &
+    1.15D0,1.17D0,1.18D0,1.20D0,1.21D0,1.22D0,1.23D0,1.24D0,1.25D0,1.26D0,1.27D0,1.30D0, &
+    1.50D0,2.36D0,1.90D0,2.20D0,2.20D0,2.28D0,2.54D0,2.00D0,1.62D0,2.33D0,2.02D0,2.00D0, &
+    2.20D0,2.20D0,0.80D0,0.90D0,1.00D0,1.10D0,1.10D0,1.10D0,1.20D0,1.20D0,1.10D0,1.30D0, &
+    1.20D0,1.30D0,1.30D0,1.30D0,1.30D0,1.30D0,1.20D0 /)
+
+chiparm=0D0; etaparm=0D0; radparm=0D0
+kcnchiparm=0D0; kqchiparm=0D0; kqetaparm=0D0
+capparm=0D0; rcovparm=0D0; avgcnparm=1D0; enparm=0D0
+
+chiparm(1:103)=chi_init(1:103)
+etaparm(1:103)=eta_init(1:103)
+radparm(1:103)=rad_init(1:103)
+kcnchiparm(1:103)=kcnchi_init(1:103)
+kqchiparm(1:103)=kqchi_init(1:103)
+kqetaparm(1:103)=kqeta_init(1:103)
+capparm(1:103)=cap_init(1:103)
+rcovparm(1:103)=rcov_init(1:103)
+avgcnparm(1:103)=avgcn_init(1:103)
+enparm(1:103)=en_init(1:103)/3.98D0
+end subroutine
+
+
+!!---- Pairwise DFT-D3 van der Waals radius (in Angstrom, matching multicharge rvdw = get_vdw_rad*autoaa)
+!! Compact exact integer*1e4 encoding of all 5356 lower-triangular pairs for Z = 1..103 from mctc-lib vdwrad.f90.
+real*8 function eeqbc_rvdw(iZ,jZ)
+implicit none
+integer,intent(in) :: iZ,jZ
+integer ilo,ihi,idx
+
+integer,parameter :: ivdw1(2700)=(/ &
+    21823,18547,17347,29086,25732,34956,23550,25095,29802,30982,25141,23917,29977,29484,32160,24492,22527,31933, &
+    30214,29531,29103,23667,21328,28784,27660,27776,27063,26225,21768,20625,26395,26648,26482,25697,24846,24817, &
+    20646,19891,25086,26908,26233,24770,23885,23511,22996,19892,19251,24190,25473,24994,24091,23176,22571,21946, &
+    21374,29898,26397,36031,31219,37620,32485,29357,27093,25781,24839,37082,25129,27321,31052,32962,31331,32000, &
+    29586,30822,28582,27120,32570,34839,28766,27427,32776,32363,35929,32826,30911,29369,29030,27789,33921,33970, &
+    40106,28884,26605,37513,31613,33605,33325,30991,29297,28674,27571,38129,33266,37105,37917,28304,25538,33932, &
+    31193,31866,31245,30465,28727,27664,26926,34608,32984,35142,35418,35017,26190,24797,31331,30540,30651,29879, &
+    29054,28805,27330,26331,32096,35668,33684,33686,33180,33107,24757,24019,29789,31468,29768,28848,27952,27457, &
+    26881,25728,30574,33264,33562,32529,31916,31523,31046,23725,23289,28760,29804,29093,28040,27071,26386,25720, &
+    25139,29517,31606,32085,31692,30982,30352,29730,29148,32147,28315,38724,34621,38823,33760,30746,28817,27552, &
+    26605,39740,36192,36569,39586,36188,33917,32479,31434,42411,27597,30588,33474,36214,34353,34729,32487,33200, &
+    30914,29403,34972,37993,36773,38678,35808,38243,35826,34156,38765,41035,27361,29765,32475,35004,34185,34378, &
+    32084,32787,30604,29187,34037,36759,36586,38327,35372,37665,35310,33700,37788,39804,38903,26832,29060,32613, &
+    34359,33538,33860,31550,32300,30133,28736,34024,36142,35979,35295,34834,37140,34782,33170,37434,39623,38181, &
+    37642,26379,28494,31840,34225,32771,33401,31072,31885,29714,28319,33315,35979,35256,34980,34376,36714,34346, &
+    32723,36859,38985,37918,37372,37211,29230,26223,34161,28999,30557,33308,30555,28508,27385,26640,35263,30277, &
+    32990,37721,35017,32751,31368,30435,37873,32858,32140,31727,32178,34414,25490,27623,30991,33252,31836,32428, &
+    30259,31225,29032,27621,32490,35110,34429,33845,33574,36045,33658,32013,36110,38241,37090,36496,36333,30896, &
+    35462,24926,27136,30693,32699,31272,31893,29658,30972,28778,27358,32206,34566,33896,33257,32946,35693,33312, &
+    31670,35805,37711,36536,35927,35775,30411,34885,34421,24667,26709,30575,32357,30908,31537,29235,30669,28476, &
+    27054,32064,34519,33593,32921,32577,32161,32982,31339,35606,37582,36432,35833,35691,30161,34812,34339,34327, &
+    24515,26338,30511,32229,30630,31265,28909,30253,28184,26764,31968,34114,33492,32691,32320,31786,32680,31036, &
+    35453,37259,36090,35473,35327,30018,34413,33907,33593,33462,24413,26006,30540,31987,30490,31058,28643,29948, &
+    27908,26491,31950,33922,33316,32585,32136,31516,32364,30752,35368,37117,35941,35313,35164,29962,34225,33699, &
+    33370,33234,33008,24318,25729,30416,31639,30196,30843,28413,27436,27608,26271,31811,33591,33045,32349,31942, &
+    31291,32111,30534,35189,36809,35635,35001,34854,29857,33897,33363,33027,32890,32655,32309,28502,26934,32467, &
+    31921,35663,32541,30571,29048,28657,27438,33547,33510,39837,36871,34862,33389,32413,31708,36096,36280,36860, &
+    35568,34836,32868,33994,33476,33170,32950,32874,32606,39579,29226,26838,37867,31732,33872,33643,31267,29541, &
+    28505,27781,38475,33336,37359,38266,35733,33959,32775,31915,39878,38816,35810,35364,35060,38097,33925,33348, &
+    33019,32796,32662,32464,37136,38619,29140,26271,34771,31774,32560,31970,31207,29406,28322,27571,35455,33514, &
+    35837,36177,35816,33902,32604,31652,37037,36283,35858,35330,34884,35789,34094,33473,33118,32876,32707,32521, &
+    35570,36496,36625,27300,25870,32471,31487,31667,30914,30107,29812,28300,27284,33259,33182,34707,34748,34279, &
+    34182,32547,31353,35116,39432,38828,38303,37880,33760,37218,33408,33059,32698,32446,32229,34422,35023,35009, &
+    35268,26026,25355,31129,32863,31029,30108,29227,28694,28109,26929,31958,34670,34018,33805,33218,32815,32346, &
+    30994,33937,37266,36697,36164,35730,32522,35051,34686,34355,34084,33748,33496,33692,34052,33910,33849,33662, &
+    25087,24814,30239,31312,30535,29457,28496,27780,27828,26532,31063,33143,33549,33120,32421,31787,31176,30613, &
+    33082,35755,35222,34678,34231,31684,33528,33162,32827,32527,32308,32029,33173,33343,33092,32795,32452,32096, &
+    32893,28991,40388,36100,39388,34475,31590,29812,28586,27683,41428,37911,38225,40372,37059,34935,33529,32492, &
+    44352,40826,39733,39254,38646,39315,37837,37465,37211,37012,36893,36676,37736,40660,37926,36158,35017,34166, &
+    46176,28786,31658,35823,37689,35762,35789,33552,34004,31722,30212,37241,39604,38500,39844,37035,39161,36751, &
+    35075,41151,42877,41579,41247,40617,34874,39848,39280,39079,38751,38604,38277,38002,39981,37544,40371,38225, &
+    36718,43092,44764,28997,30953,34524,36107,36062,35783,33463,33855,31746,30381,36019,37938,38697,39781,36877, &
+    38736,36451,34890,39858,41179,40430,39563,39182,34002,38310,37716,37543,37203,37053,36742,38318,37631,37392, &
+    39892,37832,36406,41701,43016,42196,28535,30167,33978,35363,35393,35301,32960,33352,31287,29967,36659,37239, &
+    38070,37165,36368,38162,35885,34336,39829,40529,39584,39025,38607,33673,37658,37035,36866,36504,36339,36024, &
+    37708,37283,36896,39315,37250,35819,41457,42280,41130,40597,30905,27998,36448,30739,32996,35262,32559,30518, &
+    29394,28658,37514,32295,35643,37808,36931,34723,33357,32429,40280,35589,34636,34994,34309,36177,32946,32376, &
+    32050,31847,31715,31599,35555,38111,37693,35718,34498,33662,41608,37417,36536,36154,38596,30301,27312,35821, &
+    30473,32137,34679,31975,29969,28847,28110,36931,32076,34943,35956,36379,34190,32808,31860,39850,35105,34330, &
+    33797,34155,36033,32737,32145,31807,31596,31461,31337,34812,36251,37152,35201,33966,33107,41128,36899,36082, &
+    35604,37834,37543,29189,26777,34925,29648,31216,32940,30975,29757,28493,27638,36085,31214,34006,34793,35147, &
+    33806,32356,31335,39144,34183,33369,32803,32679,34871,31714,31521,31101,30843,30670,30539,33890,35086,35895, &
+    34783,33484,32559,40422,35967,35113,34576,36594,36313,35690,28578,26334,34673,29245,30732,32435,30338,29462, &
+    28143,27240,35832,30789,33617,34246,34505,33443,31964,30913,38921,33713,32873,32281,32165,34386,31164,31220, &
+    30761,30480,30295,30155,33495,34543,35260,34413,33085,32134,40170,35464,34587,34006,36027,35730,34945,34623, &
+    28240,25960,34635,29032,30431,32115,29892,29148,27801,26873,35776,30568,33433,33949,34132,33116,31616,30548, &
+    38859,33719,32917,32345,32274,34171,31293,30567,30565,30274,30087,29939,33293,34249,34902,34091,32744,31776, &
+    40078,35374,34537,33956,35747,35430,34522,34160,33975,28004,25621,34617,29154,30203,31875,29548,28038,27472, &
+    26530,35736,30584,33304,33748,33871,32028,31296,30214,38796,33337,32492,31883,31802,34050,30756,30478,30322, &
+    30323,30163,30019,33145,34050,34656,33021,32433,31453,39991,35017,34141,33520,35583,35251,34243,33851,33662, &
+    33525,27846,25324,34652,28759,30051,31692,29273,27615,27164,26212,35744,30275,33249,33627,33686,31669,30584, &
+    29915,38773,33099,32231,31600,31520,34023,30426,30099,29920,29809,29800,29646,33068,33930,34486,32682,31729, &
+    31168,39952,34796,33901,33255,35530,35183,34097,33683,33492,33360,33308,25424,26601,32555,32807,31384,31737, &
+    29397,28429,28492,27225,33875,34910,34520,33608,33036,32345,32999,31487,37409,38392,37148,36439,36182,31753, &
+    35210,34639,34265,34075,33828,33474,34071,33754,33646,33308,34393,32993,38768,39891,38310,37483,33417,33019, &
+    32250,31832,31578,31564,31224,34620,29743,28058,34830,33474,36863,33617,31608,30069,29640,28427,35885,35219, &
+    41314,38120,36015,34502,33498,32777,38635,38232,38486,37215,36487,34724,35627,35087,34757,34517,34423,34139, &
+    41028,38388,36745,35562,34806,34272,40182,39991,40007,39282,37238,36498,35605,35211,35009,34859,34785,35621, &
+    42623,30775,28275,40181,33385,35379,35036,32589,30804,30094,29003,40869,35088,39105,39833,37176,35323,34102, &
+    33227,42702,40888,37560,37687,36681,36405,35569,34990,34659,34433,34330,34092,38867,40190,37961,36412,35405, &
+    34681,43538,42136,39381,38912,39681,37909,36774,36262,35999,35823,35727,35419,40245,41874,30893,27917,37262, &
+    33518,34241,35433,32773,30890,29775,29010,38048,35362,37746,37911,37511,35495,34149,33177,40129,38370,37739, &
+    37125,37152,37701,35813,35187,34835,34595,34439,34242,37476,38239,38346,36627,35479,34639,41026,39733,39292, &
+    38667,39513,38959,37698,37089,36765,36548,36409,35398,38759,39804,40150,29091,27638,35066,33377,33481,32633, &
+    31810,31428,29872,28837,35929,35183,36729,36596,36082,35927,34224,32997,38190,41865,41114,40540,36325,35697, &
+    35561,35259,34901,34552,34315,34091,36438,36879,36832,37043,35557,34466,39203,42919,42196,41542,37573,37039, &
+    36546,36151,35293,34849,34552,35192,37673,38359,38525,38901,27806,27209,33812,34958,32913,31888,30990,30394, &
+    29789,28582,34716,36883,36105,35704,35059,34619,34138,32742,37080,39773,39010,38409,37944,34465,37235,36808, &
+    36453,36168,35844,35576,35772,35959,35768,35678,35486,34228,38107,40866,40169,39476,36358,35800,35260,34838, &
+    34501,34204,33553,36487,36973,37398,37405,37459,37380,26848,26740,32925,33386,32473,31284,30301,29531,29602, &
+    28272,33830,35358,35672,35049,34284,33621,33001,32451,36209,38299,37543,36920,36436,33598,35701,35266,34904, &
+    34590,34364,34077,35287,35280,34969,34650,34304,33963,37229,39402,38753,38035,35499,34913,34319,33873,33520, &
+    33209,32948,35052,36465,36696,36577,36388,36142,35889,33968,30122,42241,37887,40049,35384,32698,31083,29917, &
+    29057,43340,39900,46588,41278,38125,36189,34851,33859,46531,43134,42258,41309,40692,40944,39850,39416,39112, &
+    38873,38736,38473,46027,41538,38994,37419,36356,35548,48353,45413,43891,43416,43243,42753,42053,41790,41685, &
+    41585,41536,40579,41980,44564,42192,40528,39489,38642,50567,30630,33271,40432,40046,41555,37426,35130,35174, &
+    32884,31378,41894,42321,41725,41833,38929,40544,38118,36414,46373,46268,44750,44134,43458,38582,42583,41898, &
+    41562,41191,41069,40639,41257,41974,39532,41794,39660,38130,48160,48272,46294,45840,40770,40088,39103,38536, &
+    38324,37995,37826,42294,43380,44352,41933,44580,42554,41072,50454,51814,30632,32662,36432,38088,37910,37381, &
+    35093,35155,33047,31681,37871,39924,40637,41382,38591,40164,37878,36316,41741,43166,42395,41831,41107,35857, &
+    40270,39676,39463,39150,39021,38708,40240,41551,39108,41337,39289,37873,43666,45080,44232,43155,38461,38007, &
+    36991,36447,36308,35959,35749,40359,43124,43539,41122,43772,41785,40386,47004,48604,46261,29455,32470,36108, &
+    38522,36625,36598,34411,34660,32415,30944,37514,40397,39231,40561,37860,39845,37454,35802,41366,43581,42351, &
+    42011,41402,35381,40653,40093,39883,39570,39429,39112,38728,40682,38351,41054,38928,37445,43415,45497,43833, &
+    43122,38051,37583,36622,36108,35971,35628,35408,40780,40727,42836,40553,43647,41622,40178,45802,49125,45861, &
+    46201,29244,32241,35848,38293,36395,36400,34204,34499,32253,30779,37257,40170,39003,40372,37653,39672,37283, &
+    35630,41092,43347,42117,41793,41179,35139,40426,39867,39661,39345,39200,38883,38498,40496,38145,40881,38756, &
+    37271,43128,45242,43578,42870,37796,37318,36364,35854,35726,35378,35155,40527,40478,42630,40322,43449,41421, &
+    39975,45499,48825,45601,45950,45702,29046,32044,35621,38078,36185,36220,34019,34359,32110,30635,37037,39958, &
+    38792,40194,37460,39517,37128,35474,40872,43138,41906,41593,40973,34919,40216,39657,39454,39134,38986,38669, &
+    38289,40323,37954,40725,38598,37113,42896,45021,43325,42645,37571,37083,36136,35628,35507,35155,34929,40297, &
+    40234,42442,40112,43274,41240,39793,45257,48568,45353,45733,45485,45271,28878,31890,35412,37908,35974,36078, &
+    33871,34243,31992,30513,36831,39784,38579,40049,37304,39392,37002,35347,40657,42955,41705,41424,40800,34717, &
+    40043,39485,39286,38965,38815,38500,38073,40180,37796,40598,38470,36983,42678,44830,43132,42444,37370,36876, &
+    35935,35428,35314,34958,34730,40117,40043,42287,39939,43134,41096,39646,45032,48356,45156,45544,45297,45083, &
+    44896,28709,31737,35199,37734,35802,35934,33724,34128,31877,30396,36624,39608,38397,39893,37145,39266,36877, &
+    35222,40448,42771,41523,41247,40626,34530,39866,39310,39115,38792,38641,38326,37892,40025,37636,40471,38343, &
+    36854,42464,44635,42939,42252,37169,36675,35739,35235,35126,34768,34537,39932,39854,42123,39765,42992,40951, &
+    39500,44811,48135,44959,45351,45105,44891,44705,44515,28568,31608,35050,37598,35665,35803,33601,34031,31779, &
+    30296,36479,39471,38262,39773,37015,39162,36771,35115,40306,42634,41385,41116,40489,34366,39732,39176,38983, &
+    38659,38507,38191,37757,39907,37506,40365,38235,36745,42314,44490,42792,42105,37003,36510,35578,35075,34971, &
+    34609,34377,39788,39712,41997,39624,42877,40831,39378,44655,47974,44813,45209,44964,44750,44565,44375,44234, &
+    26798,30151,32586,35292,35391,34902,32887,33322,31228,29888,34012,37145,37830,36665,35898,38077,35810,34265, &
+    37726,40307,39763,38890,38489,32706,37595,36984,36772,36428,36243,35951,37497,36775,36364,39203,37157,35746, &
+    39494,42076,41563,40508,35329,34780,33731,33126,32846,32426,32135,37491,39006,38332,38029,41436,39407,37998, &
+    41663,45309,43481,42911,42671,42415,42230,42047,41908,41243,25189,29703,33063,36235,34517,33989,32107,32434, &
+    30094,28580,34253,38157,37258,36132,35297,37566,35095,33368,37890,41298,40190,39573,39237,32677,38480,38157, &
+    37656,37317,37126,36814,36793,36218,35788,38763,36572,35022,39737,43255,41828,41158,35078,34595,33600,33088, &
+    32575,32164,31856,38522,38665,38075,37772,41391,39296,37772,42134,47308,43787,43894,43649,43441,43257,43073, &
+    42941,41252,42427,30481,29584,36919,35990,38881,34209,31606,31938,29975,28646,38138,37935,37081,39155,35910, &
+    34808,34886,33397,41336,41122,39888,39543,38917,35894,38131,37635,37419,37071,36880,36574,36546,39375,36579, &
+    35870,36361,35039,43149,42978,41321,41298,38164,37680,37154,36858,36709,36666,36517,38174,38608,41805,39102, &
+    38394,38968,37673,45274,46682,43344,43639,43384,43162,42972,42779,42636,40253,41168,41541,28136,30951,34635, &
+    36875,34987,35183,32937,33580,31325,29832,36078,38757,37616,39222,36370,38647,36256,34595,39874,41938,40679, &
+    40430,39781,33886,39008,38463,38288,37950,37790,37472,37117,39371,36873,39846,37709,36210,41812,43750,42044, &
+    41340,36459,35929,35036,34577,34528,34146,33904,39014,39031,41443,38961,42295,40227,38763,44086,47097,44064, &
+    44488,44243,44029,43842,43655,43514,41162,42205,41953,42794,28032,30805,34519,36700,34827,35050,32799,33482, &
+    31233,29747,35971,38586,37461,39100,36228,38535,36147,34490,39764,41773,40511,40270,39614,33754,38836,38291, &
+    38121,37780,37619,37300,36965,39253,36734,39733,37597,36099,41683,43572,41862,41153,36312,35772,34881,34429, &
+    34395,34009,33766,38827,38868,41316,38807,42164,40092,38627,43936,46871,43882,44316,44073,43858,43672,43485, &
+    43344,40984,42036,41791,42622,42450,27967,30689,34445,36581,34717,34951,32694,33397,31147,29661,35898,38468, &
+    37358,39014,36129,38443,36054,34396,39683,41656,40394,40158,39498,33677,38718,38164,38005,37662,37500,37181, &
+    36863,39170,36637,39641,37503,36004,41590,43448,41739,41029,36224,35677,34785,34314,34313,33923,33680,38698, &
+    38758,41229,38704,42063,39987,38519,43832,46728,43759,44195,43952,43737,43551,43364,43223,40861,41911,41676, &
+    42501,42329,42208,27897,30636,34344,36480,34626,34892,32626,33344,31088,29597,35804,38359,37251,38940,36047, &
+    38375,35990,34329,39597,41542,40278,40048,39390,33571,38608,38056,37899,37560,37400,37081,36758,39095,36552, &
+    39572,37436,35933,41508,43337,41624,40916,36126,35582,34684,34212,34207,33829,33586,38604,38658,41156,38620, &
+    41994,39917,38446,43750,46617,43644,44083,43840,43625,43439,43253,43112,40745,41807,41578,42390,42218,42097, &
+    41986,28395,30081,33171,34878,35360,35145,32809,33307,31260,29940,34741,36675,37832,36787,36156,38041,35813, &
+    34301,38480,39849,39314,38405,38029,32962,37104,36515,36378,36020,35849,35550,37494,36893,36666,39170,37150, &
+    35760,40268,41596,41107,39995,35574,35103,34163,33655,33677,33243,32975,37071,39047,38514,38422,38022,39323, &
+    37932,42343,44583,43115,42457,42213,41945,41756,41569,41424,40620,40494,39953,40694,40516,40396,40280,40130, &
+    29007,29674,38174,35856,36486,35339,32832,33154,31144,29866,39618,38430,39980,38134,36652,37985,35756,34207, &
+    44061,42817,41477,40616,39979,36492,38833,38027,37660,37183,36954,36525,39669,38371,37325,39160,37156,35714, &
+    46036,44620,43092,42122,38478,37572,36597,35969,35575,35386,35153,37818,41335,40153,39177,38603,39365,37906, &
+    47936,47410,45461,45662,45340,45059,44832,44604,44429,42346,44204,43119,43450,43193,43035,42933,41582,42450, &
+    28559,29050,38325,35442,35077,34905,32396,32720,30726,29467,39644,38050,38981,37762,36216,37531,35297,33742, &
+    43814,42818,41026,40294,39640,36208,38464,37648,37281,36790,36542,36117,38650,38010,36894,38713,36699,35244, &
+    45151,44517,42538,41483,38641,37244,36243,35589,35172,34973,34715,37340,40316,39958,38687,38115,38862,37379, &
+    47091,47156,45199,45542,45230,44959,44750,44529,44361,41774,43774,42963,43406,43159,43006,42910,41008,41568 /)
+integer,parameter :: ivdw2(2656)=(/ &
+    40980,28110,28520,37480,35105,34346,33461,31971,32326,30329,29070,38823,37928,38264,37006,35797,37141,34894, &
+    33326,43048,42217,40786,39900,39357,36331,38333,37317,36957,36460,36197,35779,37909,37257,36476,35729,36304, &
+    34834,44368,43921,42207,41133,38067,37421,36140,35491,35077,34887,34623,36956,39568,38976,38240,37684,38451, &
+    36949,46318,46559,44533,44956,44641,44366,44155,43936,43764,41302,43398,42283,42796,42547,42391,42296,40699, &
+    41083,40319,39855,27676,28078,36725,34804,33775,32411,31581,31983,29973,28705,38070,37392,37668,36263,35402, &
+    36807,34545,32962,42283,41698,40240,39341,38711,35489,37798,37000,36654,36154,35882,35472,37289,36510,36078, &
+    35355,35963,34480,43587,43390,41635,40536,37193,36529,35512,34837,34400,34191,33891,36622,38934,38235,37823, &
+    37292,38106,36589,45535,46013,43961,44423,44109,43835,43625,43407,43237,40863,42835,41675,42272,42025,41869, &
+    41774,40126,40460,39815,39340,38955,26912,27604,36037,34194,33094,31710,30862,31789,29738,28427,37378,36742, &
+    36928,35512,34614,34087,34201,32607,41527,40977,39523,38628,38002,34759,37102,36466,36106,35580,35282,34878, &
+    36547,35763,35289,35086,35593,34099,42788,42624,40873,39770,36407,35743,35178,34753,33931,33694,33339,36002, &
+    38164,37478,37028,36952,37669,36137,44698,45488,43168,43646,43338,43067,42860,42645,42478,40067,42349,40958, &
+    41543,41302,41141,41048,39410,39595,38941,38465,38089,37490,27895,25849,36484,30162,31267,32125,30043,29572, &
+    28197,27261,37701,32446,35239,34696,34261,33508,31968,30848,41496,36598,35111,34199,33809,35382,32572,32100, &
+    31917,31519,31198,31005,35071,35086,35073,34509,33120,32082,42611,38117,36988,35646,36925,36295,35383,34910, &
+    34625,34233,34007,32329,36723,36845,36876,36197,34799,33737,44341,40525,39011,38945,38635,38368,38153,37936, &
+    37758,34944,34873,39040,37110,36922,36799,36724,35622,36081,35426,34922,34498,33984,34456,27522,25524,35742, &
+    29508,30751,30158,29644,28338,27891,26933,36926,31814,34528,34186,33836,32213,31626,30507,40548,35312,34244, &
+    33409,32810,34782,31905,31494,31221,31128,30853,30384,34366,34562,34638,33211,32762,31730,41632,36825,35822, &
+    34870,36325,35740,34733,34247,33969,33764,33525,31984,35989,36299,36433,34937,34417,33365,43304,39242,37793, &
+    37623,37327,37071,36860,36650,36476,33849,33534,38216,35870,35695,35584,35508,34856,35523,34934,34464,34055, &
+    33551,33888,33525,27202,25183,34947,28731,30198,31457,29276,27826,27574,26606,36090,30581,33747,33677,33450, &
+    31651,31259,30147,39498,33857,32917,32154,31604,34174,30735,30342,30096,30136,29855,29680,33604,34037,34243, &
+    32633,31810,31351,40557,35368,34526,33699,35707,35184,34085,33595,33333,33143,33041,31094,35193,35745,36025, &
+    34338,33448,32952,42158,37802,36431,36129,35853,35610,35406,35204,35036,32679,32162,37068,34483,34323,34221, &
+    34138,33652,34576,34053,33618,33224,32711,33326,32950,32564,25315,26104,32734,32299,31090,29942,29159,28324, &
+    28350,27216,33994,34475,34354,33438,32807,32169,32677,31296,37493,38075,36846,36104,35577,32052,34803,34236, &
+    33845,33640,33365,33010,33938,33624,33440,33132,34035,32754,38701,39523,38018,37149,33673,33199,32483,32069, &
+    31793,31558,31395,34097,35410,35228,35116,34921,34781,34690,40420,41759,40078,40450,40189,39952,39770,39583, &
+    39434,37217,38228,37826,38640,38446,38314,38225,36817,37068,36555,36159,35831,35257,32133,31689,31196,33599, &
+    29852,27881,35284,33493,36958,33642,31568,30055,29558,28393,36287,35283,41511,38259,36066,34527,33480,32713, &
+    39037,38361,38579,37311,36575,35176,35693,35157,34814,34559,34445,34160,41231,38543,36816,35602,34798,34208, &
+    40542,40139,40165,39412,37698,36915,36043,35639,35416,35247,35153,35654,42862,40437,38871,37741,36985,36413, &
+    42345,43663,43257,40869,40612,40364,40170,39978,39834,39137,38825,38758,39143,38976,38864,38768,39190,41613, &
+    40566,39784,39116,38326,37122,36378,35576,35457,43127,31160,28482,40739,33599,35698,35366,32854,31039,29953, &
+    29192,41432,35320,39478,40231,37509,35604,34340,33426,43328,38288,37822,37909,36907,36864,35793,35221,34883, &
+    34649,34514,34301,39256,40596,38307,36702,35651,34884,44182,42516,39687,39186,39485,38370,37255,36744,36476, &
+    36295,36193,35659,40663,42309,40183,38680,37672,36923,45240,44834,41570,43204,42993,42804,42647,42481,42354, &
+    38626,38448,42267,41799,41670,38738,38643,38796,40575,40354,39365,38611,37847,37388,36826,36251,35492,40889, &
+    42764,31416,28325,37735,33787,34632,35923,33214,31285,30147,29366,38527,35602,38131,38349,37995,35919,34539, &
+    33540,40654,38603,37972,37358,37392,38157,36055,35438,35089,34853,34698,34508,37882,38682,38837,37055,35870, &
+    35000,41573,40005,39568,38936,39990,39433,38172,37566,37246,37033,36900,35697,39183,40262,40659,38969,37809, &
+    36949,42765,42312,41401,40815,40580,40369,40194,40017,39874,38312,38120,39454,39210,39055,38951,38866,38689, &
+    39603,39109,39122,38233,37438,37436,36981,36555,35452,39327,40658,41175,29664,28209,35547,33796,33985,33164, &
+    32364,31956,30370,29313,36425,35565,37209,37108,36639,36484,34745,33492,38755,42457,37758,37161,36693,36155, &
+    35941,35643,35292,34950,34720,34503,36936,37392,37388,37602,36078,34960,39800,43518,42802,38580,38056,37527, &
+    37019,36615,35768,35330,35038,35639,38192,38883,39092,39478,37995,36896,41165,45232,44357,44226,44031,43860, &
+    43721,43580,43466,42036,42037,38867,42895,42766,42662,42598,38408,39169,38681,38250,37855,37501,36753,35499, &
+    34872,35401,38288,39217,39538,40054,28388,27890,34329,35593,33488,32486,31615,31000,30394,29165,35267,37479, &
+    36650,36263,35658,35224,34762,33342,37738,40333,39568,38975,38521,34929,37830,37409,37062,36786,36471,36208, &
+    36337,36519,36363,36278,36110,34825,38795,41448,40736,40045,36843,36291,35741,35312,34974,34472,34034,37131, &
+    37557,37966,38005,38068,38015,36747,40222,43207,42347,42191,41990,41811,41666,41521,41401,39970,39943,39592, &
+    40800,40664,40559,40488,39882,40035,39539,39138,38798,38355,35359,34954,33962,35339,37595,38250,38408,38600, &
+    38644,27412,27489,33374,33950,33076,31910,30961,30175,30280,28929,34328,35883,36227,35616,34894,34241,33641, &
+    33120,36815,38789,38031,37413,36939,34010,36225,35797,35443,35139,34923,34642,35860,35849,35570,35257,34936, &
+    34628,37874,39916,39249,38530,35932,35355,34757,34306,33953,33646,33390,35637,37053,37266,37177,36996,36775, &
+    36558,39331,41655,40879,40681,40479,40299,40152,40006,39883,38500,38359,38249,39269,39133,39025,38948,38422, &
+    38509,37990,37570,37219,36762,34260,33866,33425,35294,37022,37497,37542,37494,37370,37216,33286,35286,45857, &
+    42143,39714,39428,38857,37714,37857,38286,48714,46571,44857,43571,44429,43286,42857,42428,53857,50714,47714, &
+    46143,46000,44429,44000,43571,43000,42857,43143,44286,44714,44286,45143,44429,45000,45429,55714,52572,49714, &
+    48572,47571,46428,45143,44857,44857,44143,45143,46286,47000,46714,46714,46286,47571,47429,58571,53857,51857, &
+    49714,51286,51143,51000,50857,50286,50428,50286,50143,50000,50000,49857,50571,49571,48286,47429,46286,45572, &
+    45286,44572,44714,44857,47571,47286,47286,48143,47429,48429,49000,57428,30429,32429,43000,39286,36857,36571, &
+    36000,34857,35000,35428,45857,43714,42000,40714,41572,40429,40000,39571,51000,47857,44857,43286,43143,41572, &
+    41143,40714,40143,40000,40286,41429,41857,41429,42285,41572,42143,42571,52857,49714,46857,45714,44714,43571, &
+    42285,42000,42000,41286,42285,43429,44143,43857,43857,43429,44714,44572,55714,51000,49000,46857,48429,48286, &
+    48143,48000,47429,47571,47429,47286,47143,47143,47000,47714,46714,45429,44572,43429,42714,42428,41715,41857, &
+    42000,44714,44429,44429,45286,44572,45572,46143,54571,51714,28428,30429,41000,37286,34857,34572,34000,32857, &
+    33000,33429,43857,41715,40000,38714,39571,38428,38000,37572,49000,45857,42857,41286,41143,39571,39143,38714, &
+    38143,38000,38286,39428,39857,39428,40286,39571,40143,40571,50857,47714,44857,43714,42714,41572,40286,40000, &
+    40000,39286,40286,41429,42143,41857,41857,41429,42714,42571,53714,49000,47000,44857,46428,46286,46143,46000, &
+    45429,45572,45429,45286,45143,45143,45000,45714,44714,43429,42571,41429,40714,40429,39714,39857,40000,42714, &
+    42428,42428,43286,42571,43571,44143,52572,49714,47714,27143,29143,39714,36000,33572,33286,32714,31571,31714, &
+    32143,42571,40429,38714,37429,38286,37143,36714,36286,47714,44572,41572,40000,39857,38286,37857,37429,36857, &
+    36714,37000,38143,38571,38143,39000,38286,38857,39286,49571,46428,43571,42428,41429,40286,39000,38714,38714, &
+    38000,39000,40143,40857,40571,40571,40143,41429,41286,52429,47714,45714,43571,45143,45000,44857,44714,44143, &
+    44286,44143,44000,43857,43857,43714,44429,43429,42143,41286,40143,39428,39143,38428,38571,38714,41429,41143, &
+    41143,42000,41286,42285,42857,51286,48429,46428,45143,26286,28286,38857,35143,32714,32429,31857,30715,30857, &
+    31285,41715,39571,37857,36571,37429,36286,35857,35428,46857,43714,40714,39143,39000,37429,37000,36571,36000, &
+    35857,36143,37286,37714,37286,38143,37429,38000,38428,48714,45572,42714,41572,40571,39428,38143,37857,37857, &
+    37143,38143,39286,40000,39714,39714,39286,40571,40429,51571,46857,44857,42714,44286,44143,44000,43857,43286, &
+    43429,43286,43143,43000,43000,42857,43571,42571,41286,40429,39286,38571,38286,37572,37714,37857,40571,40286, &
+    40286,41143,40429,41429,42000,50428,47571,45572,44286,43429,26429,28428,39000,35286,32857,32571,32000,30857, &
+    31000,31428,41857,39714,38000,36714,37572,36429,36000,35571,47000,43857,40857,39286,39143,37572,37143,36714, &
+    36143,36000,36286,37429,37857,37429,38286,37572,38143,38571,48857,45714,42857,41715,40714,39571,38286,38000, &
+    38000,37286,38286,39428,40143,39857,39857,39428,40714,40571,51714,47000,45000,42857,44429,44286,44143,44000, &
+    43429,43571,43429,43286,43143,43143,43000,43714,42714,41429,40571,39428,38714,38428,37714,37857,38000,40714, &
+    40429,40429,41286,40571,41572,42143,50571,47714,45714,44429,43571,43714,26572,28571,39143,35428,33000,32714, &
+    32143,31000,31143,31571,42000,39857,38143,36857,37714,36571,36143,35714,47143,44000,41000,39428,39286,37714, &
+    37286,36857,36286,36143,36429,37572,38000,37572,38428,37714,38286,38714,49000,45857,43000,41857,40857,39714, &
+    38428,38143,38143,37429,38428,39571,40286,40000,40000,39571,40857,40714,51857,47143,45143,43000,44572,44429, &
+    44286,44143,43571,43714,43571,43429,43286,43286,43143,43857,42857,41572,40714,39571,38857,38571,37857,38000, &
+    38143,40857,40571,40571,41429,40714,41715,42285,50714,47857,45857,44572,43714,43857,44000,26714,28714,39286, &
+    35571,33143,32857,32286,31143,31285,31714,42143,40000,38286,37000,37857,36714,36286,35857,47286,44143,41143, &
+    39571,39428,37857,37429,37000,36429,36286,36571,37714,38143,37714,38571,37857,38428,38857,49143,46000,43143, &
+    42000,41000,39857,38571,38286,38286,37572,38571,39714,40429,40143,40143,39714,41000,40857,52000,47286,45286, &
+    43143,44714,44572,44429,44286,43714,43857,43714,43571,43429,43429,43286,44000,43000,41715,40857,39714,39000, &
+    38714,38000,38143,38286,41000,40714,40714,41572,40857,41857,42428,50857,48000,46000,44714,43857,44000,44143, &
+    44286,25857,27857,38428,34714,32286,32000,31428,30286,30429,30857,41286,39143,37429,36143,37000,35857,35428, &
+    35000,46428,43286,40286,38714,38571,37000,36571,36143,35571,35428,35714,36857,37286,36857,37714,37000,37572, &
+    38000,48286,45143,42285,41143,40143,39000,37714,37429,37429,36714,37714,38857,39571,39286,39286,38857,40143, &
+    40000,51143,46428,44429,42285,43857,43714,43571,43429,42857,43000,42857,42714,42571,42571,42428,43143,42143, &
+    40857,40000,38857,38143,37857,37143,37286,37429,40143,39857,39857,40714,40000,41000,41572,50000,47143,45143, &
+    43857,43000,43143,43286,43429,42571,25857,27857,38428,34714,32286,32000,31428,30286,30429,30857,41286,39143, &
+    37429,36143,37000,35857,35428,35000,46428,43286,40286,38714,38571,37000,36571,36143,35571,35428,35714,36857, &
+    37286,36857,37714,37000,37572,38000,48286,45143,42285,41143,40143,39000,37714,37429,37429,36714,37714,38857, &
+    39571,39286,39286,38857,40143,40000,51143,46428,44429,42285,43857,43714,43571,43429,42857,43000,42857,42714, &
+    42571,42571,42428,43143,42143,40857,40000,38857,38143,37857,37143,37286,37429,40143,39857,39857,40714,40000, &
+    41000,41572,50000,47143,45143,43857,43000,43143,43286,43429,42571,42571,26143,28143,38714,35000,32571,32286, &
+    31714,30572,30715,31143,41572,39428,37714,36429,37286,36143,35714,35286,46714,43571,40571,39000,38857,37286, &
+    36857,36429,35857,35714,36000,37143,37572,37143,38000,37286,37857,38286,48572,45429,42571,41429,40429,39286, &
+    38000,37714,37714,37000,38000,39143,39857,39571,39571,39143,40429,40286,51429,46714,44714,42571,44143,44000, &
+    43857,43714,43143,43286,43143,43000,42857,42857,42714,43429,42428,41143,40286,39143,38428,38143,37429,37572, &
+    37714,40429,40143,40143,41000,40286,41286,41857,50286,47429,45429,44143,43286,43429,43571,43714,42857,42857, &
+    43143,26143,28143,38714,35000,32571,32286,31714,30572,30715,31143,41572,39428,37714,36429,37286,36143,35714, &
+    35286,46714,43571,40571,39000,38857,37286,36857,36429,35857,35714,36000,37143,37572,37143,38000,37286,37857, &
+    38286,48572,45429,42571,41429,40429,39286,38000,37714,37714,37000,38000,39143,39857,39571,39571,39143,40429, &
+    40286,51429,46714,44714,42571,44143,44000,43857,43714,43143,43286,43143,43000,42857,42857,42714,43429,42428, &
+    41143,40286,39143,38428,38143,37429,37572,37714,40429,40143,40143,41000,40286,41286,41857,50286,47429,45429, &
+    44143,43286,43429,43571,43714,42857,42857,43143,43143,25714,27714,38286,34572,32143,31857,31285,30143,30286, &
+    30715,41143,39000,37286,36000,36857,35714,35286,34857,46286,43143,40143,38571,38428,36857,36429,36000,35428, &
+    35286,35571,36714,37143,36714,37572,36857,37429,37857,48143,45000,42143,41000,40000,38857,37572,37286,37286, &
+    36571,37572,38714,39428,39143,39143,38714,40000,39857,51000,46286,44286,42143,43714,43571,43429,43286,42714, &
+    42857,42714,42571,42428,42428,42285,43000,42000,40714,39857,38714,38000,37714,37000,37143,37286,40000,39714, &
+    39714,40571,39857,40857,41429,49857,47000,45000,43714,42857,43000,43143,43286,42428,42428,42714,42714,42285, &
+    26000,28000,38571,34857,32429,32143,31571,30429,30572,31000,41429,39286,37572,36286,37143,36000,35571,35143, &
+    46571,43429,40429,38857,38714,37143,36714,36286,35714,35571,35857,37000,37429,37000,37857,37143,37714,38143, &
+    48429,45286,42428,41286,40286,39143,37857,37572,37572,36857,37857,39000,39714,39428,39428,39000,40286,40143, &
+    51286,46571,44572,42428,44000,43857,43714,43571,43000,43143,43000,42857,42714,42714,42571,43286,42285,41000, &
+    40143,39000,38286,38000,37286,37429,37572,40286,40000,40000,40857,40143,41143,41715,50143,47286,45286,44000, &
+    43143,43286,43429,43571,42714,42714,43000,43000,42571,42857,26857,28857,39428,35714,33286,33000,32429,31285, &
+    31428,31857,42285,40143,38428,37143,38000,36857,36429,36000,47429,44286,41286,39714,39571,38000,37572,37143, &
+    36571,36429,36714,37857,38286,37857,38714,38000,38571,39000,49285,46143,43286,42143,41143,40000,38714,38428, &
+    38428,37714,38714,39857,40571,40286,40286,39857,41143,41000,52143,47429,45429,43286,44857,44714,44572,44429, &
+    43857,44000,43857,43714,43571,43571,43429,44143,43143,41857,41000,39857,39143,38857,38143,38286,38428,41143, &
+    40857,40857,41715,41000,42000,42571,51000,48143,46143,44857,44000,44143,44286,44429,43571,43571,43857,43857, &
+    43429,43714,44572,27143,29143,39714,36000,33572,33286,32714,31571,31714,32143,42571,40429,38714,37429,38286, &
+    37143,36714,36286,47714,44572,41572,40000,39857,38286,37857,37429,36857,36714,37000,38143,38571,38143,39000, &
+    38286,38857,39286,49571,46428,43571,42428,41429,40286,39000,38714,38714,38000,39000,40143,40857,40571,40571, &
+    40143,41429,41286,52429,47714,45714,43571,45143,45000,44857,44714,44143,44286,44143,44000,43857,43857,43714, &
+    44429,43429,42143,41286,40143,39428,39143,38428,38571,38714,41429,41143,41143,42000,41286,42285,42857,51286, &
+    48429,46428,45143,44286,44429,44572,44714,43857,43857,44143,44143,43714,44000,44857,45143,25286,27286,37857, &
+    34143,31714,31428,30857,29714,29857,30286,40714,38571,36857,35571,36429,35286,34857,34429,45857,42714,39714, &
+    38143,38000,36429,36000,35571,35000,34857,35143,36286,36714,36286,37143,36429,37000,37429,47714,44572,41715, &
+    40571,39571,38428,37143,36857,36857,36143,37143,38286,39000,38714,38714,38286,39571,39428,50571,45857,43857, &
+    41715,43286,43143,43000,42857,42285,42428,42285,42143,42000,42000,41857,42571,41572,40286,39428,38286,37572, &
+    37286,36571,36714,36857,39571,39286,39286,40143,39428,40429,41000,49428,46571,44572,43286,42428,42571,42714, &
+    42857,42000,42000,42285,42285,41857,42143,43000,43286,41429 /)
+
+ilo=min(iZ,jZ)
+ihi=max(iZ,jZ)
+idx=ilo+ihi*(ihi-1)/2
+if (idx<=2700) then
+    eeqbc_rvdw=dble(ivdw1(idx))/10000D0
+else
+    eeqbc_rvdw=dble(ivdw2(idx-2700))/10000D0
+end if
+end function

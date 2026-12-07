@@ -1,6 +1,6 @@
 {
-  "archive_name": "Multiwfn_2026.12.3_src_Linux.zip",
-  "archive_url": "http://sobereva.com/multiwfn/misc/Multiwfn_2026.12.3_src_Linux.zip",
+  "archive_name": "Multiwfn_2026.12.7_src_Linux.zip",
+  "archive_url": "http://sobereva.com/multiwfn/misc/Multiwfn_2026.12.7_src_Linux.zip",
   "files": [
     "0123dim.f90",
     "2eint.f90",
@@ -66,6 +66,8 @@
     "otherfunc3.f90",
     "plot.f90",
     "population.f90",
+    "population_ESP.f90",
+    "population_geom.f90",
     "procgriddata.f90",
     "settings.ini",
     "spectrum.f90",
@@ -76,5 +78,5 @@
     "util.f90",
     "visweak.f90"
   ],
-  "sha256": "a3b4ea1133501a5d50cca1eb8a437ab375413f58cd778ec2e34e5e74243f0236"
+  "sha256": "b798bfd80439816b8482f485d025584941d8db9333b0d9836699aef46dd4fe99"
 }

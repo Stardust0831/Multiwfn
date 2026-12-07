@@ -18,15 +18,22 @@ integer i,j,idxtmp,iret,screenx,screeny,ipath,ipathp1,ipt,icp1,icp2,ipathtype,ip
 real*8 abslenx,absleny,abslenz,plotlenx,plotleny,plotlenz !absolute and real 3D coordinate
 real*8 plot2abs,xplotcoor,yplotcoor,absx,absy,absz,dist,textheighmod,extsiz,augplotlen
 real*8 trianglex(3),triangley(3),trianglez(3)
-real*8 arrayx(nx),arrayy(ny),arrayz(nz)
+real*8 arrayx(nx+1),arrayy(ny+1),arrayz(nz+1)
+real*8 camM(3,3),lpos(3)
+real*8,allocatable :: cubp(:,:,:)
 character ctemp*5,c80tmp*80
+logical liortho,lwx,lwy,lwz,lwrap
+integer nxp,nyp,nzp
+integer,external :: ifgridortho
 
 !Set viewpoint
-!Note that due to limitation of DISLIN, it is not possible to view molecule in all viewpoints. The YVU should be limited to between -90 and 90, else the viewpoint will suddently flip
+!DISLIN's VIEW3D has a pole singularity at exact YVU=+-90, so clamp YVU slightly inside (-90, 90) during rendering;
+!full 3D orientation (including past the poles) is preserved via VUP3D(camrotang) and rotate_view_screen
 XVUold=XVU
 YVUold=YVU
-if (YVU==90) YVU=89.999D0 !Temporarily modify YVU, otherwise when YVU equals 90 or -90, the perspective will jump suddenly
-if (YVU==-90) YVU=-89.999D0
+if (YVU>89.999D0) YVU=89.999D0
+if (YVU<-89.999D0) YVU=-89.999D0
+call view_angles_to_basis(XVU,YVU,camrotang,camM)
 
 !Determine x/y/zlow, x/y/zhigh and plotlenx/y/z, which are lower, upper positions and length of the axis
 if (ifPBC>0) then !For PBC case, make the axes large enough to show all atoms
@@ -136,7 +143,7 @@ CALL LABDIG(1,"X")
 CALL LABDIG(1,"Y")
 CALL LABDIG(1,"Z")
 if (ishowaxis==0) call NOGRAF
-CALL VIEW3D(XVU,YVU,ZVU,"ANGLE")
+CALL VIEW3D(XFOC+ZVU*camM(1,3),YFOC+ZVU*camM(2,3),ZFOC+ZVU*camM(3,3),"ABS")
 if (iorthoview==1) call vscl3d(XFAC)
 CALL erase
 
@@ -181,7 +188,7 @@ shiftz=mod(zlow,spcz)
 CALL GRAF3D(xlow,xhigh,xlow-shiftx,spcx, ylow,yhigh,ylow-shifty,spcy, zlow,zhigh,zlow-shiftz,spcz)
 if (ishowaxis==1) CALL GRID3D (2,2,'bottom')
 CALL ZBFINI(IRET) !Enable Z-buffer to determine visibility
-call litpos(1,XVU,YVU,ZVU,'ANGLE')
+call litpos(1,XFOC+ZVU*camM(1,3),YFOC+ZVU*camM(2,3),ZFOC+ZVU*camM(3,3),'ABS')
 call litmod(1,'on') !Dislin default light 1 is on, and off for others
 
 !Construct global array a_tmp, for non-PBC system it is the same as a, while for PBC case it contains real atoms and replicated boundary atoms
@@ -486,15 +493,19 @@ end if
 
 !When isosur1style==5(transparent), isosur2style must be also 5. For transparent style, TPRINI/TPRFIN conflict with Z-buffer, so here we need to recall ZBFFIN earlier
 !When one of isosur1style and isosur2style is unequal to 5, then another must not be 5. Overall, we ensure that the circumstance that only one isosurface is transparent will not occured
-if (isosur1style==5) CALL ZBFFIN
+liortho=.true.
+if (idrawisosur==1) liortho=(ifgridortho()==1.and.gridv1(1)>0D0.and.gridv2(2)>0D0.and.gridv3(3)>0D0)
+if (isosur1style==5.and.liortho) CALL ZBFFIN
 
 if (idrawisosur==1) then
-	!Set lighting parameter for showing both isosurface 1 and 2
- 	call litpos(1,XVU,YVU,ZVU,'ANGLE')
-	call litpos(2,XVU+90,YVU+90,ZVU,'ANGLE')
-	call litpos(3,XVU+90,YVU-90,ZVU,'ANGLE')
- 	call litpos(4,XVU-90,YVU+90,ZVU,'ANGLE')
- 	call litpos(5,XVU-90,YVU-90,ZVU,'ANGLE')
+	!Set lighting parameter for showing both isosurface 1 and 2 (camera-relative ABS coordinates avoid lighting flips across poles)
+ 	call litpos(1,XFOC+ZVU*camM(1,3),YFOC+ZVU*camM(2,3),ZFOC+ZVU*camM(3,3),'ABS')
+	lpos=ZVU*( 0.5D0*camM(:,1)+0.75D0*camM(:,2)+0.4330127018922193D0*camM(:,3))
+	call litpos(2,XFOC+lpos(1),YFOC+lpos(2),ZFOC+lpos(3),'ABS')
+	call litpos(3,XFOC-lpos(1),YFOC-lpos(2),ZFOC-lpos(3),'ABS')
+	lpos=ZVU*(-0.5D0*camM(:,1)+0.75D0*camM(:,2)+0.4330127018922193D0*camM(:,3))
+ 	call litpos(4,XFOC+lpos(1),YFOC+lpos(2),ZFOC+lpos(3),'ABS')
+ 	call litpos(5,XFOC-lpos(1),YFOC-lpos(2),ZFOC-lpos(3),'ABS')
 !  	call litpos(6,XVU+50,YVU,ZVU,'ANGLE')
 !  	call litpos(7,XVU,YVU+50,ZVU,'ANGLE')
 !  	call litpos(8,XVU-50,YVU,ZVU,'ANGLE')
@@ -511,15 +522,23 @@ if (idrawisosur==1) then
 	if (ienablelight5==0) call litmod(5,'off')
 
 	!Draw isosurface for cubmat
-	do ix=1,nx
-		arrayx(ix)=orgx+(ix-1)*gridv1(1)
-	end do
-	do iy=1,ny
-		arrayy(iy)=orgy+(iy-1)*gridv2(2)
-	end do
-	do iz=1,nz
-		arrayz(iz)=orgz+(iz-1)*gridv3(3)
-	end do
+	lwx=(ifPBC>=1.and.ifdoPBCx==1.and.nx>=2.and.sum(cellv1**2)>1D-12.and.sum((dble(nx)*gridv1-cellv1)**2)<1D-3*sum(gridv1**2))
+	lwy=(ifPBC>=2.and.ifdoPBCy==1.and.ny>=2.and.sum(cellv2**2)>1D-12.and.sum((dble(ny)*gridv2-cellv2)**2)<1D-3*sum(gridv2**2))
+	lwz=(ifPBC>=3.and.ifdoPBCz==1.and.nz>=2.and.sum(cellv3**2)>1D-12.and.sum((dble(nz)*gridv3-cellv3)**2)<1D-3*sum(gridv3**2))
+	lwrap=(lwx.or.lwy.or.lwz)
+	nxp=nx+merge(1,0,lwx); nyp=ny+merge(1,0,lwy); nzp=nz+merge(1,0,lwz)
+	if (liortho) then
+		do ix=1,nxp
+			arrayx(ix)=orgx+(ix-1)*gridv1(1)
+		end do
+		do iy=1,nyp
+			arrayy(iy)=orgy+(iy-1)*gridv2(2)
+		end do
+		do iz=1,nzp
+			arrayz(iz)=orgz+(iz-1)*gridv3(3)
+		end do
+	end if
+	if (lwrap) call pad_pbc_grid(cubmat,cubp,nxp,nyp,nzp,lwx,lwy,lwz)
 	if (isosur1style==5) CALL TPRVAL(opacitycub1)
 	nplottime=1
 	if (isosurshowboth==1) nplottime=2 !Show both positive and negative regions
@@ -552,14 +571,28 @@ if (idrawisosur==1) then
             if (iplottime==2) call surmsh("ON")
         end if
 		if (isosur1style==5) CALL TPRINI !Must be called individually for same and opposite survalue, else same part will completely overlay opposite part
-		call suriso(arrayx,nx,arrayy,ny,arrayz,nz,cubmat,sur_valuenow)
+		if (liortho) then
+			if (lwrap) then
+				call suriso(arrayx(1:nxp),nxp,arrayy(1:nyp),nyp,arrayz(1:nzp),nzp,cubp,sur_valuenow)
+			else
+				call suriso(arrayx(1:nx),nx,arrayy(1:ny),ny,arrayz(1:nz),nz,cubmat,sur_valuenow)
+			end if
+		else
+			if (lwrap) then
+				call suriso_nonortho(cubp,nxp,nyp,nzp,lwx,lwy,lwz,sur_valuenow,isosur1style,iplottime,xlow,xhigh,ylow,yhigh,zlow,zhigh)
+			else
+				call suriso_nonortho(cubmat,nx,ny,nz,.false.,.false.,.false.,sur_valuenow,isosur1style,iplottime,xlow,xhigh,ylow,yhigh,zlow,zhigh)
+			end if
+		end if
 		if (isosur1style==5) CALL TPRFIN
 		call surmsh("OFF") !If don't set this, then other things (atoms, bonds) will be drawn as LINES too
 	end do
+	if (allocated(cubp)) deallocate(cubp)
 	
 	!Draw isosurface for cubmattmp at the same time
 	if (isosur2style==5) CALL TPRVAL(opacitycub2)
 	if (isosursec==1.and.allocated(cubmattmp)) then
+		if (lwrap) call pad_pbc_grid(cubmattmp,cubp,nxp,nyp,nzp,lwx,lwy,lwz)
 		nplottime=1
 		if (isosurshowboth==1) nplottime=2 !Show both positive and negative region
 		do iplottime=1,nplottime
@@ -583,10 +616,23 @@ if (idrawisosur==1) then
 			if (isosur2style==3) call surmsh("POINTS") !Plotted as points rather than solid face
 			if (isosur2style==4) call surmsh("ON") !face+lines
 			if (isosur1style==5) CALL TPRINI
-			call suriso(arrayx,nx,arrayy,ny,arrayz,nz,cubmattmp,sur_valuenow)
+			if (liortho) then
+				if (lwrap) then
+					call suriso(arrayx(1:nxp),nxp,arrayy(1:nyp),nyp,arrayz(1:nzp),nzp,cubp,sur_valuenow)
+				else
+					call suriso(arrayx(1:nx),nx,arrayy(1:ny),ny,arrayz(1:nz),nz,cubmattmp,sur_valuenow)
+				end if
+			else
+				if (lwrap) then
+					call suriso_nonortho(cubp,nxp,nyp,nzp,lwx,lwy,lwz,sur_valuenow,isosur2style,iplottime,xlow,xhigh,ylow,yhigh,zlow,zhigh)
+				else
+					call suriso_nonortho(cubmattmp,nx,ny,nz,.false.,.false.,.false.,sur_valuenow,isosur2style,iplottime,xlow,xhigh,ylow,yhigh,zlow,zhigh)
+				end if
+			end if
 			if (isosur1style==5) CALL TPRFIN
 			call surmsh("OFF")
 		end do
+		if (allocated(cubp)) deallocate(cubp)
 	end if
 end if
 
@@ -654,7 +700,7 @@ if (ishowcell==1) then
 	call tube3D(vert1x,vert1y,vert1z,vert2x,vert2y,vert2z,tubethk,30,30)
 end if
 
-if (isosur1style/=5) CALL ZBFFIN !Ending of Z-buffer
+if (isosur1style/=5.or.(.not.liortho)) CALL ZBFFIN !Ending of Z-buffer
 
 !Draw label of atom name and index of atoms/CPs/paths/surface extremes/real attractors in 3D plot
 if ((ishowatmlab==1.or.ishowCPlab==1.or.ishowpathlab==1.or.ishowlocminlab==1.or.&
@@ -801,6 +847,173 @@ CALL DISFIN
 XVU=XVUold
 YVU=YVUold
 if (allocated(a_tmp)) deallocate(a_tmp,a_tmp_idx)
+end subroutine
+
+
+!!!------------- Pad periodic grid by 1 wrapped plane along open PBC axes for cell closure
+subroutine pad_pbc_grid(wmat,wpad,nxp,nyp,nzp,lwx,lwy,lwz)
+implicit real*8 (a-h,o-z)
+real*8,intent(in) :: wmat(nx,ny,nz)
+real*8,allocatable,intent(out) :: wpad(:,:,:)
+integer,intent(in) :: nxp,nyp,nzp
+logical,intent(in) :: lwx,lwy,lwz
+allocate(wpad(nxp,nyp,nzp))
+wpad(1:nx,1:ny,1:nz)=wmat(1:nx,1:ny,1:nz)
+if (lwx) wpad(nxp,1:ny,1:nz)=wpad(1,1:ny,1:nz)
+if (lwy) wpad(1:nxp,nyp,1:nz)=wpad(1:nxp,1,1:nz)
+if (lwz) wpad(1:nxp,1:nyp,nzp)=wpad(1:nxp,1:nyp,1)
+end subroutine
+
+
+!!!------------- Draw isosurface for non-orthogonal grid via ISOPTS + affine transform + VTXN3D/VTX3D
+subroutine suriso_nonortho(wmat,n1,n2,n3,lwx,lwy,lwz,wlev,istyle,iplottime,xlow,xhigh,ylow,yhigh,zlow,zhigh)
+implicit real*8 (a-h,o-z)
+integer,intent(in) :: n1,n2,n3,istyle,iplottime
+logical,intent(in) :: lwx,lwy,lwz
+real*8,intent(in) :: wmat(n1,n2,n3),wlev,xlow,xhigh,ylow,yhigh,zlow,zhigh
+real*8 Amat(3,3),Bmat(3,3),detA,u,v,w,fu,fv,fw,du,dv,dw,gu,gv,gw,wt,tmp,gn,gxn,gyn,gzn,ax,ay,az,bx,by,bz,fnx,fny,fnz
+real*8,allocatable :: uarr(:),varr(:),warr(:),xtri(:),ytri(:),ztri(:),xntri(:),yntri(:),zntri(:),ex(:),ey(:),ez(:)
+integer m,k,t,nvtx,ntri,nmax,istyle_eff,iu,iv,iw,di,dj,dk,ii,jj,kk,im,ip,jm,jp,km,kp
+
+if (n1<2.or.n2<2.or.n3<2) return
+Amat(:,1)=gridv1(:); Amat(:,2)=gridv2(:); Amat(:,3)=gridv3(:)
+call invmatsub_3x3(Amat,Bmat,detA)
+if (abs(detA)<1D-12) return
+
+allocate(uarr(n1),varr(n2),warr(n3))
+do m=1,n1; uarr(m)=xlow+(xhigh-xlow)*dble(m-1)/dble(n1-1); end do
+do m=1,n2; varr(m)=ylow+(yhigh-ylow)*dble(m-1)/dble(n2-1); end do
+do m=1,n3; warr(m)=zlow+(zhigh-zlow)*dble(m-1)/dble(n3-1); end do
+
+nmax=int(min(max(120000_8,int(n1,8)*int(n2,8)*int(n3,8)/4_8),49999998_8))
+nmax=nmax-mod(nmax,3)
+do
+	allocate(xtri(nmax),ytri(nmax),ztri(nmax))
+	call isopts(uarr,n1,varr,n2,warr,n3,wmat,wlev,xtri,ytri,ztri,nmax,nvtx)
+	if (nvtx<nmax-2.or.nmax>=49999998) exit
+	deallocate(xtri,ytri,ztri)
+	nmax=min(nmax*2,49999998)
+end do
+deallocate(uarr,varr,warr)
+nvtx=nvtx-mod(nvtx,3)
+if (nvtx<=0) then
+	deallocate(xtri,ytri,ztri)
+	return
+end if
+ntri=nvtx/3
+
+istyle_eff=abs(istyle)
+if (istyle<0.and.iplottime==1) istyle_eff=1
+if (istyle_eff==1.or.istyle_eff==4.or.istyle_eff==5) allocate(xntri(nvtx),yntri(nvtx),zntri(nvtx))
+
+do m=1,nvtx
+	u=(xtri(m)-xlow)/(xhigh-xlow)*dble(n1-1)
+	v=(ytri(m)-ylow)/(yhigh-ylow)*dble(n2-1)
+	w=(ztri(m)-zlow)/(zhigh-zlow)*dble(n3-1)
+	if (istyle_eff==1.or.istyle_eff==4.or.istyle_eff==5) then
+		iu=min(max(int(u)+1,1),n1-1); fu=min(max(u-dble(iu-1),0D0),1D0)
+		iv=min(max(int(v)+1,1),n2-1); fv=min(max(v-dble(iv-1),0D0),1D0)
+		iw=min(max(int(w)+1,1),n3-1); fw=min(max(w-dble(iw-1),0D0),1D0)
+		gu=0D0; gv=0D0; gw=0D0
+		do dk=0,1
+			kk=iw+dk; wt=merge(fw,1D0-fw,dk==1); if (wt==0D0) cycle
+			do dj=0,1
+				jj=iv+dj; tmp=wt*merge(fv,1D0-fv,dj==1); if (tmp==0D0) cycle
+				do di=0,1
+					ii=iu+di; gn=tmp*merge(fu,1D0-fu,di==1); if (gn==0D0) cycle
+					if (lwx) then
+						im=merge(n1-1,ii-1,ii==1); ip=merge(2,ii+1,ii==n1); du=2D0
+					else
+						im=max(ii-1,1); ip=min(ii+1,n1); du=dble(ip-im)
+					end if
+					if (lwy) then
+						jm=merge(n2-1,jj-1,jj==1); jp=merge(2,jj+1,jj==n2); dv=2D0
+					else
+						jm=max(jj-1,1); jp=min(jj+1,n2); dv=dble(jp-jm)
+					end if
+					if (lwz) then
+						km=merge(n3-1,kk-1,kk==1); kp=merge(2,kk+1,kk==n3); dw=2D0
+					else
+						km=max(kk-1,1); kp=min(kk+1,n3); dw=dble(kp-km)
+					end if
+					gu=gu+gn*(wmat(ip,jj,kk)-wmat(im,jj,kk))/du
+					gv=gv+gn*(wmat(ii,jp,kk)-wmat(ii,jm,kk))/dv
+					gw=gw+gn*(wmat(ii,jj,kp)-wmat(ii,jj,km))/dw
+				end do
+			end do
+		end do
+		gxn=Bmat(1,1)*gu+Bmat(2,1)*gv+Bmat(3,1)*gw
+		gyn=Bmat(1,2)*gu+Bmat(2,2)*gv+Bmat(3,2)*gw
+		gzn=Bmat(1,3)*gu+Bmat(2,3)*gv+Bmat(3,3)*gw
+		gn=dsqrt(gxn*gxn+gyn*gyn+gzn*gzn)
+		if (gn>1D-14) then
+			xntri(m)=gxn/gn; yntri(m)=gyn/gn; zntri(m)=gzn/gn
+		else
+			xntri(m)=0D0; yntri(m)=0D0; zntri(m)=0D0
+		end if
+	end if
+	xtri(m)=orgx+u*gridv1(1)+v*gridv2(1)+w*gridv3(1)
+	ytri(m)=orgy+u*gridv1(2)+v*gridv2(2)+w*gridv3(2)
+	ztri(m)=orgz+u*gridv1(3)+v*gridv2(3)+w*gridv3(3)
+end do
+
+if (istyle_eff==1.or.istyle_eff==4.or.istyle_eff==5) then
+	if (wlev>=0D0) then
+		xntri=-xntri; yntri=-yntri; zntri=-zntri
+	end if
+	do t=1,ntri
+		k=3*(t-1)+1
+		ax=xtri(k+1)-xtri(k); ay=ytri(k+1)-ytri(k); az=ztri(k+1)-ztri(k)
+		bx=xtri(k+2)-xtri(k); by=ytri(k+2)-ytri(k); bz=ztri(k+2)-ztri(k)
+		fnx=ay*bz-az*by; fny=az*bx-ax*bz; fnz=ax*by-ay*bx
+		gn=dsqrt(fnx*fnx+fny*fny+fnz*fnz)
+		if (gn>1D-14) then
+			fnx=fnx/gn; fny=fny/gn; fnz=fnz/gn
+		end if
+		if ((xntri(k)+xntri(k+1)+xntri(k+2))*fnx+(yntri(k)+yntri(k+1)+yntri(k+2))*fny+(zntri(k)+zntri(k+1)+zntri(k+2))*fnz<0D0) then
+			tmp=xtri(k+1); xtri(k+1)=xtri(k+2); xtri(k+2)=tmp
+			tmp=ytri(k+1); ytri(k+1)=ytri(k+2); ytri(k+2)=tmp
+			tmp=ztri(k+1); ztri(k+1)=ztri(k+2); ztri(k+2)=tmp
+			tmp=xntri(k+1); xntri(k+1)=xntri(k+2); xntri(k+2)=tmp
+			tmp=yntri(k+1); yntri(k+1)=yntri(k+2); yntri(k+2)=tmp
+			tmp=zntri(k+1); zntri(k+1)=zntri(k+2); zntri(k+2)=tmp
+			fnx=-fnx; fny=-fny; fnz=-fnz
+		end if
+		do m=k,k+2
+			if (xntri(m)*xntri(m)+yntri(m)*yntri(m)+zntri(m)*zntri(m)<0.5D0) then
+				xntri(m)=fnx; yntri(m)=fny; zntri(m)=fnz
+			end if
+		end do
+	end do
+	call vtxn3d(xtri(1:nvtx),ytri(1:nvtx),ztri(1:nvtx),xntri,yntri,zntri,nvtx,'TRIANG')
+	if (istyle_eff/=5) then
+		do t=1,ntri
+			k=3*(t-1)+1
+			tmp=xtri(k+1); xtri(k+1)=xtri(k+2); xtri(k+2)=tmp
+			tmp=ytri(k+1); ytri(k+1)=ytri(k+2); ytri(k+2)=tmp
+			tmp=ztri(k+1); ztri(k+1)=ztri(k+2); ztri(k+2)=tmp
+			tmp=xntri(k+1); xntri(k+1)=-xntri(k+2); xntri(k+2)=-tmp; xntri(k)=-xntri(k)
+			tmp=yntri(k+1); yntri(k+1)=-yntri(k+2); yntri(k+2)=-tmp; yntri(k)=-yntri(k)
+			tmp=zntri(k+1); zntri(k+1)=-zntri(k+2); zntri(k+2)=-tmp; zntri(k)=-zntri(k)
+		end do
+		call vtxn3d(xtri(1:nvtx),ytri(1:nvtx),ztri(1:nvtx),xntri,yntri,zntri,nvtx,'TRIANG')
+	end if
+	deallocate(xntri,yntri,zntri)
+else if (istyle_eff==2) then
+	allocate(ex(6*ntri),ey(6*ntri),ez(6*ntri))
+	do t=1,ntri
+		k=3*(t-1)+1; m=6*(t-1)+1
+		ex(m)=xtri(k); ex(m+1)=xtri(k+1); ex(m+2)=xtri(k+1); ex(m+3)=xtri(k+2); ex(m+4)=xtri(k+2); ex(m+5)=xtri(k)
+		ey(m)=ytri(k); ey(m+1)=ytri(k+1); ey(m+2)=ytri(k+1); ey(m+3)=ytri(k+2); ey(m+4)=ytri(k+2); ey(m+5)=ytri(k)
+		ez(m)=ztri(k); ez(m+1)=ztri(k+1); ez(m+2)=ztri(k+1); ez(m+3)=ztri(k+2); ez(m+4)=ztri(k+2); ez(m+5)=ztri(k)
+	end do
+	call vtx3d(ex,ey,ez,6*ntri,'LINES')
+	deallocate(ex,ey,ez)
+else if (istyle_eff==3) then
+	call vtx3d(xtri(1:nvtx),ytri(1:nvtx),ztri(1:nvtx),nvtx,'POINTS')
+end if
+
+deallocate(xtri,ytri,ztri)
 end subroutine
 
 
@@ -1154,7 +1367,9 @@ else if (isavepic==1) then
 end if
 call DISINI
 call ERRMOD("ALL","OFF") !If don't set this, when atom label in contour map is out of page range, DISLIN annoys users
-CALL VIEW3D(XVU,YVU,ZVU,"ANGLE")
+YVUeff=max(-89.999D0,min(89.999D0,YVU))
+if (idrawtype==3.or.idrawtype==4.or.idrawtype==5) CALL VUP3D(camrotang)
+CALL VIEW3D(XVU,YVUeff,ZVU,"ANGLE")
 CALL erase
 if (isavepic==0.or.graphformat=="pdf ") then
 	CALL HWFONT
@@ -1904,7 +2119,7 @@ else if (idrawtype==3.or.idrawtype==4.or.idrawtype==5) then
 		end if
 		call litmod(1,'on')
 		call litmod(3,'on')
-		call litpos(1,XVU,YVU,ZVU,'ANGLE')
+		call litpos(1,XVU,YVUeff,ZVU,'ANGLE')
 		call surmsh(drawsurmesh) !Draw grids on shaded surface
 		CALL SHDMOD('SMOOTH','SURFACE')
 		call zscale(surcolorzmin,surcolorzmax) !For shaded relief map, set different color to shad defined by user
@@ -1921,6 +2136,66 @@ disshowCP=disshowCP/scll
 disshowpath=disshowpath/scll
 if (ilenunit2D==2) call convgridlenunit(2)
 end subroutine
+
+
+!!!------------- Build right-handed DISLIN camera basis M = [right, up, view] from (XVU, YVU, camrotang) in degrees
+subroutine view_angles_to_basis(a_xvu,a_yvu,a_vup,M)
+implicit none
+real*8,intent(in) :: a_xvu,a_yvu,a_vup
+real*8,intent(out) :: M(3,3)
+real*8,parameter :: deg2rad=3.14159265358979323846D0/180D0
+real*8 :: phi,theta,psi,cph,sph,cth,sth,cps,sps,r0(3),u0(3),v(3)
+phi=a_xvu*deg2rad
+theta=a_yvu*deg2rad
+psi=a_vup*deg2rad
+cph=cos(phi); sph=sin(phi)
+cth=cos(theta); sth=sin(theta)
+cps=cos(psi); sps=sin(psi)
+v=(/ cth*sph, cth*cph, sth /)
+r0=(/ -cph, sph, 0D0 /)
+u0=(/ -sth*sph, -sth*cph, cth /)
+M(:,1)=cps*r0-sps*u0
+M(:,2)=sps*r0+cps*u0
+M(:,3)=v
+end subroutine view_angles_to_basis
+
+
+!!!------------- Apply unconstrained screen-space trackball rotation (dx, dy, dz in degrees) to (XVU, YVU, camrotang)
+subroutine rotate_view_screen(a_xvu,a_yvu,a_vup,dx_deg,dy_deg,dz_deg)
+implicit none
+real*8,intent(inout) :: a_xvu,a_yvu,a_vup
+real*8,intent(in) :: dx_deg,dy_deg,dz_deg
+real*8,parameter :: pi=3.14159265358979323846D0
+real*8,parameter :: deg2rad=pi/180D0,rad2deg=180D0/pi
+real*8 :: M(3,3),Rloc(3,3),r0(3)
+real*8 :: wx,wy,wz,ang,kx,ky,kz,c,s,omc,vx,vy,vz,h,phi,theta,psi
+call view_angles_to_basis(a_xvu,a_yvu,a_vup,M)
+wx=-dy_deg*deg2rad
+wy=-dx_deg*deg2rad
+wz=-dz_deg*deg2rad
+ang=sqrt(wx*wx+wy*wy+wz*wz)
+if (ang>1D-15) then
+    kx=wx/ang; ky=wy/ang; kz=wz/ang
+    c=cos(ang); s=sin(ang); omc=1D0-c
+    Rloc(1,1)=c+kx*kx*omc;    Rloc(1,2)=kx*ky*omc-kz*s; Rloc(1,3)=kx*kz*omc+ky*s
+    Rloc(2,1)=ky*kx*omc+kz*s; Rloc(2,2)=c+ky*ky*omc;    Rloc(2,3)=ky*kz*omc-kx*s
+    Rloc(3,1)=kz*kx*omc-ky*s; Rloc(3,2)=kz*ky*omc+kx*s; Rloc(3,3)=c+kz*kz*omc
+    M=matmul(M,Rloc)
+end if
+vx=M(1,3); vy=M(2,3); vz=max(-1D0,min(1D0,M(3,3)))
+theta=asin(vz)
+h=sqrt(vx*vx+vy*vy)
+if (h>1D-12) then
+    phi=atan2(vx,vy)
+    a_xvu=phi*rad2deg
+else
+    phi=a_xvu*deg2rad
+end if
+r0=(/ -cos(phi), sin(phi), 0D0 /)
+psi=atan2(dot_product(M(:,2),r0),dot_product(M(:,1),r0))
+a_yvu=theta*rad2deg
+a_vup=psi*rad2deg
+end subroutine rotate_view_screen
 
 
 end module

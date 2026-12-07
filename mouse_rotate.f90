@@ -23,7 +23,7 @@
 				type(T_MSG) :: current_msg 
                 INTEGER :: wParam
 				integer(WORD) :: currentX, currentY, delx, dely
-				real*8 :: yvutemp,ZVUtmp
+				real*8 :: ZVUtmp
 				integer(HANDLE) :: active_window
 				integer(BOOL) :: dummy1
 				integer(HANDLE) :: dummy2
@@ -73,9 +73,7 @@
 										ORIGIN_3D_X= ORIGIN_3D_X + delx * 2
 										ORIGIN_3D_Y= ORIGIN_3D_Y + dely * 2
                                     else !Rotate
-										XVU = XVU + delx * 0.3
-										yvutemp = YVU + dely * 0.3
-										if (yvutemp >= -90D0 .and. yvutemp < 90D0) YVU = yvutemp
+										call rotate_view_screen(XVU,YVU,camrotang,dble(delx)*0.3D0,dble(dely)*0.3D0,0D0)
                                     end if
 									if (GUI_mode/=2) then
 										call drawmol
@@ -182,7 +180,6 @@
 				integer, intent(in) :: id
 				type(MSG) :: current_msg 
 				integer :: currentX, currentY, delx, dely
-				real*8 :: yvutemp
 				integer(c_intptr_t) :: active_window
 				logical(c_bool) :: dummy1
 				integer(c_intptr_t) :: dummy2
@@ -214,9 +211,7 @@
 									startY = currentY
 
 									!Plot actions
-									XVU = XVU + delx * 0.3
-									yvutemp = YVU + dely * 0.3
-									if (yvutemp >= -90D0 .and. yvutemp < 90D0) YVU = yvutemp
+									call rotate_view_screen(XVU,YVU,camrotang,dble(delx)*0.3D0,dble(dely)*0.3D0,0D0)
 									if (GUI_mode/=2) then
 										call drawmol
 									else if (GUI_mode==2) then
@@ -342,6 +337,7 @@
     
 		subroutine mouse_rotate(id)
 			use defvar
+			use plot, only: rotate_view_screen
 			integer, intent(in) :: id
 			type(c_ptr) :: display
 			integer(c_long) :: hwnd, cursor
@@ -352,7 +348,7 @@
 			logical :: isDragging = .false.
 			logical :: isCtrlPressed = .false.
 			logical :: isShiftPressed = .false.
-			real*8 :: yvutemp, ZVUtmp
+			real*8 :: ZVUtmp
 			integer(c_long) :: keycode = 0
 			integer(c_int) :: status
 			logical(c_bool) :: owner_events = .true.
@@ -446,9 +442,7 @@
 								ORIGIN_3D_X= ORIGIN_3D_X + delx * 2D0
 								ORIGIN_3D_Y= ORIGIN_3D_Y + dely * 2D0
 							else !Rotate
-								XVU = XVU + delx * 0.3D0
-								yvutemp = YVU + dely * 0.3D0
-								if (yvutemp >= -90D0 .and. yvutemp < 90D0) YVU = yvutemp
+								call rotate_view_screen(XVU,YVU,camrotang,dble(delx)*0.3D0,dble(dely)*0.3D0,0D0)
 							end if
 
 							! plot 

@@ -2375,9 +2375,9 @@ do while(.true.)
 			do j=1,ny
                 cubyj=cuby(j)
 				do i=1,nx
-					tmpval=Cele(i,j,k)
+					tmpval=elegrid(i,j,k)
                     cubxi=cubx(i)
-					if (Cele(i,j,k)<1D-6) cycle !Typically leads to error at 0.001 magnitude
+					if (elegrid(i,j,k)<1D-6) cycle !Typically leads to error at 0.001 magnitude
 					!$OMP parallel shared(coulene) private(ii,jj,kk,distx2,disty2,distz2,dist,coulenetmp) num_threads(nthreads)
 					coulenetmp=0
 					!$OMP do schedule(DYNAMIC)
@@ -2389,7 +2389,7 @@ do while(.true.)
 								if (i==ii.and.j==jj.and.k==kk) cycle
 								distx2=(cubxi-cubx(ii))**2
 								dist=dsqrt(distx2+disty2+distz2)
-								coulenetmp=coulenetmp+tmpval*Chole(ii,jj,kk)/dist
+								coulenetmp=coulenetmp+tmpval*holegrid(ii,jj,kk)/dist
 							end do
 						end do
 					end do
