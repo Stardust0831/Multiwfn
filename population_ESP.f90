@@ -1,6 +1,6 @@
 !!!-------- Summary of routines for electrostatic potential (ESP) fitting atomic charges
 !RESP !Calculate RESP charges, including interface and helper routines (RESPiter, showeqvcons, genPGeqvcons)
-!fitESP !Calculate MK, CHELPG and TrEsp charges, including interface and helper routines (setMKpt, setCHELPGpt, pointcloseatom, setESPfitvdwr, loadgauESP_num, loadgauESP, fitESP_calcESP, unitspherept, outallchg)
+!fitESP !Calculate MK, CHELPG, HLY and TrEsp charges, including interface and helper routines (setMKpt, setCHELPGpt, setHLYgrid, setHLYpt, build_ESP_linmat, pointcloseatom, setESPfitvdwr, loadgauESP_num, loadgauESP, fitESP_calcESP, unitspherept, outallchg)
 !REPEAT !Calculate REPEAT charges for periodic systems, including interface and helper routines
 
 
@@ -40,11 +40,19 @@ real*8 :: espfitvdwr(nelesupp),sclvdwlayer(100)=(/1.4D0,1.6D0,1.8D0,2D0,(0D0,i=5
 real*8 :: fitspc=0.566917796573677D0 !0.3/b2a, spacing between grid for CHELPG
 real*8 :: extdis=5.29123276802099D0 !2.8/b2a, extend 2.8 Angstrom to each side for CHELPG
 real*8 :: MKptdens=1.68017136515525D0 !6D0*b2a**2, 6.0 points per Angstrom^2 of MK type. Multiply by b2a**2 to convert to Bohr**2
+!HLY grid and weighting parameters (default: (75,302) Becke grid, built-in H-Lr densities)
+integer :: nHLYrad=75,nHLYsph=302,iHLYatmdens=1
+real*8 :: HLYsigma=0.8D0,HLYlnrhoref=-9D0,HLYwcut=1D-6
+integer :: HLYatmlist(ncenter)
+integer :: iusewei,nweipt
 !Arrays used in ESP fitting
 integer :: maxESPpt !The maximum of number of fitting points among all conformers (used to allocate ESPpt and ESPptval)
 integer,allocatable :: nESPpt(:) !The actual number of fitting points of each conformer
 real*8,allocatable :: ESPptval(:,:) !ESP values, conformer index
 real*8,allocatable :: ESPpt(:,:,:) !x/y/z, fitting point index, conformer index
+real*8,allocatable :: ESPptwei(:,:) !Quadrature weights for HLY fitting points (1,nconf dummy when MK/CHELPG)
+real*8,allocatable :: pts_hly(:,:),wei_hly(:) !Temporary single-conformer HLY buffers
+real*8,allocatable :: ESPpt_tmp(:,:,:),ESPptval_tmp(:,:),ESPptwei_tmp(:,:) !Used only if resizing multi-conformer arrays
 real*8,allocatable :: fitcenvdwr(:) !vdW radius of each fitting center
 integer :: MKatmlist(ncenter) !Record index of atoms used to construct MK fitting points
 integer :: CHELPGatmlist(ncenter) !Record index of atoms used to construct CHELPG fitting points
@@ -60,6 +68,16 @@ real*8 bondedmat(ncenter,ncenter) !1/0 means the two atoms are bonded / not bond
 integer H_list(5) !Temporarily record index
 integer nCHlist,CHlist(ncenter) !Record index of sp3 carbons, methyl carbons, and hydrogens attached to them, they are atoms to be fitted in RESP stage 2. nCHlist is actual length
 integer neqvlist_H,eqvlistlen_H(ncenter),eqvlist_H(10,ncenter) !Constraint hydrogens in -CH3, =CH2, -CH2- to be equivalent
+
+interface
+    subroutine setHLYpt(nfitcen,fitcen,nHLYrad,nHLYsph,HLYsigma,HLYlnrhoref,HLYwcut,iHLYatmdens,&
+        nHLYatoms,HLYatmlist,nESPpt,ESPpt,ESPptwei)
+        integer,intent(in) :: nfitcen,nHLYrad,nHLYsph,iHLYatmdens,nHLYatoms,HLYatmlist(nHLYatoms)
+        real*8,intent(in) :: fitcen(3,nfitcen),HLYsigma,HLYlnrhoref,HLYwcut
+        integer,intent(out) :: nESPpt
+        real*8,allocatable,intent(out) :: ESPpt(:,:),ESPptwei(:)
+    end subroutine
+end interface
 
 if (.not.allocated(b).and.ifiletype/=4) then
     write(*,"(a)") " Error: Your input file does not contain wavefunction information at all, &
@@ -95,6 +113,7 @@ do while(.true.) !Interface loop
 	if (iloadgau==0) then
 		if (igridtype==1) write(*,*) "3 Set method and parameters for distributing fitting points, current: MK"
 		if (igridtype==2) write(*,*) "3 Set method and parameters for distributing fitting points, current: CHELPG"
+		if (igridtype==3) write(*,*) "3 Set method and parameters for distributing fitting points, current: HLY"
 	end if
 	write(*,*) "4 Set hyperbolic penalty and various other running parameters"
 	if (ieqvcons==0) write(*,*) "5 Set equivalence constraint in fitting, current: No constraint"
@@ -113,9 +132,11 @@ do while(.true.) !Interface loop
     else
         write(*,"(a,i6,a)") " 9 Load additional fitting centers, current:",naddcen," additional centers"
     end if
-	if (iradiisel==1) write(*,*) "10 Choose the atomic radii used in fitting, current: Automatic"
-	if (iradiisel==2) write(*,*) "10 Choose the atomic radii used in fitting, current: Scaled UFF"
-	if (iradiisel==3) write(*,*) "10 Choose the atomic radii used in fitting, current: Customized"
+	if (igridtype/=3) then
+		if (iradiisel==1) write(*,*) "10 Choose the atomic radii used in fitting, current: Automatic"
+		if (iradiisel==2) write(*,*) "10 Choose the atomic radii used in fitting, current: Scaled UFF"
+		if (iradiisel==3) write(*,*) "10 Choose the atomic radii used in fitting, current: Customized"
+	end if
 	if (iESPtype==1) write(*,*) "11 Choose ESP type, current: Nuclear + Electronic"
 	if (iESPtype==2) write(*,*) "11 Choose ESP type, current: Electronic"
 	if (iESPtype==3) write(*,*) "11 Choose ESP type, current: Transition electronic"
@@ -163,11 +184,12 @@ do while(.true.) !Interface loop
 		write(*,*) "Use which kind of fitting points?"
 		write(*,*) "1 MK grid"
 		write(*,*) "2 CHELPG grid"
+		write(*,*) "3 Hu-Lu-Yang (HLY) grid"
 		read(*,*) igridtype
 		if (igridtype==1) then
 			do while(.true.)
 				write(*,*)
-				write(*,*) "0 Finished!"
+				write(*,*) "0 Return"
 				write(*,"(' 1 Set number of points per Angstrom^2, current:',f10.3)") MKptdens/b2a**2 !Temporary convert to Angstrom**2 for convention
 				write(*,"(' 2 Set number of layers per atom, current:',i4)") nMKlayer
 				write(*,"(' 3 Set the value times van der Waals radius in each layer')")
@@ -196,7 +218,7 @@ do while(.true.) !Interface loop
 		else if (igridtype==2) then
 			do while(.true.)
 				write(*,*)
-				write(*,*) "0 Finished!"
+				write(*,*) "0 Return"
 				write(*,"(' 1 Set grid spacing, current:',f7.3,' Bohr (',f7.3,' Angstrom)')") fitspc,fitspc*b2a
 				write(*,"(' 2 Set box extension, current:',f7.3,' Bohr (',f7.3,' Angstrom)')") extdis,extdis*b2a
 				read(*,*) isel2
@@ -208,6 +230,29 @@ do while(.true.) !Interface loop
 				else if (isel2==2) then
 					write(*,*) "Input a value in Bohr, e.g. 6.5"
 					read(*,*) extdis
+				end if
+			end do
+		else if (igridtype==3) then
+			do while(.true.)
+				write(*,*)
+				write(*,*) "0 Done"
+				write(*,"(' 1 Set number of integration points, current: (',i0,',',i0,')')") nHLYrad,nHLYsph
+				if (iHLYatmdens==1) then
+					write(*,"(a)") " 2 Choose atomic density source, current: Multiwfn built-in (H-Lr)"
+				else
+					write(*,"(a)") " 2 Choose atomic density source, current: HLY paper Table 1 (H,C,N,O,P,S)"
+				end if
+				read(*,*) isel2
+				if (isel2==0) then
+					exit
+				else if (isel2==1) then
+					call setHLYgrid(nHLYrad,nHLYsph)
+				else if (isel2==2) then
+					write(*,*) "Choose atomic electron density source for HLY weighting function W(r):"
+					write(*,"(a)") " 1 Multiwfn built-in spherically averaged atomic densities (H-Lr, recommended, analogous to Gaussian HLYGAt)"
+					write(*,"(a)") " 2 Multi-exponential fits in Table 1 of HLY 2007 paper (H, C, N, O, P, S; falls back to built-in for other elements)"
+					read(*,*) itmp
+					if (itmp==1.or.itmp==2) iHLYatmdens=itmp
 				end if
 			end do
 		end if
@@ -381,23 +426,27 @@ allocate(eqvlist(500,nfitcen)) !The size is sufficiently large
 
 !Generate fitting centers, fitting points and calculate ESP value using internal code
 if (iloadgau==0) then
-	!Set and check sanity of vdW radii used in fitting
-	espfitvdwr=-1
-	if (iradiisel==1) then !Radii defined in MK or CHELPG 
-		call setESPfitvdwr(igridtype,espfitvdwr)
-	else if (iradiisel==2) then !Scaled UFF radii
-		call setESPfitvdwr(0,espfitvdwr)
-	else if (iradiisel==3) then !Customized radii
-		call setESPfitvdwr(-1,espfitvdwr)
+	!Set and check sanity of vdW radii used in fitting (not needed for HLY)
+	if (igridtype/=3) then
+		espfitvdwr=-1
+		if (iradiisel==1) then !Radii defined in MK or CHELPG 
+			call setESPfitvdwr(igridtype,espfitvdwr)
+		else if (iradiisel==2) then !Scaled UFF radii
+			call setESPfitvdwr(0,espfitvdwr)
+		else if (iradiisel==3) then !Customized radii
+			call setESPfitvdwr(-1,espfitvdwr)
+		end if
+	    !Set vdW radius for each fitting center
+		do iatm=1,ncenter
+			fitcenvdwr(iatm)=espfitvdwr(a(iatm)%index)
+		end do
+	    if (naddcen>0) then
+	        fitcenvdwr(ncenter+1:nfitcen)=0
+	        write(*,*) "Note: Radii of all additional fitting centers are set to zero"
+	    end if
+	else
+		fitcenvdwr=0D0
 	end if
-    !Set vdW radius for each fitting center
-	do iatm=1,ncenter
-		fitcenvdwr(iatm)=espfitvdwr(a(iatm)%index)
-	end do
-    if (naddcen>0) then
-        fitcenvdwr(ncenter+1:nfitcen)=0
-        write(*,*) "Note: Radii of all additional fitting centers are set to zero"
-    end if
 	
 	!Cycle conformers. nconf may be 1
 	do iconf=1,nconf
@@ -439,7 +488,8 @@ if (iloadgau==0) then
 			call setMKpt(1,nfitcen,fitcen(:,:,iconf),fitcenvdwr,nptthis,tmpmat,sclvdwlayer,MKptdens,nMKlayer,nMKatoms,MKatmlist) !The returned number of points is upper limit
 			if (iconf==1) then !At the first conformer, allocate large enough size for ESPptval and ESPpt
 				maxESPpt=nptthis*2
-				allocate(ESPptval(maxESPpt,nconf),ESPpt(3,maxESPpt,nconf))
+				allocate(ESPptval(maxESPpt,nconf),ESPpt(3,maxESPpt,nconf),ESPptwei(1,nconf))
+				ESPptwei=1D0
 			end if
 			call setMKpt(2,nfitcen,fitcen(:,:,iconf),fitcenvdwr,nptthis,ESPpt(:,:,iconf),sclvdwlayer,MKptdens,nMKlayer,nMKatoms,MKatmlist)
 		else if (igridtype==2) then !CHELPG
@@ -448,9 +498,40 @@ if (iloadgau==0) then
 			call setCHELPGpt(1,nfitcen,fitcen(:,:,iconf),fitcenvdwr,nptthis,tmpmat,extdis,fitspc,nCHELPGatoms,CHELPGatmlist) !Return actual number of points
 			if (iconf==1) then !At the first conformer, allocate large enough size for ESPptval and ESPpt
 				maxESPpt=nptthis*2
-				allocate(ESPptval(maxESPpt,nconf),ESPpt(3,maxESPpt,nconf))
+				allocate(ESPptval(maxESPpt,nconf),ESPpt(3,maxESPpt,nconf),ESPptwei(1,nconf))
+				ESPptwei=1D0
 			end if
 			call setCHELPGpt(2,nfitcen,fitcen(:,:,iconf),fitcenvdwr,nptthis,ESPpt(:,:,iconf),extdis,fitspc,nCHELPGatoms,CHELPGatmlist)
+		else if (igridtype==3) then !HLY
+			forall(i=1:ncenter) HLYatmlist(i)=i
+			call setHLYpt(nfitcen,fitcen(:,:,iconf),nHLYrad,nHLYsph,HLYsigma,HLYlnrhoref,HLYwcut,iHLYatmdens,&
+				ncenter,HLYatmlist,nptthis,pts_hly,wei_hly)
+			if (nptthis<=0) then
+				write(*,*) "Error: No HLY fitting points survived screening! Try reducing weight cutoff."
+				deallocate(pts_hly,wei_hly,fitcen,fitcenvdwr,nESPpt,atmchg,atmchg_stage1,eqvlistlen,eqvlist)
+				if (allocated(ESPpt)) deallocate(ESPpt,ESPptval,ESPptwei)
+				cycle maincyc
+			end if
+			if (iconf==1) then
+				if (nconf==1) then
+					maxESPpt=nptthis
+				else
+					maxESPpt=nptthis*2
+				end if
+				allocate(ESPptval(maxESPpt,nconf),ESPpt(3,maxESPpt,nconf),ESPptwei(maxESPpt,nconf))
+			else if (nptthis>maxESPpt) then
+				allocate(ESPpt_tmp(3,nptthis,nconf),ESPptval_tmp(nptthis,nconf),ESPptwei_tmp(nptthis,nconf))
+				ESPpt_tmp(:,1:maxESPpt,1:iconf-1)=ESPpt(:,1:maxESPpt,1:iconf-1)
+				ESPptval_tmp(1:maxESPpt,1:iconf-1)=ESPptval(1:maxESPpt,1:iconf-1)
+				ESPptwei_tmp(1:maxESPpt,1:iconf-1)=ESPptwei(1:maxESPpt,1:iconf-1)
+				call move_alloc(ESPpt_tmp,ESPpt)
+				call move_alloc(ESPptval_tmp,ESPptval)
+				call move_alloc(ESPptwei_tmp,ESPptwei)
+				maxESPpt=nptthis
+			end if
+			ESPpt(:,1:nptthis,iconf)=pts_hly(:,1:nptthis)
+			ESPptwei(1:nptthis,iconf)=wei_hly(1:nptthis)
+			deallocate(pts_hly,wei_hly)
 		end if
 		nESPpt(iconf)=nptthis
 
@@ -485,7 +566,8 @@ else
 		call loadgauESP_num(gauoutfilepath,nfitcen,nptthis) !Get number of points
 		nESPpt(iconf)=nptthis
 		maxESPpt=nptthis
-		allocate(ESPptval(nptthis,iconf),ESPpt(3,nptthis,iconf))
+		allocate(ESPptval(nptthis,iconf),ESPpt(3,nptthis,iconf),ESPptwei(1,iconf))
+		ESPptwei=1D0
 		call loadgauESP(gauoutfilepath,nfitcen,fitcen(:,:,iconf),nptthis,ESPpt(:,:,iconf),ESPptval(:,iconf))
 	else
 		do iconf=1,nconf
@@ -493,7 +575,8 @@ else
 			call loadgauESP_num(conffilepath(iconf),nfitcen,nptthis) !Get number of points
 			if (iconf==1) then !At the first conformer, allocate large enough size for ESPptval and ESPpt
 				maxESPpt=nptthis*2
-				allocate(ESPptval(maxESPpt,nconf),ESPpt(3,maxESPpt,nconf))
+				allocate(ESPptval(maxESPpt,nconf),ESPpt(3,maxESPpt,nconf),ESPptwei(1,nconf))
+				ESPptwei=1D0
 			end if
 			nESPpt(iconf)=nptthis
 			call loadgauESP(conffilepath(iconf),nfitcen,fitcen(:,:,iconf),nptthis,ESPpt(:,1:nptthis,iconf),ESPptval(1:nptthis,iconf))
@@ -666,15 +749,24 @@ write(*,*)
 
 !------ Start charge fitting now!
 !------ Start charge fitting now!
+if (iloadgau==0.and.igridtype==3) then
+	iusewei=1
+	nweipt=maxESPpt
+else
+	iusewei=0
+	nweipt=1
+end if
 !Do first step of standard RESP fitting
 if (isel==1) then
 	write(*,*) "**** Stage 1: RESP fitting under weak hyperbolic penalty"
 	call RESPiter(hyper_a_1,hyper_b,nconf,confweight,nfitcen,fitcen,maxESPpt,nESPpt,ESPpt,ESPptval,&
-	atmchg_stage1,nchgcons,chgconsnatm,chgconsatm,chgconsval,neqvlist,eqvlistlen,eqvlist,iESPtype,maxRESPiter,RESPconv)
+	atmchg_stage1,nchgcons,chgconsnatm,chgconsatm,chgconsval,neqvlist,eqvlistlen,eqvlist,iESPtype,maxRESPiter,RESPconv,&
+	iusewei,nweipt,ESPptwei)
 else if (isel==2) then !One-stage ESP fitting	
 	write(*,*) "One-stage restrainted ESP fitting iteration has started"
 	call RESPiter(hyper_a,hyper_b,nconf,confweight,nfitcen,fitcen,maxESPpt,nESPpt,ESPpt,ESPptval,&
-	atmchg,nchgcons,chgconsnatm,chgconsatm,chgconsval,neqvlist,eqvlistlen,eqvlist,iESPtype,maxRESPiter,RESPconv)
+	atmchg,nchgcons,chgconsnatm,chgconsatm,chgconsval,neqvlist,eqvlistlen,eqvlist,iESPtype,maxRESPiter,RESPconv,&
+	iusewei,nweipt,ESPptwei)
 end if
 
 !Do second step of standard RESP fitting
@@ -727,7 +819,8 @@ if (isel==1) then
 		
 		write(*,*)
 		call RESPiter(hyper_a_2,hyper_b,nconf,confweight,nfitcen,fitcen,maxESPpt,nESPpt,ESPpt,ESPptval,&
-		atmchg,nchgcons,chgconsnatm,chgconsatm,chgconsval,neqvlist,eqvlistlen,eqvlist,iESPtype,maxRESPiter,RESPconv)
+		atmchg,nchgcons,chgconsnatm,chgconsatm,chgconsval,neqvlist,eqvlistlen,eqvlist,iESPtype,maxRESPiter,RESPconv,&
+		iusewei,nweipt,ESPptwei)
 	else
 		write(*,*) "Stage 2 of standard RESP fitting is skipped since no atom needs to be fitted"
 		atmchg=atmchg_stage1
@@ -752,22 +845,37 @@ write(*,"(' Sum of charges:',f15.10)") sum(atmchg)
 weiRMSE=0;weiRRMSE=0
 do iconf=1,nconf
 	RMSE=0D0
+	vref2sum=0D0
+	wsum_conf=0D0
 	do ipt=1,nESPpt(iconf)
 		atmchgesp=0D0
 		do icen=1,nfitcen
 			dis=dsqrt( sum((ESPpt(:,ipt,iconf)-fitcen(:,icen,iconf))**2) )
 			atmchgesp=atmchgesp+atmchg(icen)/dis
 		end do
-		RMSE=RMSE+(ESPptval(ipt,iconf)-atmchgesp)**2
+		if (iusewei==1) then
+			wpt_tmp=ESPptwei(ipt,iconf)
+			RMSE=RMSE+wpt_tmp*(ESPptval(ipt,iconf)-atmchgesp)**2
+			vref2sum=vref2sum+wpt_tmp*ESPptval(ipt,iconf)**2
+			wsum_conf=wsum_conf+wpt_tmp
+		else
+			RMSE=RMSE+(ESPptval(ipt,iconf)-atmchgesp)**2
+			vref2sum=vref2sum+ESPptval(ipt,iconf)**2
+			wsum_conf=wsum_conf+1D0
+		end if
 	end do
-	RRMSE=dsqrt(RMSE/sum(ESPptval(1:nESPpt(iconf),iconf)**2))
-	RMSE=dsqrt(RMSE/nESPpt(iconf))
+	RRMSE=dsqrt(RMSE/max(vref2sum,1D-30))
+	RMSE=dsqrt(RMSE/max(wsum_conf,1D-30))
 	if (nconf>1) then
 		write(*,"(' Conformer:',i5,'   RMSE:',f12.6,'   RRMSE:',f12.6)") iconf,RMSE,RRMSE
 		weiRMSE=weiRMSE+RMSE*confweight(iconf)
 		weiRRMSE=weiRRMSE+RRMSE*confweight(iconf)
 	else
-		write(*,"(' RMSE:',f12.6,'   RRMSE:',f12.6)") RMSE,RRMSE
+		if (iusewei==1) then
+			write(*,"(' HLY weighted RMSE:',f12.6,' a.u.   RRMSE:',f12.6)") RMSE,RRMSE
+		else
+			write(*,"(' RMSE:',f12.6,'   RRMSE:',f12.6)") RMSE,RRMSE
+		end if
 	end if
 end do
 if (nconf>1) write(*,"(' Weighted RMSE:',f12.6,'   Weighted RRMSE',f12.6)") weiRMSE,weiRRMSE
@@ -789,7 +897,7 @@ else
     write(*,"(/,a)") " Note: Because present calculation involves multiple conformers, the result cannot be exported to .chg file"
 end if
 
-deallocate(fitcen,fitcenvdwr,nESPpt,ESPptval,ESPpt,chgconsatm,chgconsnatm,chgconsval)
+deallocate(fitcen,fitcenvdwr,nESPpt,ESPptval,ESPpt,ESPptwei,chgconsatm,chgconsnatm,chgconsval)
 deallocate(atmchg,atmchg_stage1,eqvlistlen,eqvlist)
 
 end do maincyc
@@ -800,16 +908,19 @@ end subroutine
 
 !!------ Perform RESP iteration
 subroutine RESPiter(hyper_a,hyper_b,nconf,confweight,nfitcen,fitcen,maxESPpt,nESPpt,ESPpt,ESPptval,&
-atmchg,nchgcons,chgconsnatm,chgconsatm,chgconsval,neqvlist,eqvlistlen,eqvlist,iESPtype,maxiter,convcrit)
+atmchg,nchgcons,chgconsnatm,chgconsatm,chgconsval,neqvlist,eqvlistlen,eqvlist,iESPtype,maxiter,convcrit,&
+iusewei,nweipt,ESPptwei)
 use defvar
 use util
 implicit real*8 (a-h,o-z)
 real*8 hyper_a,hyper_b
-integer nconf,nfitcen,maxESPpt,nchgcons,neqvlist,iESPtype
+integer nconf,nfitcen,maxESPpt,nchgcons,neqvlist,iESPtype,iusewei,nweipt
 integer nESPpt(nconf)
 real*8 confweight(nconf),fitcen(3,nfitcen,nconf),ESPpt(3,maxESPpt,nconf),ESPptval(maxESPpt,nconf),atmchg(nfitcen),chgconsval(nchgcons)
+real*8 ESPptwei(nweipt,nconf)
 integer chgconsnatm(nchgcons),chgconsatm(nfitcen,nchgcons),eqvlistlen(nfitcen),eqvlist(500,nfitcen)
 real*8,allocatable :: Bvec(:),Amat(:,:),Amat_bk(:,:),Amat_tmp(:,:),Amatinv(:,:),qvec(:),qvec_old(:)
+real*8,allocatable :: Asub(:,:),Bsub(:)
 real*8,allocatable :: Bveceqv(:),Amateqv(:,:),Amateqvinv(:,:),qveceqv(:) !The counterpart of Amat,Bvec,qvec when considering equivalence contraint
 integer maxiter
 real*8 convcrit
@@ -836,22 +947,19 @@ end if
 matdim=nfitcen+nchgcons+1
 allocate(Bvec(matdim),Amat(matdim,matdim),Amat_bk(matdim,matdim),Amatinv(matdim,matdim),qvec(matdim),qvec_old(matdim))
 
-!Forming Amat
+!Forming Amat and Bvec via chunked BLAS (supports both unweighted MK/CHELPG and weighted HLY)
 Amat=0D0
-do icen=1,nfitcen
-	do jcen=icen,nfitcen
-		do iconf=1,nconf
-			tmp=0
-			do ipt=1,nESPpt(iconf)
-				dis1=dsqrt( sum((ESPpt(:,ipt,iconf)-fitcen(:,icen,iconf))**2) )
-				dis2=dsqrt( sum((ESPpt(:,ipt,iconf)-fitcen(:,jcen,iconf))**2) )
-				tmp=tmp+1D0/dis1/dis2
-			end do
-			Amat(icen,jcen)=Amat(icen,jcen)+tmp*confweight(iconf)
-		end do
-		Amat(jcen,icen)=Amat(icen,jcen)
-	end do
+Bvec=0D0
+allocate(Asub(nfitcen,nfitcen),Bsub(nfitcen))
+Asub=0D0
+Bsub=0D0
+do iconf=1,nconf
+	call build_ESP_linmat(nfitcen,fitcen(:,:,iconf),nESPpt(iconf),ESPpt(:,1:nESPpt(iconf),iconf),&
+		ESPptval(1:nESPpt(iconf),iconf),iusewei,nweipt,ESPptwei(:,iconf),confweight(iconf),Asub,Bsub)
 end do
+Amat(1:nfitcen,1:nfitcen)=Asub
+Bvec(1:nfitcen)=Bsub
+deallocate(Asub,Bsub)
 Amat(nfitcen+1,:nfitcen)=1D0
 Amat(:nfitcen,nfitcen+1)=1D0
 do icons=1,nchgcons
@@ -863,18 +971,6 @@ do icons=1,nchgcons
 end do
 Amat_bk=Amat !Backup, its diagonal terms will be used during RESP calculation
 
-!Forming Bvec
-Bvec=0D0
-do icen=1,nfitcen
-	do iconf=1,nconf
-		tmp=0
-		do ipt=1,nESPpt(iconf)
-			dis=dsqrt( sum((ESPpt(:,ipt,iconf)-fitcen(:,icen,iconf))**2) )
-			tmp=tmp+ESPptval(ipt,iconf)/dis
-		end do
-		Bvec(icen)=Bvec(icen)+tmp*confweight(iconf)
-	end do
-end do
 if (iESPtype==1) then !Take nuclei into account
 	Bvec(nfitcen+1)=sum(a(:)%charge)-nelec
 else if (iESPtype==2) then !Do not take nuclei into account
@@ -930,7 +1026,11 @@ do iter=1,maxiter
 	end do
 	
 	!Evaluate and update charges
-	Amateqvinv=invmat(Amateqv,matdimeqv)
+	if (iusewei==1.and.hyper_a==0D0) then
+		call pseudoinverse(Amateqv,Amateqvinv)
+	else
+		Amateqvinv=invmat(Amateqv,matdimeqv)
+	end if
 	qveceqv=matmul(Amateqvinv,Bveceqv)
 	do ieqv=1,neqvlist
 		do idx=1,eqvlistlen(ieqv)
@@ -1071,8 +1171,8 @@ end subroutine
 
 
 
-!!------------ Calculate MK and CHELPG charges
-! igridtype=1:MK   igridtype=2:CHELPG
+!!------------ Calculate MK, CHELPG and HLY charges
+! igridtype=1:MK   igridtype=2:CHELPG   igridtype=3:HLY (Hu-Lu-Yang)
 ! This module does not have wealth of features as RESP routine, but it is very clear and have these special points:
 ! (1) Support additional fitting center (2) Support external fitting points (3) Fitting points could be exported
 ! (4) Can calculate TrEsp (transition charge from electrostatic potential), see manual
@@ -1090,17 +1190,32 @@ integer :: iESPtype=1,ioutfitptval=0,iradiisel=1,idipolecons=0
 integer :: nMKlayer=4
 integer :: MKatmlist(ncenter) !Record index of atoms used to construct MK fitting points
 integer :: CHELPGatmlist(ncenter) !Record index of atoms used to construct CHELPG fitting points
+integer :: HLYatmlist(ncenter) !Record index of atoms used to construct HLY fitting points
 real*8 :: espfitvdwr(nelesupp),sclvdwlayer(100)=(/1.4D0,1.6D0,1.8D0,2D0,(0D0,i=5,100)/)
 real*8 :: fitspc=0.566917796573677D0 !0.3/b2a, spacing between grid for CHELPG
 real*8 :: extdis=5.29123276802099D0 !2.8/b2a, extend 2.8 Angstrom to each side for CHELPG
 real*8 :: MKptdens=1.68017136515525D0 !6D0*b2a**2, 6.0 Angstrom**2 point density per for MK. Multiply by b2a**2 to convert to Bohr**2
+!HLY grid and weighting parameters (default: (75,302) Becke grid, built-in H-Lr densities)
+integer :: nHLYrad=75,nHLYsph=302,iHLYatmdens=1
+real*8 :: HLYsigma=0.8D0,HLYlnrhoref=-9D0,HLYwcut=1D-6
 real*8 dipvec(3)
 !Arrays used in ESP fitting
-real*8,allocatable :: ESPptval(:),ESPpt(:,:),fitcen(:,:) !x/y/z,index
-real*8,allocatable :: Bvec(:),Amat(:,:),Amatinv(:,:),qvec(:)
+real*8,allocatable :: ESPptval(:),ESPpt(:,:),ESPptwei(:),fitcen(:,:) !x/y/z,index
+real*8,allocatable :: Bvec(:),Amat(:,:),Amatinv(:,:),qvec(:),Asub(:,:),Bsub(:)
 real*8,allocatable :: fitcenvdwr(:)
 real*8,allocatable :: cenchg(:) !Final result
 real*8,allocatable :: ESPerr(:)
+integer :: iusewei,nweipt
+
+interface
+    subroutine setHLYpt(nfitcen,fitcen,nHLYrad,nHLYsph,HLYsigma,HLYlnrhoref,HLYwcut,iHLYatmdens,&
+        nHLYatoms,HLYatmlist,nESPpt,ESPpt,ESPptwei)
+        integer,intent(in) :: nfitcen,nHLYrad,nHLYsph,iHLYatmdens,nHLYatoms,HLYatmlist(nHLYatoms)
+        real*8,intent(in) :: fitcen(3,nfitcen),HLYsigma,HLYlnrhoref,HLYwcut
+        integer,intent(out) :: nESPpt
+        real*8,allocatable,intent(out) :: ESPpt(:,:),ESPptwei(:)
+    end subroutine
+end interface
 
 if (.not.allocated(b).and.ifiletype/=4) then
     write(*,"(a)") " Error: Your input file does not contain wavefunction information at all, &
@@ -1111,6 +1226,10 @@ if (.not.allocated(b).and.ifiletype/=4) then
     return
 end if
 
+if (igridtype==3) then
+    write(*,*) "Citation of HLY method: H. Hu, Z. Lu, W. Yang, J. Chem. Theory Comput., 3, 1004-1013 (2007)"
+end if
+
 iaddcen=0 !If give additional centers
 naddcen=0
 iuseextpt=0 !If use external points
@@ -1119,13 +1238,16 @@ iloadgau=0
 iloadchg=0
 nMKatoms=ncenter !The number of atoms used to construct MK fitting points
 nCHELPGatoms=ncenter !The number of atoms used to construct CHELPG fitting points
+nHLYatoms=ncenter !The number of atoms used to construct HLY fitting points
 forall(i=1:ncenter) MKatmlist(i)=i
 forall(i=1:ncenter) CHELPGatmlist(i)=i
+forall(i=1:ncenter) HLYatmlist(i)=i
 
 10 do while(.true.)
 	write(*,*)
 	if (igridtype==1) write(*,*) "            -------------- Calculation of MK charges --------------"
 	if (igridtype==2) write(*,*) "            ------------ Calculation of CHELPG charges ------------"
+	if (igridtype==3) write(*,*) "            -------------- Calculation of HLY charges -------------"
 	if (iloadchg==0) write(*,*) "-3 Toggle using atomic charges in external file, current: No"
 	if (iloadchg==1) write(*,*) "-3 Toggle using atomic charges in external file, current: Yes"
 	if (iaddcen==0) write(*,*) "-2 Toggle loading additional fitting centers from external file, current: No"
@@ -1151,6 +1273,18 @@ forall(i=1:ncenter) CHELPGatmlist(i)=i
 			else
 				write(*,"(a,i5,a)") " 4 Choose the atoms used for generating fitting points, current:",nCHELPGatoms," atoms"
 			end if
+		else if (igridtype==3) then
+			write(*,"(' 2 Set number of integration points, current: (',i0,',',i0,')')") nHLYrad,nHLYsph
+			if (iHLYatmdens==1) then
+				write(*,*) "3 Choose atomic density source, current: Multiwfn built-in (H-Lr)"
+			else
+				write(*,*) "3 Choose atomic density source, current: HLY paper Table 1 (H,C,N,O,P,S)"
+			end if
+			if (nHLYatoms==ncenter) then
+				write(*,*) "4 Choose the atoms used for generating fitting points, current: All atoms"
+			else
+				write(*,"(a,i5,a)") " 4 Choose the atoms used for generating fitting points, current:",nHLYatoms," atoms"
+			end if
 		end if
 	end if
 	if (iESPtype==1) write(*,*) "5 Choose ESP type, current: Nuclear + Electronic"
@@ -1158,13 +1292,17 @@ forall(i=1:ncenter) CHELPGatmlist(i)=i
 	if (iESPtype==3) write(*,*) "5 Choose ESP type, current: Transition electronic"
 	if (ioutfitptval==0) write(*,*) "6 Toggle if exporting fitting points with ESP after the task, current: No"
 	if (ioutfitptval==1) write(*,*) "6 Toggle if exporting fitting points with ESP after the task, current: Yes"
- 	if (iloadgau==0) write(*,"(a)") " 7 Toggle if reading fitting points and ESP values from Gaussian output file of pop=MK/CHELPG task with IOp(6/33=2), current: No"
- 	if (iloadgau==1) write(*,"(a)") " 7 Toggle if reading fitting points and ESP values from Gaussian output file of pop=MK/CHELPG task with IOp(6/33=2), current: Yes"
+	if (igridtype/=3) then
+	 	if (iloadgau==0) write(*,"(a)") " 7 Toggle if reading fitting points and ESP values from Gaussian output file of pop=MK/CHELPG task with IOp(6/33=2), current: No"
+	 	if (iloadgau==1) write(*,"(a)") " 7 Toggle if reading fitting points and ESP values from Gaussian output file of pop=MK/CHELPG task with IOp(6/33=2), current: Yes"
+	end if
  	if (idipolecons==0) write(*,"(a)") " 8 Toggle if exactly reproducing dipole moment, current: No"
  	if (idipolecons==1) write(*,"(a)") " 8 Toggle if exactly reproducing dipole moment, current: Yes"
-	if (iradiisel==1) write(*,*) "10 Choose the atomic radii used in fitting, current: Automatic"
-	if (iradiisel==2) write(*,*) "10 Choose the atomic radii used in fitting, current: Scaled UFF"
-	if (iradiisel==3) write(*,*) "10 Choose the atomic radii used in fitting, current: Customized"
+	if (igridtype/=3) then
+		if (iradiisel==1) write(*,*) "10 Choose the atomic radii used in fitting, current: Automatic"
+		if (iradiisel==2) write(*,*) "10 Choose the atomic radii used in fitting, current: Scaled UFF"
+		if (iradiisel==3) write(*,*) "10 Choose the atomic radii used in fitting, current: Customized"
+	end if
 	read(*,*) isel
 	
 	if (isel==-3) then
@@ -1199,7 +1337,7 @@ forall(i=1:ncenter) CHELPGatmlist(i)=i
 		if (iuseextpt==1) then
 			iuseextpt=0
 		else
-			write(*,"(a)") " Input the path of the file recording coordinates of ESP fitting points, e.g. C:\ll_sunshine\You.txt"
+			write(*,"(a)") " Input the path of the file recording coordinates of ESP fitting points, e.g. C:\ll_sunshine\yohane.txt"
 			do while(.true.)
 				read(*,"(a)") extptfile
 				inquire(file=extptfile,exist=alive)
@@ -1221,6 +1359,8 @@ forall(i=1:ncenter) CHELPGatmlist(i)=i
 		else if (igridtype==2) then
 			write(*,*) "Input a value in Bohr, e.g. 0.5"
 			read(*,*) fitspc
+		else if (igridtype==3) then
+			call setHLYgrid(nHLYrad,nHLYsph)
 		end if
 	else if (isel==3) then
 		if (igridtype==1) then
@@ -1250,6 +1390,12 @@ forall(i=1:ncenter) CHELPGatmlist(i)=i
 		else if (igridtype==2) then
 			write(*,*) "Input a value in Bohr, e.g. 6.5"
 			read(*,*) extdis
+		else if (igridtype==3) then
+			write(*,*) "Choose atomic electron density source for HLY weighting function W(r):"
+			write(*,"(a)") " 1 Multiwfn built-in spherically averaged atomic densities (H-Lr, recommended, analogous to Gaussian HLYGAt)"
+			write(*,"(a)") " 2 Multi-exponential fits in Table 1 of HLY 2007 paper (H, C, N, O, P, S; falls back to built-in for other elements)"
+			read(*,*) iHLYatmdens
+			if (iHLYatmdens/=1.and.iHLYatmdens/=2) iHLYatmdens=1
 		end if
 	else if (isel==4) then
         if (igridtype==1) then
@@ -1262,6 +1408,11 @@ forall(i=1:ncenter) CHELPGatmlist(i)=i
 		    write(*,*) "e.g. 1-5,8,10-12"
 		    read(*,"(a)") c2000tmp
 		    call str2arr(c2000tmp,nCHELPGatoms,CHELPGatmlist)
+        else if (igridtype==3) then
+		    write(*,*) "Input the indices of the atoms used to construct HLY fitting points"
+		    write(*,*) "e.g. 1-5,8,10-12"
+		    read(*,"(a)") c2000tmp
+		    call str2arr(c2000tmp,nHLYatoms,HLYatmlist)
         end if
 		write(*,*) "Done!"
 	else if (isel==5) then
@@ -1309,14 +1460,18 @@ end do
 
 !Generate fitting centers, fitting points and calculate ESP value using internal code
 if (iloadgau==0) then
-	!Set and check sanity of vdW radii used in fitting
+	!Set and check sanity of vdW radii used in fitting (not needed for HLY)
 	espfitvdwr=-1
-	if (iradiisel==1) then
-		call setESPfitvdwr(igridtype,espfitvdwr)
-	else if (iradiisel==2) then !Scaled UFF
-		call setESPfitvdwr(0,espfitvdwr)
-	else if (iradiisel==3) then !Customize radii
-		call setESPfitvdwr(-1,espfitvdwr)
+	if (igridtype/=3) then
+		if (iradiisel==1) then
+			call setESPfitvdwr(igridtype,espfitvdwr)
+		else if (iradiisel==2) then !Scaled UFF
+			call setESPfitvdwr(0,espfitvdwr)
+		else if (iradiisel==3) then !Customize radii
+			call setESPfitvdwr(-1,espfitvdwr)
+		end if
+	else
+		espfitvdwr=0D0
 	end if
 
 	!Set total number of fitting centers
@@ -1351,17 +1506,31 @@ if (iloadgau==0) then
 
 	!Generate position of fitting points
 	write(*,*)
+	iusewei=0
 	if (iuseextpt==0) then !Count number and generate coordinates of fitting points
 		if (igridtype==1) then !MK
 			allocate(ESPpt(3,0)) !Temporarily assign a minimal length
 			call setMKpt(1,nfitcen,fitcen,fitcenvdwr,nESPpt,ESPpt,sclvdwlayer,MKptdens,nMKlayer,nMKatoms,MKatmlist) !The returned nESPpt is upper limit
-			deallocate(ESPpt);allocate(ESPptval(nESPpt),ESPpt(3,nESPpt))
+			deallocate(ESPpt);allocate(ESPptval(nESPpt),ESPpt(3,nESPpt),ESPptwei(1))
+			ESPptwei=1D0
 			call setMKpt(2,nfitcen,fitcen,fitcenvdwr,nESPpt,ESPpt,sclvdwlayer,MKptdens,nMKlayer,nMKatoms,MKatmlist)
 		else if (igridtype==2) then !CHELPG
 			allocate(ESPpt(3,0)) !Temporarily assign a minimal length
 			call setCHELPGpt(1,nfitcen,fitcen,fitcenvdwr,nESPpt,ESPpt,extdis,fitspc,nCHELPGatoms,CHELPGatmlist) !Return actual nESPpt
-			deallocate(ESPpt);allocate(ESPptval(nESPpt),ESPpt(3,nESPpt))
+			deallocate(ESPpt);allocate(ESPptval(nESPpt),ESPpt(3,nESPpt),ESPptwei(1))
+			ESPptwei=1D0
 			call setCHELPGpt(2,nfitcen,fitcen,fitcenvdwr,nESPpt,ESPpt,extdis,fitspc,nCHELPGatoms,CHELPGatmlist)
+		else if (igridtype==3) then !HLY
+			call setHLYpt(nfitcen,fitcen,nHLYrad,nHLYsph,HLYsigma,HLYlnrhoref,HLYwcut,iHLYatmdens,&
+				nHLYatoms,HLYatmlist,nESPpt,ESPpt,ESPptwei)
+			if (nESPpt<=0) then
+				write(*,*) "Error: No HLY fitting points survived screening! Try reducing weight cutoff."
+				deallocate(ESPpt,ESPptwei,fitcen)
+				if (allocated(fitcenvdwr)) deallocate(fitcenvdwr)
+				goto 10
+			end if
+			allocate(ESPptval(nESPpt))
+			iusewei=1
 		end if
 	else if (iuseextpt==1) then !Directly use fitting points in external file. The ESP values may or may not be provided in the file
 		open(10,file=extptfile,status="old")
@@ -1372,7 +1541,8 @@ if (iloadgau==0) then
 		end if
 		nESPpt=abs(nESPpt)
 		write(*,"(' Total number of fitting points used:',i10)") nESPpt
-		allocate(ESPptval(nESPpt),ESPpt(3,nESPpt))
+		allocate(ESPptval(nESPpt),ESPpt(3,nESPpt),ESPptwei(1))
+		ESPptwei=1D0
 		do i=1,nESPpt
 			if (iskipespcalc==0) read(10,*) ESPpt(:,i)
 			if (iskipespcalc==1) read(10,*) ESPpt(:,i),ESPptval(i)
@@ -1384,9 +1554,11 @@ if (iloadgau==0) then
 	if (iskipespcalc==0) call fitESP_calcESP(1,iESPtype,nESPpt,ESPpt,ESPptval,filename)
 
 else !Reading ESP and coordinates of fitting points from Gaussian Iop(6/33=2) output. File containing geometry must be loaded to provide atom coordinates
+	iusewei=0
 	write(*,"(a)") " Loading ESP data from "//trim(gauoutfilepath)
 	call loadgauESP_num(gauoutfilepath,nfitcen,nESPpt)
-	allocate(fitcen(3,nfitcen),ESPptval(nESPpt),ESPpt(3,nESPpt))
+	allocate(fitcen(3,nfitcen),ESPptval(nESPpt),ESPpt(3,nESPpt),ESPptwei(1))
+	ESPptwei=1D0
 	call loadgauESP(gauoutfilepath,nfitcen,fitcen,nESPpt,ESPpt,ESPptval)
 end if
 
@@ -1435,18 +1607,18 @@ if (iloadchg==0) then
 		matdim=nfitcen+1+ndipcons
     end if
 	allocate(Bvec(matdim),Amat(matdim,matdim),Amatinv(matdim,matdim),qvec(matdim))
-	!Forming Amat
+	!Forming Amat and Bvec via chunked BLAS (handles both unweighted MK/CHELPG and weighted HLY)
 	Amat=0D0
-	do icen=1,nfitcen
-		do jcen=icen,nfitcen
-			do ipt=1,nESPpt
-				dis1=dsqrt( sum((ESPpt(:,ipt)-fitcen(:,icen))**2) )
-				dis2=dsqrt( sum((ESPpt(:,ipt)-fitcen(:,jcen))**2) )
-				Amat(icen,jcen)=Amat(icen,jcen)+1D0/dis1/dis2
-			end do
-			Amat(jcen,icen)=Amat(icen,jcen)
-		end do
-	end do
+	Bvec=0D0
+	allocate(Asub(nfitcen,nfitcen),Bsub(nfitcen))
+	Asub=0D0
+	Bsub=0D0
+	nweipt=1
+	if (iusewei==1) nweipt=nESPpt
+	call build_ESP_linmat(nfitcen,fitcen,nESPpt,ESPpt,ESPptval,iusewei,nweipt,ESPptwei,1D0,Asub,Bsub)
+	Amat(1:nfitcen,1:nfitcen)=Asub
+	Bvec(1:nfitcen)=Bsub
+	deallocate(Asub,Bsub)
 	Amat(nfitcen+1,1:nfitcen)=1D0
 	Amat(1:nfitcen,nfitcen+1)=1D0
     if (idipolecons==1) then
@@ -1468,14 +1640,6 @@ if (iloadchg==0) then
         end if
     end if
     !call showmatgau(Amat,form="f10.5")
-	!Forming Bvec
-	Bvec=0D0
-	do icen=1,nfitcen
-		do ipt=1,nESPpt
-			dis=dsqrt( sum((ESPpt(:,ipt)-fitcen(:,icen))**2) )
-			Bvec(icen)=Bvec(icen)+ESPptval(ipt)/dis
-		end do
-	end do
 	if (iESPtype==1) then !Take nuclei into account
 		Bvec(nfitcen+1)=sum(a(:)%charge)-nelec !Net charge of the system
 	else if (iESPtype==2) then !Do not take nuclei into account
@@ -1498,8 +1662,12 @@ if (iloadchg==0) then
             Bvec(nfitcen+iadd)=dipvec(3)
         end if
     end if
-    !Solving matrix equation
-	Amatinv=invmat(Amat,matdim)
+    !Solving matrix equation (use SVD pseudoinverse for HLY as recommended by Hu, Lu & Yang)
+	if (iusewei==1) then
+		call pseudoinverse(Amat,Amatinv)
+	else
+		Amatinv=invmat(Amat,matdim)
+	end if
 	qvec(:)=matmul(Amatinv,Bvec)
 	cenchg(:)=qvec(1:nfitcen)
 	deallocate(Bvec,Amat,Amatinv,qvec)
@@ -1535,6 +1703,8 @@ write(*,"(' X=',f12.6,'   Y=',f12.6,'   Z=',f12.6,'   Norm=',f12.6,/)") xtmp,ytm
 if (allocated(ESPerr)) deallocate(ESPerr)
 allocate(ESPerr(nESPpt))
 RMSE=0D0
+vref2sum=0D0
+wsum_fit=0D0
 do ipt=1,nESPpt
 	atmchgesp=0D0
 	do icen=1,nfitcen
@@ -1542,11 +1712,24 @@ do ipt=1,nESPpt
 		atmchgesp=atmchgesp+cenchg(icen)/dis
 	end do
 	ESPerr(ipt)=abs(ESPptval(ipt)-atmchgesp)
-	RMSE=RMSE+(ESPptval(ipt)-atmchgesp)**2
+	if (iusewei==1) then
+		wpt_tmp=ESPptwei(ipt)
+		RMSE=RMSE+wpt_tmp*(ESPptval(ipt)-atmchgesp)**2
+		vref2sum=vref2sum+wpt_tmp*ESPptval(ipt)**2
+		wsum_fit=wsum_fit+wpt_tmp
+	else
+		RMSE=RMSE+(ESPptval(ipt)-atmchgesp)**2
+		vref2sum=vref2sum+ESPptval(ipt)**2
+		wsum_fit=wsum_fit+1D0
+	end if
 end do
-RRMSE=dsqrt(RMSE/sum(ESPptval(1:nESPpt)**2))
-RMSE=dsqrt(RMSE/nESPpt)
-write(*,*) "Fitting error:"
+RRMSE=dsqrt(RMSE/max(vref2sum,1D-30))
+RMSE=dsqrt(RMSE/max(wsum_fit,1D-30))
+if (iusewei==1) then
+	write(*,*) "Fitting error (HLY weighted):"
+else
+	write(*,*) "Fitting error:"
+end if
 write(*,"(' RMSE:',f12.6,' a.u.   RRMSE:',f12.6)") RMSE,RRMSE
 
 !Show fragment charge
@@ -1569,12 +1752,21 @@ if (ioutfitptval==1) then
 		else if (ides==1) then
 			open(10,file="ESPfitpt.txt",status="replace")
 			write(10,*) nESPpt
-			do ipt=1,nESPpt
-				write(10,"(3f12.6,f14.8)") ESPpt(:,ipt),ESPptval(ipt)
-			end do
-			write(*,*) "Done! Fitting points have been exported to ESPfitpt.txt in current folder"
-			write(*,"(a)") " All units are in a.u. The first line shows the number of fitting points, &
-			&the first three columns are X,Y,Z coordinates, the last column corresponds to ESP value"
+			if (iusewei==1) then
+				do ipt=1,nESPpt
+					write(10,"(3f12.6,f14.8,1x,es14.6)") ESPpt(:,ipt),ESPptval(ipt),ESPptwei(ipt)
+				end do
+				write(*,*) "Done! Fitting points have been exported to ESPfitpt.txt in current folder"
+				write(*,"(a)") " All units are in a.u. The first line shows the number of fitting points, &
+				&columns 1-3 are X,Y,Z coordinates, column 4 is ESP value, column 5 is HLY quadrature weight"
+			else
+				do ipt=1,nESPpt
+					write(10,"(3f12.6,f14.8)") ESPpt(:,ipt),ESPptval(ipt)
+				end do
+				write(*,*) "Done! Fitting points have been exported to ESPfitpt.txt in current folder"
+				write(*,"(a)") " All units are in a.u. The first line shows the number of fitting points, &
+				&the first three columns are X,Y,Z coordinates, the last column corresponds to ESP value"
+			end if
 			close(10)
 		else if (ides==2) then
 			open(10,file="ESPfitpt.pqr",status="replace")
@@ -1608,6 +1800,7 @@ else
 end if
 
 deallocate(ESPpt,ESPptval,fitcen)
+if (allocated(ESPptwei)) deallocate(ESPptwei)
 if (allocated(fitcenvdwr)) deallocate(fitcenvdwr)
 deallocate(cenchg)
 goto 10 !Return to ESP fitting interface
@@ -1754,6 +1947,445 @@ else
 		end do
 	end do
 end if
+end subroutine
+
+
+!!------- Prompt user to set radial and Lebedev angular integration points for HLY grid
+! Shared by fitESP (igridtype=3) and RESP (igridtype=3).
+! Input/Output:
+!   nHLYrad, nHLYsph : Number of radial and Lebedev angular integration points per atom (default: 75, 302)
+subroutine setHLYgrid(nHLYrad,nHLYsph)
+implicit none
+integer,intent(inout) :: nHLYrad,nHLYsph
+integer :: nrad_try,nsph_try
+integer,parameter :: nlebvalid=28
+integer,parameter :: lebvalid(nlebvalid)=(/ 6,14,26,38,50,74,86,110,146,170,194,230,266,302,350,434,590,770,&
+    974,1202,1454,1730,2030,2354,2702,3074,3470,3890 /)
+
+write(*,*) "Input number of radial and angular integration points, respectively, e.g. 99,590"
+write(*,"(a)") " Available angular points: 50, 74, 86, 110, 146, 170, 194, 230, 266, 302, 350, 434, 590, 770, 974..."
+read(*,*) nrad_try,nsph_try
+if (nrad_try<10) then
+	write(*,*) "Error: Number of radial points must be >= 10! Setting unchanged"
+else if (.not.any(lebvalid==nsph_try)) then
+	write(*,*) "Error: Unsupported Lebedev angular grid order! Setting unchanged"
+else
+	nHLYrad=nrad_try
+	nHLYsph=nsph_try
+	write(*,"(' Grid updated to (',i0,',',i0,')')") nHLYrad,nHLYsph
+end if
+end subroutine
+
+
+
+!!------- Generate Hu-Lu-Yang (HLY) 3D quadrature fitting points and combined weights
+! Constructs a rotationally invariant Becke multicenter integration grid with HLY weighting:
+!   w_eff(r) = w_rad * w_ang * p_Becke(r) * W(r)
+!   W(r) = exp( -HLYsigma * (ln(rho_promol(r)) - HLYlnrhoref)^2 )
+! Ref: H. Hu, Z. Lu, W. Yang, J. Chem. Theory Comput., 3, 1004-1013 (2007)
+!
+! Key performance optimizations (preserving numerical accuracy and rotational invariance):
+!   1. Radial densities of unique elements present in the molecule are cached once before the parallel loop.
+!   2. Inner radial shells where rho_A(r) > rho_max (guaranteed W*w_rad < HLYwcut) and far-outer shells
+!      beyond the density support are skipped before generating angular points.
+!   3. Promolecular density is accumulated only over spatial neighbors within the density cutoff, with
+!      early abort when rho > rho_max, and points failing w_rad*w_ang*W(r) < HLYwcut are discarded
+!      BEFORE calling Beckeatmwei_pre (since p_Becke <= 1, this pre-screen is mathematically exact).
+!   4. Uses genBecke_precomp + Beckeatmwei_pre from sub.f90 (O(N) memory, K-seed pruning).
+!   5. Single-pass OpenMP generation over atoms, packing directly into exact-sized allocatable outputs.
+!
+! Input:
+!   nfitcen, fitcen(3,nfitcen) : Fitting centers in Bohr (real atoms + optional additional centers)
+!   nHLYrad, nHLYsph           : Becke radial and Lebedev angular grid orders per atom
+!   HLYsigma, HLYlnrhoref      : HLY weighting parameters sigma and ln(rho_ref)
+!   HLYwcut                    : Effective quadrature weight cutoff (points with w_eff < HLYwcut are skipped)
+!   iHLYatmdens                : 1 = Multiwfn built-in radial density (H-Lr), 2 = Table 1 (H,C,N,O,P,S + fallback)
+!   nHLYatoms, HLYatmlist      : Subset of real atoms whose atomic grids are included
+! Output:
+!   nESPpt                     : Number of surviving HLY fitting points
+!   ESPpt(3,nESPpt)            : Cartesian coordinates (Bohr) of surviving fitting points (allocated here)
+!   ESPptwei(nESPpt)           : Combined quadrature + HLY weights w_eff (Bohr^3) (allocated here)
+subroutine setHLYpt(nfitcen,fitcen,nHLYrad,nHLYsph,HLYsigma,HLYlnrhoref,HLYwcut,iHLYatmdens,&
+    nHLYatoms,HLYatmlist,nESPpt,ESPpt,ESPptwei)
+use defvar
+use util
+implicit real*8 (a-h,o-z)
+integer,intent(in) :: nfitcen,nHLYrad,nHLYsph,iHLYatmdens,nHLYatoms,HLYatmlist(nHLYatoms)
+real*8,intent(in) :: fitcen(3,nfitcen),HLYsigma,HLYlnrhoref,HLYwcut
+integer,intent(out) :: nESPpt
+real*8,allocatable,intent(out) :: ESPpt(:,:),ESPptwei(:)
+
+!Per-atom buffer for single-pass OpenMP collection
+type hly_atmbuf_type
+	integer :: npt=0
+	real*8,allocatable :: crd(:,:),wei(:)
+end type
+type(hly_atmbuf_type),allocatable :: atmbuf(:)
+
+!Cached atomic radial densities (built-in Multiwfn tables and HLY Table 1 STO parameters)
+real*8 :: potx(nHLYsph),poty(nHLYsph),potz(nHLYsph),potw(nHLYsph)
+real*8 :: radr_arr(nHLYrad),radw_arr(nHLYrad)
+real*8 :: rhotab(200,0:nelesupp),ele_rcut(0:nelesupp),ele_rcut2(0:nelesupp)
+integer :: npttab(0:nelesupp),use_tab1(0:nelesupp)
+logical :: ele_present(0:nelesupp)
+real*8 :: t1_A(3,0:nelesupp),t1_B(3,0:nelesupp) !Table 1 coefficients A and B (converted to Bohr^-1)
+integer :: t1_N(0:nelesupp)
+real*8,allocatable :: invRij(:,:),aij(:,:),Rij(:,:)
+real*8,allocatable :: loc_crd(:,:),loc_wei(:)
+integer,allocatable :: rhonbr(:)
+integer :: idx,iatm,jatm,iele,ir,iang,icen,nrhonbr,nloc,ioff,nbuf_cap
+real*8 :: radx,radr,radw,maxpotw,w_rad_max,wshell_min,rho_max_sh,rho_self
+real*8 :: px,py,pz,w_ang,w_ang_cut,rho_max_pt,rho_min_pt,promol,dist2,rr,val_rho,lnr,Wval,w_pre,p_becke,w_eff
+real*8 :: ddx,ddy,ddz,logcut_arg,t1_rcut,rtest,tot_wsum
+logical :: ifallback_warn,iok
+
+call walltime(iwt1)
+
+!1. Prepare Lebedev angular grid and Gauss-Chebyshev 2nd-kind + Becke radial grid
+call Lebedevgen(nHLYsph,potx,poty,potz,potw)
+maxpotw=maxval(potw)
+do ir=1,nHLYrad
+	radx=cos(ir*pi/(nHLYrad+1))
+	radr_arr(ir)=(1D0+radx)/(1D0-radx)
+	radw_arr(ir)=2D0*pi/(nHLYrad+1)*(1D0+radx)**2.5D0/(1D0-radx)**3.5D0 *4D0*pi
+end do
+
+!2. Initialize HLY 2007 paper Table 1 parameters (B converted from Angstrom^-1 to Bohr^-1 via * b2a)
+t1_N=0; t1_A=0D0; t1_B=0D0
+!H (N=1)
+t1_N(1)=1
+t1_A(1,1)=0.384137961D0;   t1_B(1,1)=3.90762643D0*b2a
+!C (N=2)
+t1_N(6)=2
+t1_A(1,6)=166.591448D0;    t1_B(1,6)=29.0603279D0*b2a
+t1_A(2,6)=3.23010126D0;    t1_B(2,6)=5.01709331D0*b2a
+!N (N=2)
+t1_N(7)=2
+t1_A(1,7)=256.609200D0;    t1_B(1,7)=31.2114908D0*b2a
+t1_A(2,7)=2.58989432D0;    t1_B(2,7)=5.45471548D0*b2a
+!O (N=2)
+t1_N(8)=2
+t1_A(1,8)=243.630909D0;    t1_B(1,8)=26.3836036D0*b2a
+t1_A(2,8)=2.53736474D0;    t1_B(2,8)=4.29335839D0*b2a
+!P (N=3)
+t1_N(15)=3
+t1_A(1,15)=2282.83071D0;   t1_B(1,15)=73.7103367D0*b2a
+t1_A(2,15)=155.142338D0;   t1_B(2,15)=15.6986998D0*b2a
+t1_A(3,15)=1.82194667D0;   t1_B(3,15)=3.38628928D0*b2a
+!S (N=3)
+t1_N(16)=3
+t1_A(1,16)=2736.19302D0;   t1_B(1,16)=78.9192252D0*b2a
+t1_A(2,16)=206.867393D0;   t1_B(2,16)=17.4500522D0*b2a
+t1_A(3,16)=2.78312612D0;   t1_B(3,16)=3.51974385D0*b2a
+
+!3. Cache radial atomic density tables once for every element present in the system
+ele_present=.false.
+do iatm=1,ncenter
+	iele=a(iatm)%index
+	if (iele>=0.and.iele<=nelesupp) ele_present(iele)=.true.
+end do
+
+rhotab=0D0; npttab=0; ele_rcut=0D0; ele_rcut2=0D0; use_tab1=0
+ifallback_warn=.false.
+do iele=1,nelesupp
+	if (.not.ele_present(iele)) cycle
+	if (iHLYatmdens==2.and.t1_N(iele)>0) then
+		use_tab1(iele)=1
+		!Find practical outer distance (Bohr) where Table 1 density drops below 1D-12
+		ele_rcut(iele)=100D0 !Temporary bound so hly_atmdens evaluates during cutoff search
+		t1_rcut=30D0
+		do ir=1,300
+			rtest=0.1D0*ir
+			val_rho=hly_atmdens(iele,rtest)
+			if (val_rho<1D-12) then
+				t1_rcut=rtest
+				exit
+			end if
+		end do
+		ele_rcut(iele)=t1_rcut
+	else
+		if (iHLYatmdens==2.and.t1_N(iele)==0) then
+			if (.not.ifallback_warn) then
+				write(*,"(a)") " Note: HLY 2007 Table 1 only reports parameters for H, C, N, O, P, S."
+				ifallback_warn=.true.
+			end if
+			write(*,"(a,a,a)") "       Falling back to Multiwfn built-in radial density for element ",trim(ind2name(iele)),"."
+		end if
+		if (iele<=103) then
+			call genatmraddens(iele,rhotab(:,iele),npttab(iele))
+			if (npttab(iele)>0) then
+				ele_rcut(iele)=min(atmrhocut(iele),atmradpos(npttab(iele)))
+			else
+				ele_rcut(iele)=0D0
+			end if
+		else
+			ele_rcut(iele)=0D0
+		end if
+	end if
+	ele_rcut2(iele)=ele_rcut(iele)**2
+end do
+
+!4. Precompute Becke pair matrices and interatomic distance matrix once
+allocate(invRij(ncenter,ncenter),aij(ncenter,ncenter),Rij(ncenter,ncenter))
+call genBecke_precomp(covr,invRij,aij)
+Rij=0D0
+do iatm=1,ncenter
+	do jatm=iatm+1,ncenter
+		ddx=a(iatm)%x-a(jatm)%x
+		ddy=a(iatm)%y-a(jatm)%y
+		ddz=a(iatm)%z-a(jatm)%z
+		Rij(jatm,iatm)=dsqrt(ddx*ddx+ddy*ddy+ddz*ddz)
+		Rij(iatm,jatm)=Rij(jatm,iatm)
+	end do
+end do
+
+!5. Single-pass OpenMP generation of screened HLY points and weights over selected atoms
+allocate(atmbuf(nHLYatoms))
+!$OMP parallel do default(none) &
+!$OMP shared(nHLYatoms,HLYatmlist,nHLYrad,nHLYsph,radr_arr,radw_arr,potx,poty,potz,potw,maxpotw,&
+!$OMP        a,ncenter,nfitcen,fitcen,HLYsigma,HLYlnrhoref,HLYwcut,ele_rcut,ele_rcut2,&
+!$OMP        Rij,invRij,aij,atmbuf,rhotab,npttab,use_tab1,t1_N,t1_A,t1_B,atmradpos) &
+!$OMP private(idx,iatm,jatm,iele,ir,iang,icen,radr,radw,w_rad_max,wshell_min,logcut_arg,rho_max_sh,&
+!$OMP         rho_self,nrhonbr,rhonbr,px,py,pz,w_ang,w_ang_cut,rho_max_pt,rho_min_pt,promol,dist2,rr,&
+!$OMP         lnr,Wval,w_pre,p_becke,w_eff,iok,nloc,nbuf_cap,loc_crd,loc_wei) &
+!$OMP num_threads(nthreads) schedule(dynamic)
+do idx=1,nHLYatoms
+	iatm=HLYatmlist(idx)
+	iele=a(iatm)%index
+	nbuf_cap=max(2048,min(nHLYrad*nHLYsph,24*nHLYsph))
+	allocate(loc_crd(3,nbuf_cap),loc_wei(nbuf_cap),rhonbr(ncenter))
+	nloc=0
+
+	do ir=1,nHLYrad
+		radr=radr_arr(ir)
+		radw=radw_arr(ir)
+		w_rad_max=radw*maxpotw
+
+		!Build compact exact spatial neighbor list of other atoms whose density sphere intersects shell radr
+		nrhonbr=0
+		do jatm=1,ncenter
+			if (jatm==iatm) cycle
+			if (ele_rcut(a(jatm)%index)<=0D0) cycle
+			if (abs(Rij(jatm,iatm)-radr)<ele_rcut(a(jatm)%index)) then
+				nrhonbr=nrhonbr+1
+				rhonbr(nrhonbr)=jatm
+			end if
+		end do
+		!Exact outer-shell pre-screen: if neither iatm nor any neighbor has density on shell radr, promol == 0
+		if (radr>=ele_rcut(iele).and.nrhonbr==0) cycle
+
+		!Exact inner-shell pre-screen: since rho_promol >= rho_A(radr), skip entire shell if rho_A(radr) > rho_max_sh
+		if (HLYwcut>0D0.and.w_rad_max>0D0) then
+			wshell_min=HLYwcut/w_rad_max
+			if (wshell_min>=1D0) cycle
+			logcut_arg=-dlog(wshell_min)/HLYsigma
+			rho_max_sh=dexp(HLYlnrhoref+dsqrt(logcut_arg))
+			rho_self=hly_atmdens(iele,radr)
+			if (rho_self>rho_max_sh) cycle
+		else
+			rho_self=hly_atmdens(iele,radr)
+		end if
+
+		do iang=1,nHLYsph
+			w_ang=radw*potw(iang)
+			if (w_ang<=0D0) cycle
+			if (HLYwcut>0D0) then
+				w_ang_cut=HLYwcut/w_ang
+				if (w_ang_cut>=1D0) cycle
+				logcut_arg=dsqrt(-dlog(w_ang_cut)/HLYsigma)
+				rho_max_pt=dexp(HLYlnrhoref+logcut_arg)
+				rho_min_pt=dexp(HLYlnrhoref-logcut_arg)
+				if (rho_self>rho_max_pt) cycle
+			else
+				rho_max_pt=1D300
+				rho_min_pt=1D-300
+			end if
+
+			px=a(iatm)%x+radr*potx(iang)
+			py=a(iatm)%y+radr*poty(iang)
+			pz=a(iatm)%z+radr*potz(iang)
+
+			!Accumulate promolecular density over nearby atoms, aborting early if exceeding rho_max_pt
+			promol=rho_self
+			do jatm=1,nrhonbr
+				icen=rhonbr(jatm)
+				dist2=(px-a(icen)%x)**2+(py-a(icen)%y)**2+(pz-a(icen)%z)**2
+				if (dist2<ele_rcut2(a(icen)%index)) then
+					rr=dsqrt(dist2)
+					promol=promol+hly_atmdens(a(icen)%index,rr)
+					if (promol>rho_max_pt) exit
+				end if
+			end do
+			if (promol<=rho_min_pt.or.promol>rho_max_pt.or.promol<=1D-300) cycle
+
+			lnr=dlog(promol)
+			Wval=dexp(-HLYsigma*(lnr-HLYlnrhoref)**2)
+			w_pre=w_ang*Wval
+			if (w_pre<HLYwcut) cycle !Exact pre-Becke screen since p_Becke <= 1
+
+			!Evaluate Becke partition weight of atom iatm at (px,py,pz)
+			call Beckeatmwei_pre(iatm,px,py,pz,p_becke,3,invRij,aij)
+			w_eff=w_pre*p_becke
+			if (w_eff<HLYwcut) cycle
+
+			!Guard against 1/r singularity at any fitting center (including additional non-atomic centers)
+			iok=.true.
+			do icen=1,nfitcen
+				dist2=(px-fitcen(1,icen))**2+(py-fitcen(2,icen))**2+(pz-fitcen(3,icen))**2
+				if (dist2<1D-8) then
+					iok=.false.
+					exit
+				end if
+			end do
+			if (.not.iok) cycle
+
+			!Grow local buffer if needed and append surviving point
+			if (nloc>=nbuf_cap) call hly_grow_buf(loc_crd,loc_wei,nbuf_cap,nloc)
+			nloc=nloc+1
+			loc_crd(1,nloc)=px
+			loc_crd(2,nloc)=py
+			loc_crd(3,nloc)=pz
+			loc_wei(nloc)=w_eff
+		end do
+	end do
+
+	atmbuf(idx)%npt=nloc
+	if (nloc>0) then
+		allocate(atmbuf(idx)%crd(3,nloc),atmbuf(idx)%wei(nloc))
+		atmbuf(idx)%crd(:,1:nloc)=loc_crd(:,1:nloc)
+		atmbuf(idx)%wei(1:nloc)=loc_wei(1:nloc)
+	end if
+	deallocate(loc_crd,loc_wei,rhonbr)
+end do
+!$OMP end parallel do
+
+!6. Pack per-atom buffers into contiguous output arrays
+nESPpt=0
+do idx=1,nHLYatoms
+	nESPpt=nESPpt+atmbuf(idx)%npt
+end do
+allocate(ESPpt(3,nESPpt),ESPptwei(nESPpt))
+ioff=0
+tot_wsum=0D0
+do idx=1,nHLYatoms
+	nloc=atmbuf(idx)%npt
+	if (nloc>0) then
+		ESPpt(:,ioff+1:ioff+nloc)=atmbuf(idx)%crd(:,1:nloc)
+		ESPptwei(ioff+1:ioff+nloc)=atmbuf(idx)%wei(1:nloc)
+		tot_wsum=tot_wsum+sum(atmbuf(idx)%wei(1:nloc))
+		ioff=ioff+nloc
+		deallocate(atmbuf(idx)%crd,atmbuf(idx)%wei)
+	end if
+end do
+deallocate(atmbuf,invRij,aij,Rij)
+
+call walltime(iwt2)
+!write(*,"(' Number of HLY fitting points after weight screening:',i10,'  (raw:',i10,')')") &
+!	nESPpt,nHLYatoms*nHLYrad*nHLYsph
+!write(*,"(' Integral of HLY weighting function W(r) over space:',f14.4,' Bohr^3')") tot_wsum
+!write(*,"(' Generating HLY grid points took up wall clock time:',i6,' s')") iwt2-iwt1
+
+contains
+	!Evaluate cached radial atomic density (built-in Lagrangian table or Table 1 multi-exponential) at r_bohr
+	real*8 function hly_atmdens(iel,r_bohr)
+	integer,intent(in) :: iel
+	real*8,intent(in) :: r_bohr
+	real*8 :: d1_tmp,d2_tmp
+	integer :: icomp
+	hly_atmdens=0D0
+	if (iel<=0.or.iel>nelesupp) return
+	if (r_bohr>=ele_rcut(iel)) return
+	if (use_tab1(iel)==1) then
+		do icomp=1,t1_N(iel)
+			hly_atmdens=hly_atmdens+t1_A(icomp,iel)*dexp(-t1_B(icomp,iel)*r_bohr)
+		end do
+	else if (npttab(iel)>0) then
+		call lagintpol(atmradpos(1:npttab(iel)),rhotab(1:npttab(iel),iel),npttab(iel),r_bohr,hly_atmdens,d1_tmp,d2_tmp,1)
+		if (hly_atmdens<0D0) hly_atmdens=0D0
+	end if
+	end function
+
+	subroutine hly_grow_buf(crd_arr,wei_arr,ncap,ncur)
+	real*8,allocatable,intent(inout) :: crd_arr(:,:),wei_arr(:)
+	integer,intent(inout) :: ncap
+	integer,intent(in) :: ncur
+	real*8,allocatable :: tmp_c(:,:),tmp_w(:)
+	integer :: newcap
+	newcap=ncap*2
+	allocate(tmp_c(3,newcap),tmp_w(newcap))
+	tmp_c(:,1:ncur)=crd_arr(:,1:ncur)
+	tmp_w(1:ncur)=wei_arr(1:ncur)
+	call move_alloc(tmp_c,crd_arr)
+	call move_alloc(tmp_w,wei_arr)
+	ncap=newcap
+	end subroutine
+end subroutine
+
+
+
+!!------- Fast chunked BLAS assembly of the ESP least-squares normal matrix A and RHS vector B
+! Accumulates (with scale factor scale_fac, e.g. 1.0 or conformer weight):
+!   Asub(i,j) += scale_fac * sum_{p=1}^{npt} w_p / (r_{pi} * r_{pj})
+!   Bsub(i)   += scale_fac * sum_{p=1}^{npt} w_p * V_QM(p) / r_{pi}
+! where w_p = ptwei(p) when iusewei==1 (e.g., HLY quadrature weights), or w_p = 1.0 when iusewei==0 (MK/CHELPG).
+! Uses OpenMP + BLAS-3 DSYRK / BLAS-2 DGEMV in memory-bounded point chunks so assembly stays fast even for
+! 100k+ points and hundreds of fitting centers. Shared by fitESP and RESPiter.
+subroutine build_ESP_linmat(nfitcen,fitcen,npt,pts,vqm,iusewei,nweipt,ptwei,scale_fac,Asub,Bsub)
+use defvar
+implicit real*8 (a-h,o-z)
+integer,intent(in) :: nfitcen,npt,iusewei,nweipt
+real*8,intent(in) :: fitcen(3,nfitcen),pts(3,npt),vqm(npt),ptwei(nweipt),scale_fac
+real*8,intent(inout) :: Asub(nfitcen,nfitcen),Bsub(nfitcen)
+real*8,allocatable :: Mblk(:,:),vblk(:)
+integer :: nblk,ibeg,iend,m,k,ipt,icen,jcen
+real*8 :: sw,px,py,pz,ddx,ddy,ddz,dis
+
+if (npt<=0.or.nfitcen<=0) return
+!Keep temporary chunk matrix <= ~16 MB regardless of system size
+nblk=min(4096,max(256,2000000/max(1,nfitcen)))
+nblk=min(nblk,npt)
+allocate(Mblk(nblk,nfitcen),vblk(nblk))
+
+do ibeg=1,npt,nblk
+	iend=min(npt,ibeg+nblk-1)
+	m=iend-ibeg+1
+	!$OMP parallel do default(none) &
+	!$OMP shared(ibeg,m,nfitcen,pts,fitcen,vqm,iusewei,ptwei,scale_fac,Mblk,vblk) &
+	!$OMP private(k,ipt,icen,sw,px,py,pz,ddx,ddy,ddz,dis) num_threads(nthreads)
+	do k=1,m
+		ipt=ibeg+k-1
+		if (iusewei==1) then
+			sw=dsqrt(max(0D0,ptwei(ipt)*scale_fac))
+		else
+			sw=dsqrt(max(0D0,scale_fac))
+		end if
+		vblk(k)=sw*vqm(ipt)
+		px=pts(1,ipt); py=pts(2,ipt); pz=pts(3,ipt)
+		do icen=1,nfitcen
+			ddx=px-fitcen(1,icen)
+			ddy=py-fitcen(2,icen)
+			ddz=pz-fitcen(3,icen)
+			dis=dsqrt(ddx*ddx+ddy*ddy+ddz*ddz)
+			if (dis>1D-12) then
+				Mblk(k,icen)=sw/dis
+			else
+				Mblk(k,icen)=0D0
+			end if
+		end do
+	end do
+	!$OMP end parallel do
+	!Asub(upper) += Mblk^T * Mblk,  Bsub += Mblk^T * vblk
+	call dsyrk('U','T',nfitcen,m,1D0,Mblk,nblk,1D0,Asub,nfitcen)
+	call dgemv('T',m,nfitcen,1D0,Mblk,nblk,vblk,1,1D0,Bsub,1)
+end do
+
+!Symmetrize lower triangle from updated upper triangle
+do icen=1,nfitcen
+	do jcen=icen+1,nfitcen
+		Asub(jcen,icen)=Asub(icen,jcen)
+	end do
+end do
+deallocate(Mblk,vblk)
 end subroutine
 
 
@@ -1930,7 +2562,7 @@ if (ishowprompt==1) write(*,*) "Calculating ESP at fitting points, please wait..
 alive=.false.
 if (cubegenpath/=" ".and.ifiletype==1) then
 	inquire(file=cubegenpath,exist=alive)
-	if ((.not.alive).and.ishowprompt==1) then
+	if ((.not.alive.and.cubegenpath/="none").and.ishowprompt==1) then
 		write(*,"(a)") " Note: Albeit current file type is fch/fchk/chk and ""cubegenpath"" parameter in settings.ini has been defined, &
 		&the cubegen cannot be found, therefore electrostatic potential will still be calculated using internal code of Multiwfn"
 	end if

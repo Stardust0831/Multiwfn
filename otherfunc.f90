@@ -196,6 +196,8 @@ if (allocated(cubmat)) then
     write(*,*) "36 Output current grid data to .vti file"
     write(*,*) "37 Output current grid data to VASP grid data file"
 end if
+write(*,*) "38 Output current structure to .mol file"
+write(*,*) "39 Output current structure to .mol2 file"
 write(*,*) "                Generate input file of computational codes:"
 if (allocated(CObasa)) then
     write(*,*) "10 Gaussian"
@@ -383,6 +385,10 @@ else if (isel==37) then
     if (c200tmp==" ") c200tmp="CHGCAR"
     write(*,*) "Exporting..."
     call outVASPgrd(c200tmp,10)
+else if (isel==38) then
+    call outmol_wrapper
+else if (isel==39) then
+    call outmol2_wrapper
 end if
 end subroutine
 

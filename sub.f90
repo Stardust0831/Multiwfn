@@ -3132,6 +3132,15 @@ if (ifPBC>0.and.(iweitype==2.or.iweitype==3)) then
     read(*,*)
     stop
 end if
+!For Becke weighting functions, delegate to gen1cbeckewei so that interatomic distances
+!and heteronuclear size-adjustment parameters are precomputed once for the whole batch
+if (iweitype==2) then
+	call gen1cbeckewei(iatm,iradcut,gridatm,weigrid,covr_tianlu,3)
+	return
+else if (iweitype==3) then
+	call gen1cbeckewei(iatm,iradcut,gridatm,weigrid,covr,3)
+	return
+end if
 !$OMP parallel do shared(weigrid) private(i,rnowx,rnowy,rnowz) num_threads(nthreads) schedule(dynamic)
 do i=1+iradcut*sphpot,radpot*sphpot
 	rnowx=gridatm(i)%x
@@ -3139,10 +3148,6 @@ do i=1+iradcut*sphpot,radpot*sphpot
 	rnowz=gridatm(i)%z
     if (iweitype==1) then
 		call Hirshatmwei(iatm,rnowx,rnowy,rnowz,weigrid(i))
-    else if (iweitype==2) then
-		call Beckeatmwei(iatm,rnowx,rnowy,rnowz,weigrid(i),covr_tianlu,3)
-    else if (iweitype==3) then
-		call Beckeatmwei(iatm,rnowx,rnowy,rnowz,weigrid(i),covr,3)
     else if (iweitype==4) then
 		call TLatmwei(iatm,rnowx,rnowy,rnowz,weigrid(i),1)
     else if (iweitype==5) then
@@ -3156,10 +3161,10 @@ end subroutine
 
 !!------ Generate Becke weight for a batch of points around iatm
 !Input: iatm, iradcut, gridatm, radinp, nbeckeiter   Return: beckeweigrid
-!  radinp(1:nsuppele) are radii used for determining Becke atomic weights. In principle, using covr_tianlu seems reasonable, &
+!  radinp(0:nelesupp) are radii used for determining Becke atomic weights. In principle, using covr_tianlu seems reasonable, &
 !compared to using covr, this allows larger space for more electronegative atoms and thus covering their rich electron distribution. &
 !However using covr is frequently found to result in better accuracy.
-!  nbeckeiter is sharpness parameter, without special reason is should be 3
+!  nbeckeiter is sharpness parameter, without special reason it should be 3
 !In fact, this routine is equivalent to "call gen1catmwei(iatm,iradcut,gridatm,weigrid,2)", but present function allows to directly set the radii used
 subroutine gen1cbeckewei(iatm,iradcut,gridatm,beckeweigrid,radinp,nbeckeiter)
 use defvar
@@ -3167,97 +3172,559 @@ implicit real*8 (a-h,o-z)
 integer iatm,iradcut,nbeckeiter
 real*8 beckeweigrid(radpot*sphpot),radinp(0:nelesupp)
 type(content) gridatm(radpot*sphpot)
+real*8,allocatable :: invRij(:,:),aij(:,:)
 
-!$OMP parallel do shared(beckeweigrid) private(i) num_threads(nthreads) schedule(dynamic)
+if (ncenter<=1) then
+	beckeweigrid(1+iradcut*sphpot:radpot*sphpot)=1D0
+	return
+end if
+
+!Precompute pair inverse distances and heteronuclear shift factors once on the heap (read-only inside OpenMP loop)
+allocate(invRij(ncenter,ncenter),aij(ncenter,ncenter))
+call genBecke_precomp(radinp,invRij,aij)
+!$OMP parallel do shared(beckeweigrid,invRij,aij) private(i) num_threads(nthreads) schedule(dynamic)
 do i=1+iradcut*sphpot,radpot*sphpot
-	call Beckeatmwei(iatm,gridatm(i)%x,gridatm(i)%y,gridatm(i)%z,beckeweigrid(i),radinp,nbeckeiter)
+	call Beckeatmwei_pre(iatm,gridatm(i)%x,gridatm(i)%y,gridatm(i)%z,beckeweigrid(i),nbeckeiter,invRij,aij)
 end do
 !$OMP end parallel do
+deallocate(invRij,aij)
+end subroutine
+
+
+
+!!------- Precompute geometry-dependent pair matrices used by fast Becke partition routines
+! This routine prepares two ncenter x ncenter lookup tables once for a fixed molecular geometry,
+! avoiding repeated sqrt/division/radii calculations when evaluating Becke weights at many grid points.
+! It is intended to be called once outside OpenMP loops, and the resulting matrices are read-only
+! and completely thread-safe inside parallel regions. Does not support PBC.
+! Input:
+!   radinp(0:nelesupp)  : Atomic radii table (in Bohr or any consistent length unit, since only ratios are used)
+! Output:
+!   invRij(jj,ii)       : Symmetric matrix storing 1 / R_ij (in Bohr^-1); 0 on diagonal or if R_ij < 1D-12
+!   aij(jj,ii)          : Antisymmetric matrix storing Becke's heteronuclear size-adjustment parameter a_ij
+!                         for atom ii paired with atom jj in mu'_ij = mu_ij + a_ij*(1 - mu_ij^2), where
+!                         mu_ij = (r_i - r_j)/R_ij. Stored in column ii so inner loops over jj are stride-1.
+!                         Non-zero only for heteronuclear pairs closer than 8 Bohr, clamped to [-0.5, 0.5].
+subroutine genBecke_precomp(radinp,invRij,aij)
+use defvar
+implicit real*8 (a-h,o-z)
+real*8 radinp(0:nelesupp),invRij(ncenter,ncenter),aij(ncenter,ncenter)
+real*8 atmrad(ncenter),ddx,ddy,ddz,dist,chi,uij,denom,aval
+integer ii,jj
+
+do ii=1,ncenter
+	atmrad(ii)=radinp(a(ii)%index)
+	invRij(ii,ii)=0D0
+	aij(ii,ii)=0D0
+end do
+
+do ii=1,ncenter
+	do jj=ii+1,ncenter
+		ddx=a(ii)%x-a(jj)%x
+		ddy=a(ii)%y-a(jj)%y
+		ddz=a(ii)%z-a(jj)%z
+		dist=dsqrt(ddx*ddx+ddy*ddy+ddz*ddz)
+		if (dist>1D-12) then
+			invRij(jj,ii)=1D0/dist
+			invRij(ii,jj)=invRij(jj,ii)
+		else
+			invRij(jj,ii)=0D0
+			invRij(ii,jj)=0D0
+		end if
+
+		!Adjust for heteronuclear pairs within 8 Bohr (identical criterion to original BeckePvec)
+		aval=0D0
+		if (dist<8D0.and.dist>1D-12.and.a(ii)%index/=a(jj)%index) then
+			if (atmrad(ii)>0D0.and.atmrad(jj)>0D0.and.abs(atmrad(ii)-atmrad(jj))>1D-12) then
+				chi=atmrad(ii)/atmrad(jj)
+				uij=(chi-1D0)/(chi+1D0)
+				denom=uij*uij-1D0
+				if (abs(denom)>1D-12) then
+					aval=uij/denom
+				else if (uij>0D0) then
+					aval=-0.5D0
+				else
+					aval=0.5D0
+				end if
+				if (aval>0.5D0) then
+					aval=0.5D0
+				else if (aval<-0.5D0) then
+					aval=-0.5D0
+				end if
+			end if
+		end if
+		!aij(jj,ii) is the parameter when evaluating atom ii against jj; aij(ii,jj) = -aij(jj,ii)
+		aij(jj,ii)=aval
+		aij(ii,jj)=-aval
+	end do
+end do
+end subroutine
+
+
+
+!!------- Fast calculation of Becke weight of a single atom iatm at (x,y,z) using precomputed pair matrices
+! Uses precomputed invRij and aij from genBecke_precomp. Mathematically identical to Beckeatmwei
+! (within ~1D-15), while dramatically faster for medium/large systems via early termination when
+! the unnormalized weight of iatm is negligible relative to the nearest atom. Does not support PBC.
+! Input:
+!   iatm                : Target atom index (1..ncenter)
+!   x, y, z             : Cartesian coordinates of the point (in Bohr)
+!   nbeckeiter          : Sharpness iteration count of Becke's switching polynomial (typically 3)
+!   invRij, aij         : Precomputed matrices generated by genBecke_precomp
+! Output:
+!   weight              : Normalized Becke partition weight of atom iatm at (x,y,z)
+subroutine Beckeatmwei_pre(iatm,x,y,z,weight,nbeckeiter,invRij,aij)
+use defvar
+implicit real*8 (a-h,o-z)
+integer iatm,nbeckeiter
+real*8 x,y,z,weight,invRij(ncenter,ncenter),aij(ncenter,ncenter)
+real*8 Pvec(ncenter)
+call Becke_eval_core(iatm,x,y,z,weight,Pvec,covr,nbeckeiter,1,ncenter,invRij,aij)
+end subroutine
+
+
+
+!!------- Fast calculation of Becke weights of all atoms at (x,y,z) using precomputed pair matrices
+! Uses precomputed invRij and aij from genBecke_precomp. Mathematically identical to BeckePvec
+! (within ~1D-15), with no O(N^2) stack matrix and exact active-atom pruning. Does not support PBC.
+! Input:
+!   x, y, z             : Cartesian coordinates of the point (in Bohr)
+!   nbeckeiter          : Sharpness iteration count of Becke's switching polynomial (typically 3)
+!   invRij, aij         : Precomputed matrices generated by genBecke_precomp
+! Output:
+!   Pvec(ncenter)       : Normalized Becke partition weights of all atoms at (x,y,z)
+subroutine BeckePvec_pre(x,y,z,Pvec,nbeckeiter,invRij,aij)
+use defvar
+implicit real*8 (a-h,o-z)
+integer nbeckeiter
+real*8 x,y,z,Pvec(ncenter),invRij(ncenter,ncenter),aij(ncenter,ncenter)
+real*8 wdummy
+call Becke_eval_core(0,x,y,z,wdummy,Pvec,covr,nbeckeiter,1,ncenter,invRij,aij)
 end subroutine
 
 
 
 !!------- Calculate Becke weighting function of iatm at (x,y,z). Does not support PBC
+! Stand-alone entry point (no precomputed matrices required). Internally uses O(N) stack memory
+! and exact early-exit pruning so buried/distant points return weight=0 in O(N) time.
+! For batch evaluation at many grid points of the same geometry, prefer genBecke_precomp + Beckeatmwei_pre.
 subroutine Beckeatmwei(iatm,x,y,z,weight,radinp,nbeckeiter)
 use defvar
+implicit real*8 (a-h,o-z)
 integer iatm,nbeckeiter
-real*8 x,y,z,weight,radinp(0:nelesupp),Pvec(ncenter)
-call BeckePvec(x,y,z,Pvec,radinp,nbeckeiter)
-weight=Pvec(iatm)
+real*8 x,y,z,weight,radinp(0:nelesupp),Pvec(ncenter),dummy1(1,1)
+call Becke_eval_core(iatm,x,y,z,weight,Pvec,radinp,nbeckeiter,0,1,dummy1,dummy1)
 end subroutine
+
+
+
 !!------- Calculate Becke weighting function of all atoms at (x,y,z), storing to Pvec(:). Does not support PBC
+! Stand-alone entry point (no precomputed matrices required). Eliminates O(N^2) stack array smat,
+! avoids repeated atomdist function calls, and applies exact relative-threshold active-atom pruning.
+! For batch evaluation at many grid points of the same geometry, prefer genBecke_precomp + BeckePvec_pre.
 subroutine BeckePvec(x,y,z,Pvec,radinp,nbeckeiter)
 use defvar
-use util
 implicit real*8 (a-h,o-z)
 integer nbeckeiter
-real*8 x,y,z,Pvec(ncenter)
-real*8 smat(ncenter,ncenter),rdist(ncenter),atmrad(ncenter),radinp(0:nelesupp)
+real*8 x,y,z,Pvec(ncenter),radinp(0:nelesupp),wdummy,dummy1(1,1)
+call Becke_eval_core(0,x,y,z,wdummy,Pvec,radinp,nbeckeiter,0,1,dummy1,dummy1)
+end subroutine
 
-do i=1,ncenter
-	atmrad(i)=radinp(a(i)%index) !Set actually used radii
-	rdist(i)=dsqrt( (x-a(i)%x)**2+(y-a(i)%y)**2+(z-a(i)%z)**2 ) !Distance between current point to every atom
-end do
 
-smat(:,:)=1D0
-    
-!Calculate weight for atom pair (ii,jj). smat(ii,jj) is weight of ii, smat(jj,ii) is weight of jj, they sum to 1
-do ii=1,ncenter
-	do jj=ii+1,ncenter
-        dist=atomdist(jj,ii,1)
-        diff=rdist(ii)-rdist(jj)
-            
-        !Quick determination. If difference of distance between current point to ii and to jj is longer than their distance, atom of distant side should have weight of zero
-        !However, practical tested showed that this doesn't accelerate computation
-        if (diff>dist) then
-			smat(ii,jj)=0
-            cycle
-        else if (-diff>dist) then
-			smat(jj,ii)=0
-            cycle
-        end if
-            
-		rmiu=diff/dist
-            
- 		!Adjust for heteronuclear, if their distance is close. In principle this adjustment should apply to all atomic pairs,
-        !however this will cause computational burden if the system is large. In fact, adjusting this for two distant atoms is basically meaningless
-        if (dist<8.and.a(ii)%index/=a(jj)%index) then
-			chi=atmrad(ii)/atmrad(jj)
-			uij=(chi-1)/(chi+1)
-			aij=uij/(uij*uij-1)
-			if (aij>0.5D0) then
-				aij=0.5D0
-			else if (aij<-0.5D0) then
-				aij=-0.5D0
-			end if
-			rmiu=rmiu+aij*(1-rmiu**2)
-        end if
-            
-        !Sharpness parameter. This is major overhead
-        if (nbeckeiter==3) then !Common case, faster than using small loop
-			tmps=1.5D0*rmiu-0.5D0*rmiu**3
-			tmps=1.5D0*tmps-0.5D0*tmps**3
-			tmps=1.5D0*tmps-0.5D0*tmps**3
-        else
-			tmps=rmiu
-			do iter=1,nbeckeiter
-				tmps=1.5D0*tmps-0.5D0*tmps**3
+
+!!------- Unified core engine for Becke partition weight evaluation (single-atom or all-atom, with or without precomputed tables)
+! Shared by Beckeatmwei, BeckePvec (iusepre=0, npre=1) and Beckeatmwei_pre, BeckePvec_pre (iusepre=1, npre=ncenter).
+! Algorithm (exact to ~1D-15, O(N) stack memory, worst-case pair count <= N*(N-1)/2):
+!   1. Compute distances rdist(1:ncenter) and find the K = min(8, ncenter) atoms closest to the point
+!      (sorted by distance in a single O(K*N) scan). Evaluating these closest "seed" atoms first kills
+!      almost all distant atoms immediately (typically reducing 300 atoms down to <15 active atoms),
+!      because distant atoms are strongly suppressed by the nearest cluster around the point.
+!   2. Seed phase (m = 1..K): for each seed atom ii, pair it once with all not-yet-finished atoms jj.
+!      Since every switching factor lies in [0,1], sum(P) >= Pmax, so any atom with P < 1D-18 * Pmax
+!      is mathematically guaranteed to have normalized weight < 1D-18 and can be safely pruned (using a
+!      relative threshold prevents false pruning even at huge distances from large planar molecules).
+!      When only a single atom iatm_only is requested, return weight=0 as soon as P(iatm_only) < Pcut.
+!   3. If iatm_only was not among the K seeds and is still alive, finish P(iatm_only) first with early exit.
+!   4. Split remaining unfinished atoms into active (P >= Pcut) and inactive (P < Pcut) lists, then evaluate
+!      Active-Active pairs (each pair once) and Active-Inactive pairs (with early exit when P < Pcut).
+!   5. Normalize by sum(P), with a safe fallback to seed(1)=1 if extreme underflow makes sum(P)=0.
+subroutine Becke_eval_core(iatm_only,x,y,z,weight,Pvec,radinp,nbeckeiter,iusepre,npre,invRij,aij)
+use defvar
+implicit real*8 (a-h,o-z)
+integer,parameter :: maxseed=8
+integer iatm_only,nbeckeiter,iusepre,npre
+real*8 x,y,z,weight,Pvec(ncenter),radinp(0:nelesupp)
+real*8 invRij(npre,npre),aij(npre,npre)
+real*8 rdist(ncenter),atmrad(ncenter),seedr(maxseed)
+real*8 Pmax,Pcut,Pval,ri,s_ij,tot,rmiu,tmps,dcur
+integer seed(maxseed),act(ncenter),inact(ncenter)
+integer nseed,nact,ninact,imin,ii,jj,isd,k,idx1,idx2
+logical isdone(ncenter)
+
+if (ncenter<=1) then
+	if (iatm_only>0) then
+		weight=1D0
+	else if (ncenter==1) then
+		Pvec(1)=1D0
+	end if
+	return
+end if
+
+!Step 1: Compute distances from current point to all atoms and locate the nseed closest atoms
+nseed=min(maxseed,ncenter)
+seed=0
+seedr=1D300
+if (iusepre==1) then
+	do ii=1,ncenter
+		dcur=dsqrt( (x-a(ii)%x)**2+(y-a(ii)%y)**2+(z-a(ii)%z)**2 )
+		rdist(ii)=dcur
+		if (dcur<seedr(nseed)) then
+			do k=nseed,2,-1
+				if (dcur<seedr(k-1)) then
+					seedr(k)=seedr(k-1)
+					seed(k)=seed(k-1)
+				else
+					seedr(k)=dcur
+					seed(k)=ii
+					exit
+				end if
+				if (k==2) then
+					seedr(1)=dcur
+					seed(1)=ii
+				end if
 			end do
-        end if
-            
-		smat(ii,jj)=0.5D0*(1-tmps)
-        smat(jj,ii)=1-smat(ii,jj)
+			if (nseed==1) then
+				seedr(1)=dcur
+				seed(1)=ii
+			end if
+		end if
 	end do
-end do
-    
-!Pvec(i) is unnormalized weight of atom i at this point
+else
+	do ii=1,ncenter
+		atmrad(ii)=radinp(a(ii)%index)
+		dcur=dsqrt( (x-a(ii)%x)**2+(y-a(ii)%y)**2+(z-a(ii)%z)**2 )
+		rdist(ii)=dcur
+		if (dcur<seedr(nseed)) then
+			do k=nseed,2,-1
+				if (dcur<seedr(k-1)) then
+					seedr(k)=seedr(k-1)
+					seed(k)=seed(k-1)
+				else
+					seedr(k)=dcur
+					seed(k)=ii
+					exit
+				end if
+				if (k==2) then
+					seedr(1)=dcur
+					seed(1)=ii
+				end if
+			end do
+			if (nseed==1) then
+				seedr(1)=dcur
+				seed(1)=ii
+			end if
+		end if
+	end do
+end if
+imin=seed(1)
+
+!Step 2: Seed phase - process the nseed closest atoms in increasing distance order
 Pvec=1D0
-do i=1,ncenter
-	Pvec(:)=Pvec(:)*smat(:,i)
+isdone=.false.
+Pmax=0D0
+Pcut=0D0
+
+do isd=1,nseed
+	ii=seed(isd)
+	ri=rdist(ii)
+	isdone(ii)=.true.
+
+	if (isd==1.or.Pvec(ii)>=Pcut) then
+		!Seed atom ii is alive: evaluate against all unfinished atoms jj (stride-1 vectorizable loop)
+		Pval=Pvec(ii)
+		if (iusepre==1.and.nbeckeiter==3) then
+			do jj=1,ncenter
+				if (isdone(jj)) cycle
+				rmiu=max(-1D0,min(1D0,(ri-rdist(jj))*invRij(jj,ii)))
+				rmiu=max(-1D0,min(1D0,rmiu+aij(jj,ii)*(1D0-rmiu*rmiu)))
+				tmps=rmiu*(1.5D0-0.5D0*rmiu*rmiu)
+				tmps=tmps*(1.5D0-0.5D0*tmps*tmps)
+				tmps=tmps*(1.5D0-0.5D0*tmps*tmps)
+				s_ij=0.5D0*(1D0-tmps)
+				Pval=Pval*s_ij
+				Pvec(jj)=Pvec(jj)*(1D0-s_ij)
+			end do
+		else
+			do jj=1,ncenter
+				if (isdone(jj)) cycle
+				s_ij=becke_pair_s(ii,jj,ri,rdist(jj))
+				Pval=Pval*s_ij
+				Pvec(jj)=Pvec(jj)*(1D0-s_ij)
+			end do
+		end if
+		if (isd>1.and.Pval<Pcut) Pval=0D0
+		Pvec(ii)=Pval
+		if (Pval>Pmax) then
+			Pmax=Pval
+			Pcut=1D-18*Pmax
+		end if
+	else
+		!Seed atom ii was already suppressed below Pcut: only update still-alive unfinished atoms
+		Pvec(ii)=0D0
+		if (iusepre==1.and.nbeckeiter==3) then
+			do jj=1,ncenter
+				if (isdone(jj).or.Pvec(jj)<Pcut) cycle
+				rmiu=max(-1D0,min(1D0,(ri-rdist(jj))*invRij(jj,ii)))
+				rmiu=max(-1D0,min(1D0,rmiu+aij(jj,ii)*(1D0-rmiu*rmiu)))
+				tmps=rmiu*(1.5D0-0.5D0*rmiu*rmiu)
+				tmps=tmps*(1.5D0-0.5D0*tmps*tmps)
+				tmps=tmps*(1.5D0-0.5D0*tmps*tmps)
+				Pvec(jj)=Pvec(jj)*(0.5D0*(1D0+tmps))
+			end do
+		else
+			do jj=1,ncenter
+				if (isdone(jj).or.Pvec(jj)<Pcut) cycle
+				s_ij=becke_pair_s(ii,jj,ri,rdist(jj))
+				Pvec(jj)=Pvec(jj)*(1D0-s_ij)
+			end do
+		end if
+	end if
+
+	!Single-atom early exit as soon as target atom iatm_only falls below Pcut
+	if (iatm_only>0) then
+		if (Pvec(iatm_only)<Pcut) then
+			weight=0D0
+			return
+		end if
+	end if
 end do
-!Normalize weights
-tmp=sum(Pvec)
-Pvec(:)=Pvec(:)/tmp
+
+!Step 3: If single-atom mode and iatm_only was not among the seeds, finish P(iatm_only) first with early exit
+if (iatm_only>0) then
+	if (.not.isdone(iatm_only)) then
+		isdone(iatm_only)=.true.
+		Pval=Pvec(iatm_only)
+		ri=rdist(iatm_only)
+		if (iusepre==1.and.nbeckeiter==3) then
+			do jj=1,ncenter
+				if (isdone(jj)) cycle
+				rmiu=max(-1D0,min(1D0,(ri-rdist(jj))*invRij(jj,iatm_only)))
+				rmiu=max(-1D0,min(1D0,rmiu+aij(jj,iatm_only)*(1D0-rmiu*rmiu)))
+				tmps=rmiu*(1.5D0-0.5D0*rmiu*rmiu)
+				tmps=tmps*(1.5D0-0.5D0*tmps*tmps)
+				tmps=tmps*(1.5D0-0.5D0*tmps*tmps)
+				s_ij=0.5D0*(1D0-tmps)
+				Pval=Pval*s_ij
+				if (Pval<Pcut) then
+					weight=0D0
+					return
+				end if
+				if (Pvec(jj)>=Pcut) Pvec(jj)=Pvec(jj)*(1D0-s_ij)
+			end do
+		else
+			do jj=1,ncenter
+				if (isdone(jj)) cycle
+				s_ij=becke_pair_s(iatm_only,jj,ri,rdist(jj))
+				Pval=Pval*s_ij
+				if (Pval<Pcut) then
+					weight=0D0
+					return
+				end if
+				if (Pvec(jj)>=Pcut) Pvec(jj)=Pvec(jj)*(1D0-s_ij)
+			end do
+		end if
+		Pvec(iatm_only)=Pval
+		if (Pval>Pmax) then
+			Pmax=Pval
+			Pcut=1D-18*Pmax
+		end if
+	end if
+end if
+
+!Step 4: Split remaining unfinished atoms into active (P >= Pcut) and inactive (P < Pcut) lists
+nact=0
+ninact=0
+do ii=1,ncenter
+	if (isdone(ii)) cycle
+	if (Pvec(ii)>=Pcut) then
+		nact=nact+1
+		act(nact)=ii
+	else
+		Pvec(ii)=0D0
+		ninact=ninact+1
+		inact(ninact)=ii
+	end if
+end do
+
+if (nact>0) then
+	if (iusepre==1.and.nbeckeiter==3) then
+		!Step 4a: Active-Active pairs (each pair evaluated once, updating both atoms)
+		do idx1=1,nact
+			ii=act(idx1)
+			ri=rdist(ii)
+			Pval=Pvec(ii)
+			do idx2=idx1+1,nact
+				jj=act(idx2)
+				if (Pval<Pcut.and.Pvec(jj)<Pcut) cycle
+				rmiu=max(-1D0,min(1D0,(ri-rdist(jj))*invRij(jj,ii)))
+				rmiu=max(-1D0,min(1D0,rmiu+aij(jj,ii)*(1D0-rmiu*rmiu)))
+				tmps=rmiu*(1.5D0-0.5D0*rmiu*rmiu)
+				tmps=tmps*(1.5D0-0.5D0*tmps*tmps)
+				tmps=tmps*(1.5D0-0.5D0*tmps*tmps)
+				s_ij=0.5D0*(1D0-tmps)
+				Pval=Pval*s_ij
+				Pvec(jj)=Pvec(jj)*(1D0-s_ij)
+			end do
+			Pvec(ii)=Pval
+		end do
+		!Step 4b: Active-Inactive pairs (early exit as soon as an active atom drops below Pcut)
+		do idx1=1,nact
+			ii=act(idx1)
+			if (Pvec(ii)<Pcut) then
+				Pvec(ii)=0D0
+				cycle
+			end if
+			Pval=Pvec(ii)
+			ri=rdist(ii)
+			do idx2=1,ninact
+				jj=inact(idx2)
+				rmiu=max(-1D0,min(1D0,(ri-rdist(jj))*invRij(jj,ii)))
+				rmiu=max(-1D0,min(1D0,rmiu+aij(jj,ii)*(1D0-rmiu*rmiu)))
+				tmps=rmiu*(1.5D0-0.5D0*rmiu*rmiu)
+				tmps=tmps*(1.5D0-0.5D0*tmps*tmps)
+				tmps=tmps*(1.5D0-0.5D0*tmps*tmps)
+				Pval=Pval*(0.5D0*(1D0-tmps))
+				if (Pval<Pcut) then
+					Pval=0D0
+					exit
+				end if
+			end do
+			Pvec(ii)=Pval
+			if (Pval>Pmax) then
+				Pmax=Pval
+				Pcut=1D-18*Pmax
+			end if
+		end do
+	else
+		!General path (stand-alone without precomputed tables, or nbeckeiter /= 3)
+		do idx1=1,nact
+			ii=act(idx1)
+			ri=rdist(ii)
+			Pval=Pvec(ii)
+			do idx2=idx1+1,nact
+				jj=act(idx2)
+				if (Pval<Pcut.and.Pvec(jj)<Pcut) cycle
+				s_ij=becke_pair_s(ii,jj,ri,rdist(jj))
+				Pval=Pval*s_ij
+				Pvec(jj)=Pvec(jj)*(1D0-s_ij)
+			end do
+			Pvec(ii)=Pval
+		end do
+		do idx1=1,nact
+			ii=act(idx1)
+			if (Pvec(ii)<Pcut) then
+				Pvec(ii)=0D0
+				cycle
+			end if
+			Pval=Pvec(ii)
+			ri=rdist(ii)
+			do idx2=1,ninact
+				jj=inact(idx2)
+				s_ij=becke_pair_s(ii,jj,ri,rdist(jj))
+				Pval=Pval*s_ij
+				if (Pval<Pcut) then
+					Pval=0D0
+					exit
+				end if
+			end do
+			Pvec(ii)=Pval
+			if (Pval>Pmax) then
+				Pmax=Pval
+				Pcut=1D-18*Pmax
+			end if
+		end do
+	end if
+end if
+
+!Step 5: Normalize weights (with safe fallback if extreme underflow occurs)
+tot=sum(Pvec)
+if (tot>0D0) then
+	if (iatm_only>0) then
+		weight=Pvec(iatm_only)/tot
+	else
+		Pvec(:)=Pvec(:)/tot
+	end if
+else
+	if (iatm_only>0) then
+		if (iatm_only==imin) then
+			weight=1D0
+		else
+			weight=0D0
+		end if
+	else
+		Pvec(:)=0D0
+		Pvec(imin)=1D0
+	end if
+end if
+
+contains
+	real*8 function becke_pair_s(i_a,j_a,r_i,r_j)
+	integer,intent(in) :: i_a,j_a
+	real*8,intent(in) :: r_i,r_j
+	real*8 :: ddx,ddy,ddz,dist,invR,rmiu_l,chi,uij,denom,aval,tmps_l
+	integer :: iter
+	if (iusepre==1) then
+		invR=invRij(j_a,i_a)
+		if (invR<=0D0) then
+			becke_pair_s=0.5D0
+			return
+		end if
+		rmiu_l=max(-1D0,min(1D0,(r_i-r_j)*invR))
+		aval=aij(j_a,i_a)
+		if (aval/=0D0) rmiu_l=max(-1D0,min(1D0,rmiu_l+aval*(1D0-rmiu_l*rmiu_l)))
+	else
+		ddx=a(i_a)%x-a(j_a)%x
+		ddy=a(i_a)%y-a(j_a)%y
+		ddz=a(i_a)%z-a(j_a)%z
+		dist=dsqrt(ddx*ddx+ddy*ddy+ddz*ddz)
+		if (dist<=1D-12) then
+			becke_pair_s=0.5D0
+			return
+		end if
+		rmiu_l=max(-1D0,min(1D0,(r_i-r_j)/dist))
+		if (dist<8D0.and.a(i_a)%index/=a(j_a)%index) then
+			if (atmrad(i_a)>0D0.and.atmrad(j_a)>0D0.and.abs(atmrad(i_a)-atmrad(j_a))>1D-12) then
+				chi=atmrad(i_a)/atmrad(j_a)
+				uij=(chi-1D0)/(chi+1D0)
+				denom=uij*uij-1D0
+				if (abs(denom)>1D-12) then
+					aval=uij/denom
+				else if (uij>0D0) then
+					aval=-0.5D0
+				else
+					aval=0.5D0
+				end if
+				if (aval>0.5D0) then
+					aval=0.5D0
+				else if (aval<-0.5D0) then
+					aval=-0.5D0
+				end if
+				rmiu_l=max(-1D0,min(1D0,rmiu_l+aval*(1D0-rmiu_l*rmiu_l)))
+			end if
+		end if
+	end if
+	if (nbeckeiter==3) then
+		tmps_l=rmiu_l*(1.5D0-0.5D0*rmiu_l*rmiu_l)
+		tmps_l=tmps_l*(1.5D0-0.5D0*tmps_l*tmps_l)
+		tmps_l=tmps_l*(1.5D0-0.5D0*tmps_l*tmps_l)
+	else
+		tmps_l=rmiu_l
+		do iter=1,nbeckeiter
+			tmps_l=tmps_l*(1.5D0-0.5D0*tmps_l*tmps_l)
+		end do
+	end if
+	becke_pair_s=0.5D0*(1D0-tmps_l)
+	end function
 end subroutine
 
 

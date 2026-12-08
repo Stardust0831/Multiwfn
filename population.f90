@@ -8,7 +8,7 @@
 !genHirshfeld !A routine directly return Hirshfeld charge based on built-in density
 !MBIS !Calculate MBIS charges, including interface
 !Note: ESP fitting charge routines (fitESP, RESP, REPEAT, etc.) are in population_ESP.f90
-!Note: Geometry-based charge routines (EEM, gasteiger, QEq/EQEq, EEQBC, etc.) are in population_geom.f90
+!Note: Geometry-based charge routines (EEM, gasteiger, QEq/EQEq, EEQBC, MMFF94, etc.) are in population_geom.f90
 
 
 !----------- Interface of various population analyses methods
@@ -63,10 +63,12 @@ else
         write(*,*) "24 Charge Equilibration (QEq) and EQEq atomic charges"
         write(*,*) "25 Bond capacity electronegativity equilibration (EEQBC) atomic charge"
         write(*,*) "26 Repeating Electrostatic Potential Extracted Atomic (REPEAT) charge"
+        write(*,*) "27 Hu-Lu-Yang (HLY) ESP fitting atomic charge"
+        write(*,*) "28 Merck Molecular Force Field 94 (MMFF94) atomic charge"
 		!write(*,*) "50 Generate input file of uESE code"
 		read(*,*) ipopsel
 		
-        if (ifPBC/=0.and.(ipopsel==2.or.ipopsel==10.or.ipopsel==11.or.ipopsel==12.or.ipopsel==13.or.ipopsel==18)) then
+        if (ifPBC/=0.and.(ipopsel==2.or.ipopsel==10.or.ipopsel==11.or.ipopsel==12.or.ipopsel==13.or.ipopsel==18.or.ipopsel==27)) then
 			write(*,*) "Error: This method currently does not support periodic wavefunction!"
             write(*,*) "Press ENTER button to return"
 			read(*,*)
@@ -280,6 +282,10 @@ else
 			call EEQBC
 		else if (ipopsel==26) then !REPEAT
 			call REPEAT
+		else if (ipopsel==27) then !HLY
+			call fitESP(3)
+		else if (ipopsel==28) then !MMFF94
+			call MMFF94
 		end if
 		if (imodwfnold==1.and.(ipopsel==1.or.ipopsel==2.or.ipopsel==6.or.ipopsel==11)) then !1,2,6,11 are the methods need to reload the initial wavefunction
 			write(*,"(a)") " Note: The wavefunction file has been reloaded, your previous modifications on occupation number will be ignored"

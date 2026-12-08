@@ -3,6 +3,7 @@
 !gasteiger !Calculate Gasteiger (PEOE) charges
 !QEq !Calculate Charge Equilibration (QEq) and EQEq charges, including interface and shared PBC/solver helpers
 !EEQBC !Calculate EEQBC charges, including interface (calcEEQBC_core, genEEQBCparm, eeqbc_rvdw)
+!MMFF94 !Calculate MMFF94 atomic charges from elements, 3D coordinates, and net charge (calcMMFF94_core, mmff94_to_sybyl, mmff94_perceive_3d, mmff94_core, mmff94_load_params)
 
 
 !!----------------------------------------
@@ -3832,3 +3833,5213 @@ else
     eeqbc_rvdw=dble(ivdw2(idx-2700))/10000D0
 end if
 end function
+
+
+
+
+
+
+
+
+!!------------------------------------------------------------------------------
+!!--------- Calculate MMFF94 atomic charges (0D & 1D/2D/3D PBC) ----------------
+!! Reference: T. A. Halgren, J. Comput. Chem., 17, 490-641 (1996)
+!! Infers covalent connectivity, Kekule bond orders, formal charges, rings,
+!! MMFF94 aromaticity, atom types, bond types, and partial charges from
+!! atomic elements, 3D coordinates, overall net charge, and cell vectors (when
+!! PBC is present; or cross-cell connectivity from .mol/.mol2 when cell info
+!! is absent).
+!!------------------------------------------------------------------------------
+subroutine MMFF94
+use defvar
+use util
+implicit none
+integer :: eleidx(ncenter),mmff_type(ncenter),fchg_int(ncenter)
+real*8 :: xyz_bohr(3,ncenter),qarr(ncenter),mmff_fchg(ncenter),dipvec(3),cellv(3,3)
+integer :: maxbond,nbond,chgnet_int,q_nat,warn_mask,npbci_fb,n_xcell_conn,ierr
+integer :: isel,iatm,iprtbnd,k,n_untyped,conn_dim
+integer,allocatable :: b_i(:),b_j(:),b_shift(:,:),bo_kek(:)
+logical,allocatable :: atm_arom(:),bnd_arom(:),b_long(:)
+logical :: use_conn_in
+integer*2 :: dummy_conn(1,1)
+character(len=6) :: sym_tab(99),sym_cur
+character(len=8) :: typ_str
+character(len=2) :: bstr
+real*8 :: tmpchg,dipnorm
+
+write(*,*)
+write(*,"(a)") " Citation of MMFF94 method: T. A. Halgren, J. Comput. Chem., 17, 490-641 (1996)"
+write(*,"(a)") " Supported elements: Covalently bonded H, C, N, O, F, Si, P, S, Cl, Br, I, as well as &
+&isolated monoatomic ions (Li+, Na+, K+, Mg2+, Ca2+, Fe2+, Fe3+, Cu+, Cu2+, Zn2+, F-, Cl-, Br-)."
+write(*,"(a)") " Note: Connectivity, bond orders, formal charges, and aromaticity are perceived &
+&from atomic elements, 3D coordinates, overall net charge, and cell vectors (if present)."
+
+!Determine default net charge from loaded file information if available
+if (loadcharge/=-99) then
+    chgnet_int=loadcharge
+else if (nelec>0D0) then
+    tmpchg=sum(a(:)%charge)-nelec
+    chgnet_int=nint(tmpchg)
+else
+    chgnet_int=0
+end if
+
+do iatm=1,ncenter
+    eleidx(iatm)=a(iatm)%index
+    xyz_bohr(1,iatm)=a(iatm)%x
+    xyz_bohr(2,iatm)=a(iatm)%y
+    xyz_bohr(3,iatm)=a(iatm)%z
+end do
+cellv(:,1)=cellv1(:)
+cellv(:,2)=cellv2(:)
+cellv(:,3)=cellv3(:)
+dummy_conn=0_2
+
+iprtbnd=0
+
+MMFF94cyc: do while(.true.)
+    write(*,*)
+    call menutitle("Merck Molecular Force Field 94 (MMFF94) atomic charges",10,1)
+    write(*,*) "-1 Return"
+    write(*,*) " 0 Start MMFF94 charge calculation"
+    write(*,"(a,i5)") "  1 Set net charge of system, current:",chgnet_int
+    if (iprtbnd==0) then
+        write(*,*) " 2 Toggle printing perceived bonds and formal charges, current: No"
+    else
+        write(*,*) " 2 Toggle printing perceived bonds and formal charges, current: Yes"
+    end if
+    read(*,*) isel
+
+    if (isel==-1) then
+        return
+    else if (isel==1) then
+        write(*,*) "Input integer net charge of the system, e.g. 0, -1, or 1"
+        read(*,*) chgnet_int
+    else if (isel==2) then
+        iprtbnd=1-iprtbnd
+    else if (isel==0) then
+        if (ifPBC==3) then
+            write(*,"(/,a)") " 3D periodic boundary condition is enabled (cell-crossing bonds are perceived)."
+        else if (ifPBC==2) then
+            write(*,"(/,a)") " 2D periodic boundary condition is enabled (cell-crossing bonds are perceived)."
+        else if (ifPBC==1) then
+            write(*,"(/,a)") " 1D periodic boundary condition is enabled (cell-crossing bonds are perceived)."
+        end if
+
+        maxbond=max(64,8*ncenter)
+        allocate(b_i(maxbond),b_j(maxbond),b_shift(3,maxbond),bo_kek(maxbond))
+        allocate(atm_arom(ncenter),bnd_arom(maxbond),b_long(maxbond))
+
+        use_conn_in = (ifPBC==0 .and. allocated(connmat) .and. (ifiletype==11 .or. ifiletype==13))
+
+        write(*,*) "Perceiving molecular topology and calculating MMFF94 charges..."
+        if (use_conn_in) then
+            conn_dim = ncenter
+            call calcMMFF94_core(ncenter,eleidx,xyz_bohr,chgnet_int,.true., &
+                 ifPBC,cellv,.true.,conn_dim,connmat,maxbond, &
+                 nbond,b_i,b_j,b_shift,bo_kek,fchg_int,atm_arom,bnd_arom,b_long, &
+                 mmff_type,mmff_fchg,qarr,sym_tab,warn_mask,q_nat,npbci_fb,n_xcell_conn,ierr)
+        else
+            conn_dim = 1
+            call calcMMFF94_core(ncenter,eleidx,xyz_bohr,chgnet_int,.true., &
+                 ifPBC,cellv,.false.,conn_dim,dummy_conn,maxbond, &
+                 nbond,b_i,b_j,b_shift,bo_kek,fchg_int,atm_arom,bnd_arom,b_long, &
+                 mmff_type,mmff_fchg,qarr,sym_tab,warn_mask,q_nat,npbci_fb,n_xcell_conn,ierr)
+        end if
+
+        if (ierr==2) then
+            write(*,*) "Error: Overlapping atoms detected (interatomic distance < 0.25 Angstrom)!"
+            deallocate(b_i,b_j,b_shift,bo_kek,atm_arom,bnd_arom,b_long)
+            cycle MMFF94cyc
+        else if (ierr==3) then
+            write(*,*) "Error: Perceived number of bonds exceeded internal buffer!"
+            deallocate(b_i,b_j,b_shift,bo_kek,atm_arom,bnd_arom,b_long)
+            cycle MMFF94cyc
+        end if
+
+        if (ifPBC==0 .and. n_xcell_conn>0) then
+            write(*,"(a,i0,a)") " Note: Periodic connectivity detected from input file bond table (", &
+                  n_xcell_conn," cross-cell bond(s))."
+        end if
+
+        !Report any reliability / ambiguity warnings clearly
+        call mmff94_print_warnings(ncenter,eleidx,mmff_type,qarr,chgnet_int,q_nat,warn_mask,npbci_fb,n_untyped)
+
+        if (iprtbnd==1) then
+            write(*,"(/,' Perceived covalent bonds (total:',i6,'):')") nbond
+            do k=1,nbond
+                if (bnd_arom(k)) then
+                    bstr="ar"
+                else if (bo_kek(k)==2) then
+                    bstr="2 "
+                else if (bo_kek(k)==3) then
+                    bstr="3 "
+                else
+                    bstr="1 "
+                end if
+                if (any(b_shift(:,k)/=0)) then
+                    write(*,"(i6,':',i6,'(',a2,') -',i6,'(',a2,')  order=',a2,'  [cell shift:',i3,',',i3,',',i3,']')") &
+                          k,b_i(k),ind2name(eleidx(b_i(k))),b_j(k),ind2name(eleidx(b_j(k))),bstr, &
+                          b_shift(1,k),b_shift(2,k),b_shift(3,k)
+                else if (b_long(k)) then
+                    write(*,"(i6,':',i6,'(',a2,') -',i6,'(',a2,')  order=',a2,'  [cross-cell from input]')") &
+                          k,b_i(k),ind2name(eleidx(b_i(k))),b_j(k),ind2name(eleidx(b_j(k))),bstr
+                else
+                    write(*,"(i6,':',i6,'(',a2,') -',i6,'(',a2,')  order=',a2)") &
+                          k,b_i(k),ind2name(eleidx(b_i(k))),b_j(k),ind2name(eleidx(b_j(k))),bstr
+                end if
+            end do
+        end if
+
+        if (n_untyped>0) then
+            write(*,"(/,' Error:',i5,' atom(s) could not be assigned valid MMFF94 atom types!')") n_untyped
+            do iatm=1,ncenter
+                if (mmff_type(iatm)==0) then
+                    write(*,"('   Untyped atom:',i6,'(',a2,')  formal charge=',i3)") &
+                          iatm,ind2name(eleidx(iatm)),fchg_int(iatm)
+                end if
+            end do
+            write(*,"(a)") " MMFF94 charges cannot be reliably computed for this system."
+            deallocate(b_i,b_j,b_shift,bo_kek,atm_arom,bnd_arom,b_long)
+            cycle MMFF94cyc
+        end if
+
+        write(*,*)
+        write(*,"(a)") "    Atom     MMFF94 type   Formal chg   MMFF94 charge"
+        do iatm=1,ncenter
+            if (mmff_type(iatm)>=1.and.mmff_type(iatm)<=99) then
+                sym_cur=sym_tab(mmff_type(iatm))
+            else
+                sym_cur="UNKN  "
+            end if
+            typ_str="(" // trim(adjustl(sym_cur)) // ")"
+            write(*,"(i6,'(',a2,')',3x,i3,1x,a8,2x,f10.4,3x,f13.8)") &
+                  iatm,ind2name(eleidx(iatm)),mmff_type(iatm),typ_str,mmff_fchg(iatm),qarr(iatm)
+        end do
+        write(*,"(/,' Sum of atomic charges:',f14.8)") sum(qarr(:))
+        if (abs(sum(qarr(:))-dble(chgnet_int))>1D-3) then
+            write(*,"(a,i0,a)") " WARNING: Sum of MMFF94 charges does not match specified net charge (",chgnet_int, &
+            ")! Calculated MMFF94 charges may be unreliable due to perception ambiguity or missing hydrogens."
+        end if
+        if (ifPBC==0.and.n_xcell_conn==0.and.chgnet_int==0.and.abs(sum(qarr(:)))<1D-3) then
+            dipvec(1)=sum(qarr(:)*xyz_bohr(1,:))
+            dipvec(2)=sum(qarr(:)*xyz_bohr(2,:))
+            dipvec(3)=sum(qarr(:)*xyz_bohr(3,:))
+            dipnorm=sqrt(sum(dipvec(:)**2))*au2debye
+            write(*,"(' Dipole moment (X/Y/Z):',3f10.4,' Debye   Total:',f10.4,' Debye')") &
+                  dipvec(:)*au2debye,dipnorm
+        end if
+        if (allocated(frag1)) then
+            write(*,"(' Fragment charge:',f14.8)") sum(qarr(frag1))
+        end if
+        call outatmchg(10,qarr(:))
+        deallocate(b_i,b_j,b_shift,bo_kek,atm_arom,bnd_arom,b_long)
+    end if
+end do MMFF94cyc
+end subroutine
+
+
+!!---- Print human-readable MMFF94 perception/reliability warnings
+subroutine mmff94_print_warnings(natm,eleidx,mmff_type,qarr,chgnet_int,q_nat,warn_mask,npbci_fb,n_untyped)
+implicit none
+integer,intent(in) :: natm,eleidx(natm),mmff_type(natm),chgnet_int,q_nat,warn_mask,npbci_fb
+real*8,intent(in) :: qarr(natm)
+integer,intent(out) :: n_untyped
+integer :: i
+
+n_untyped = 0
+do i = 1, natm
+    if (mmff_type(i) == 0) n_untyped = n_untyped + 1
+end do
+
+if (warn_mask == 0 .and. npbci_fb == 0 .and. n_untyped == 0) return
+write(*,*)
+if (btest(warn_mask, 0)) then
+    write(*,"(a)") " WARNING: Non-organic or metal atom(s) detected. MMFF94 is primarily parameterized for &
+    &organic molecules (H,C,N,O,F,Si,P,S,Cl,Br,I) and selected monoatomic ions."
+end if
+if (btest(warn_mask, 1)) then
+    write(*,"(a)") " WARNING: Abnormal atomic coordination detected (possible missing hydrogens or distorted &
+    &geometry). MMFF94 requires all hydrogens to be explicitly present."
+end if
+if (btest(warn_mask, 2)) then
+    write(*,"(a,i0,a,i0,a)") " WARNING: Specified net charge (",chgnet_int, &
+    ") differs from natural closed-shell valence (",q_nat, &
+    "). Please verify net charge and protonation state; results may be unreliable."
+end if
+if (btest(warn_mask, 3)) then
+    write(*,"(a,i0,a)") " WARNING: Could not find an exact closed-shell Lewis assignment matching net charge (", &
+    chgnet_int,"). Possible radical, missing hydrogens, distorted geometry, or incorrect net charge. &
+    &Fallback assignment was used; calculated MMFF94 charges may be unreliable!"
+end if
+if (btest(warn_mask, 4)) then
+    write(*,"(a)") " WARNING: Competing near-equivalent bond-order / formal-charge assignments were detected. &
+    &Calculated MMFF94 charges may be unreliable due to resonance/electronic ambiguity."
+end if
+if (npbci_fb > 0) then
+    write(*,"(a,i0,a)") " Note: Empirical partial bond charge increments (MMFFPBCI) were used for ",npbci_fb, &
+    " bond(s) absent from MMFFCHG."
+end if
+end subroutine
+
+
+!!---- Pure external computational core for MMFF94 (also shared by outmol / outmol2).
+!!     Supports 0D isolated molecules, 1D/2D/3D periodic cells (with automatic minimal
+!!     supercell expansion for small covalently bonded cells), and periodic cross-cell
+!!     connectivity from .mol/.mol2 input bond tables when cell vectors are absent.
+!!     ierr = 0: full MMFF94 typing & charges succeeded
+!!            1: topology perceived, but >=1 atom could not be MMFF94-typed (useful for .mol/.mol2)
+!!            2: overlapping atoms (< 0.25 A)
+!!            3: maxbond buffer overflow
+subroutine calcMMFF94_core(natm,eleidx,xyz_bohr,chgnet_int,skip_metal_bonds, &
+                           pbc_dim_in,cellv_bohr,use_conn_in,conn_dim,conn_in,maxbond, &
+                           nbond,b_i,b_j,b_shift,bo_kek,fchg_int,atm_arom,bnd_arom,b_long, &
+                           mmff_type,mmff_fchg,qarr,sym_tab,warn_mask,q_nat,npbci_fb, &
+                           n_xcell_conn,ierr)
+implicit none
+integer,intent(in) :: natm,eleidx(natm),chgnet_int,pbc_dim_in,conn_dim,maxbond
+real*8,intent(in) :: xyz_bohr(3,natm),cellv_bohr(3,3)
+logical,intent(in) :: skip_metal_bonds,use_conn_in
+integer*2,intent(in) :: conn_in(conn_dim,conn_dim)
+integer,intent(out) :: nbond,b_i(maxbond),b_j(maxbond),b_shift(3,maxbond),bo_kek(maxbond)
+integer,intent(out) :: fchg_int(natm),mmff_type(natm),warn_mask,q_nat,npbci_fb,n_xcell_conn,ierr
+logical,intent(out) :: atm_arom(natm),bnd_arom(maxbond),b_long(maxbond)
+real*8,intent(out) :: mmff_fchg(natm),qarr(natm)
+character(len=6),intent(out) :: sym_tab(99)
+
+real*8,parameter :: b2a_loc = 0.529177210903D0
+integer :: prop_tab(8,99),pbc_dim
+real*8 :: pbci_tab(99),fcadj_tab(99),bci_tab(0:1,99,99)
+logical :: bci_has(0:1,99,99),pbc_ok
+real*8 :: cellv_ang(3,3),ginv(3,3),cell_h(3)
+real*8,allocatable :: xyz_ang(:,:),b_len(:)
+
+! Minimal supercell variables (used only for small covalently bonded periodic unit cells)
+logical :: axis_bonded(3),axis_self(3),axis_multi(3),has_self_or_multi
+integer :: rep(3),rep_min(3),p,k,k2,n_cells,n_sup,nb_sup,c1,c2,c3,t1,t2,t3,w1,w2,w3
+integer :: s1,s2,s3,idx_u,idx_v,e_sup,i,cell_id,chg_sup,q_nat_sup,npbci_sup,best_p
+integer,allocatable :: ele_sup(:),bi_sup(:),bj_sup(:),bsh_sup(:,:),bo_sup(:)
+integer,allocatable :: fchg_sup(:),mtype_sup(:),unit_edge_map(:)
+real*8,allocatable :: xyz_sup(:,:),blen_sup(:),mfchg_sup(:),q_sup(:)
+logical,allocatable :: aarom_sup(:),barom_sup(:),blong_sup(:)
+real*8 :: cellv_sup(3,3),shift_vec(3)
+
+nbond = 0; b_i = 0; b_j = 0; b_shift = 0; bo_kek = 1
+fchg_int = 0; atm_arom = .false.; bnd_arom = .false.; b_long = .false.
+mmff_type = 0; mmff_fchg = 0.0D0; qarr = 0.0D0
+warn_mask = 0; q_nat = chgnet_int; npbci_fb = 0; n_xcell_conn = 0; ierr = 0
+
+call mmff94_load_params(prop_tab,pbci_tab,fcadj_tab,bci_tab,bci_has,sym_tab)
+
+allocate(xyz_ang(3,natm), b_len(maxbond))
+xyz_ang = xyz_bohr * b2a_loc
+cellv_ang = cellv_bohr * b2a_loc
+b_len = 0.0D0
+
+pbc_dim = pbc_dim_in
+cell_h = 1.0D30
+ginv = 0.0D0
+if (pbc_dim > 0) then
+    call mmff94_pbc_metric(pbc_dim, cellv_ang, ginv, cell_h, pbc_ok)
+    if (.not. pbc_ok) pbc_dim = 0
+end if
+
+! Step 1: Perceive covalent connectivity (0D, 1D/2D/3D PBC, or cross-cell connmat)
+call mmff94_perceive_conn_pbc(natm,eleidx,xyz_ang,skip_metal_bonds, &
+     pbc_dim,cellv_ang,ginv,cell_h,use_conn_in,conn_dim,conn_in,maxbond, &
+     nbond,b_i,b_j,b_shift,b_len,b_long,n_xcell_conn,ierr)
+if (ierr /= 0) then
+    deallocate(xyz_ang, b_len)
+    return
+end if
+
+! Step 2: Check whether a small covalently bonded periodic cell needs minimal supercell expansion
+rep = 1
+rep_min = 1
+if (pbc_dim > 0 .and. nbond > 0) then
+    axis_bonded = .false.
+    axis_self = .false.
+    axis_multi = .false.
+    has_self_or_multi = .false.
+    do k = 1, nbond
+        do p = 1, pbc_dim
+            if (b_shift(p, k) /= 0) axis_bonded(p) = .true.
+        end do
+        if (b_i(k) == b_j(k)) then
+            has_self_or_multi = .true.
+            do p = 1, pbc_dim
+                if (b_shift(p, k) /= 0) axis_self(p) = .true.
+            end do
+        end if
+    end do
+    do k = 1, nbond - 1
+        do k2 = k + 1, nbond
+            if (b_i(k) == b_i(k2) .and. b_j(k) == b_j(k2)) then
+                has_self_or_multi = .true.
+                do p = 1, pbc_dim
+                    if (b_shift(p, k) /= b_shift(p, k2)) axis_multi(p) = .true.
+                end do
+            end if
+        end do
+    end do
+
+    do p = 1, pbc_dim
+        if (.not. axis_bonded(p)) cycle
+        if (axis_self(p)) then
+            rep_min(p) = 3
+        else if (axis_multi(p)) then
+            rep_min(p) = 2
+        else
+            rep_min(p) = 1
+        end if
+        if (cell_h(p) < 10.0D0 .or. axis_self(p) .or. axis_multi(p)) then
+            rep(p) = max(3, ceiling(10.0D0 / max(0.5D0, cell_h(p))))
+        end if
+    end do
+
+    ! Keep supercell size tractable for very large unit cells with one short axis
+    do while (natm * rep(1) * rep(2) * rep(3) > 1500)
+        best_p = 0
+        do p = 1, pbc_dim
+            if (rep(p) > rep_min(p)) then
+                if (best_p == 0) then
+                    best_p = p
+                else if (rep(p) > rep(best_p)) then
+                    best_p = p
+                end if
+            end if
+        end do
+        if (best_p == 0) exit
+        rep(best_p) = rep(best_p) - 1
+    end do
+
+    ! Ensure even electron count in replicated supercell if unit cell had odd electron count
+    n_cells = rep(1) * rep(2) * rep(3)
+    if (n_cells > 1 .and. mod(sum(eleidx) - chgnet_int, 2) /= 0 .and. mod(n_cells, 2) /= 0) then
+        best_p = 0
+        do p = 1, pbc_dim
+            if (rep(p) > 1) then
+                if (best_p == 0) then
+                    best_p = p
+                else if (rep(p) < rep(best_p)) then
+                    best_p = p
+                end if
+            end if
+        end do
+        if (best_p > 0) then
+            if (natm * (n_cells / rep(best_p)) * (rep(best_p) + 1) <= 2000) then
+                rep(best_p) = rep(best_p) + 1
+            end if
+        end if
+    end if
+end if
+
+n_cells = rep(1) * rep(2) * rep(3)
+
+if (n_cells == 1) then
+    call calcMMFF94_graph_solve(natm,eleidx,xyz_ang,chgnet_int,pbc_dim,cellv_ang, &
+         nbond,b_i(1:max(1,nbond)),b_j(1:max(1,nbond)),b_shift(:,1:max(1,nbond)), &
+         b_len(1:max(1,nbond)),b_long(1:max(1,nbond)), &
+         prop_tab,pbci_tab,fcadj_tab,bci_tab,bci_has, &
+         bo_kek(1:max(1,nbond)),fchg_int,atm_arom,bnd_arom(1:max(1,nbond)), &
+         mmff_type,mmff_fchg,qarr,warn_mask,q_nat,npbci_fb,ierr)
+else
+    ! Build minimal periodic supercell (origin cell (0,0,0) occupies indices 1..natm)
+    n_sup = natm * n_cells
+    nb_sup = nbond * n_cells
+    allocate(ele_sup(n_sup), xyz_sup(3,n_sup), fchg_sup(n_sup), mtype_sup(n_sup))
+    allocate(mfchg_sup(n_sup), q_sup(n_sup), aarom_sup(n_sup))
+    allocate(bi_sup(max(1,nb_sup)), bj_sup(max(1,nb_sup)), bsh_sup(3,max(1,nb_sup)))
+    allocate(blen_sup(max(1,nb_sup)), blong_sup(max(1,nb_sup)))
+    allocate(bo_sup(max(1,nb_sup)), barom_sup(max(1,nb_sup)), unit_edge_map(max(1,nbond)))
+
+    cellv_sup = cellv_ang
+    do p = 1, pbc_dim
+        cellv_sup(:, p) = dble(rep(p)) * cellv_ang(:, p)
+    end do
+
+    do c3 = 0, rep(3) - 1
+        do c2 = 0, rep(2) - 1
+            do c1 = 0, rep(1) - 1
+                cell_id = (c3 * rep(2) + c2) * rep(1) + c1
+                shift_vec = dble(c1) * cellv_ang(:,1) + dble(c2) * cellv_ang(:,2) + dble(c3) * cellv_ang(:,3)
+                do i = 1, natm
+                    idx_u = cell_id * natm + i
+                    ele_sup(idx_u) = eleidx(i)
+                    xyz_sup(:, idx_u) = xyz_ang(:, i) + shift_vec(:)
+                end do
+            end do
+        end do
+    end do
+
+    e_sup = 0
+    unit_edge_map = 1
+    do c3 = 0, rep(3) - 1
+        do c2 = 0, rep(2) - 1
+            do c1 = 0, rep(1) - 1
+                cell_id = (c3 * rep(2) + c2) * rep(1) + c1
+                do k = 1, nbond
+                    t1 = c1 + b_shift(1, k)
+                    t2 = c2 + b_shift(2, k)
+                    t3 = c3 + b_shift(3, k)
+                    w1 = modulo(t1, rep(1)); s1 = (t1 - w1) / rep(1)
+                    w2 = modulo(t2, rep(2)); s2 = (t2 - w2) / rep(2)
+                    w3 = modulo(t3, rep(3)); s3 = (t3 - w3) / rep(3)
+                    idx_u = cell_id * natm + b_i(k)
+                    idx_v = ((w3 * rep(2) + w2) * rep(1) + w1) * natm + b_j(k)
+                    e_sup = e_sup + 1
+                    if (idx_u <= idx_v) then
+                        bi_sup(e_sup) = idx_u
+                        bj_sup(e_sup) = idx_v
+                        bsh_sup(1, e_sup) = s1
+                        bsh_sup(2, e_sup) = s2
+                        bsh_sup(3, e_sup) = s3
+                    else
+                        bi_sup(e_sup) = idx_v
+                        bj_sup(e_sup) = idx_u
+                        bsh_sup(1, e_sup) = -s1
+                        bsh_sup(2, e_sup) = -s2
+                        bsh_sup(3, e_sup) = -s3
+                    end if
+                    blen_sup(e_sup) = b_len(k)
+                    blong_sup(e_sup) = b_long(k)
+                    if (cell_id == 0) unit_edge_map(k) = e_sup
+                end do
+            end do
+        end do
+    end do
+
+    chg_sup = chgnet_int * n_cells
+    call calcMMFF94_graph_solve(n_sup,ele_sup,xyz_sup,chg_sup,pbc_dim,cellv_sup, &
+         nb_sup,bi_sup,bj_sup,bsh_sup,blen_sup,blong_sup, &
+         prop_tab,pbci_tab,fcadj_tab,bci_tab,bci_has, &
+         bo_sup,fchg_sup,aarom_sup,barom_sup, &
+         mtype_sup,mfchg_sup,q_sup,warn_mask,q_nat_sup,npbci_sup,ierr)
+
+    ! Map supercell results back to the unit cell (averaging charges across periodic images)
+    mmff_fchg = 0.0D0
+    qarr = 0.0D0
+    do i = 1, natm
+        mmff_type(i) = mtype_sup(i)
+        fchg_int(i) = fchg_sup(i)
+        atm_arom(i) = aarom_sup(i)
+        do cell_id = 0, n_cells - 1
+            idx_u = cell_id * natm + i
+            mmff_fchg(i) = mmff_fchg(i) + mfchg_sup(idx_u)
+            qarr(i) = qarr(i) + q_sup(idx_u)
+        end do
+        mmff_fchg(i) = mmff_fchg(i) / dble(n_cells)
+        qarr(i) = qarr(i) / dble(n_cells)
+    end do
+    do k = 1, nbond
+        bo_kek(k) = bo_sup(unit_edge_map(k))
+        bnd_arom(k) = barom_sup(unit_edge_map(k))
+    end do
+    q_nat = nint(dble(q_nat_sup) / dble(n_cells))
+    npbci_fb = nint(dble(npbci_sup) / dble(n_cells))
+
+    deallocate(ele_sup,xyz_sup,fchg_sup,mtype_sup,mfchg_sup,q_sup,aarom_sup)
+    deallocate(bi_sup,bj_sup,bsh_sup,blen_sup,blong_sup,bo_sup,barom_sup,unit_edge_map)
+end if
+
+deallocate(xyz_ang, b_len)
+end subroutine
+
+
+!!---- Solve MMFF94 bond orders, formal charges, rings, aromaticity, atom types,
+!!     and partial charges on a simple (no self/parallel edges) molecular or periodic graph.
+subroutine calcMMFF94_graph_solve(natm,eleidx,xyz_ang,chgnet_int,pbc_dim,cellv_ang, &
+                                  nbond,b_i,b_j,b_shift,b_len,b_long, &
+                                  prop_tab,pbci_tab,fcadj_tab,bci_tab,bci_has, &
+                                  bo_kek,fchg_int,atm_arom,bnd_arom, &
+                                  mmff_type,mmff_fchg,qarr,warn_mask,q_nat,npbci_fb,ierr)
+implicit none
+integer,intent(in) :: natm,eleidx(natm),chgnet_int,pbc_dim,nbond
+real*8,intent(in) :: xyz_ang(3,natm),cellv_ang(3,3)
+integer,intent(in) :: b_i(max(1,nbond)),b_j(max(1,nbond)),b_shift(3,max(1,nbond))
+real*8,intent(in) :: b_len(max(1,nbond))
+logical,intent(in) :: b_long(max(1,nbond))
+integer,intent(in) :: prop_tab(8,99)
+real*8,intent(in) :: pbci_tab(99),fcadj_tab(99),bci_tab(0:1,99,99)
+logical,intent(in) :: bci_has(0:1,99,99)
+integer,intent(out) :: bo_kek(max(1,nbond)),fchg_int(natm),mmff_type(natm)
+logical,intent(out) :: atm_arom(natm),bnd_arom(max(1,nbond))
+real*8,intent(out) :: mmff_fchg(natm),qarr(natm)
+integer,intent(out) :: warn_mask,q_nat,npbci_fb,ierr
+
+integer,parameter :: maxnb = 12, maxrlen = 32
+integer,allocatable :: nnb(:),nb_atm(:,:),nb_bnd(:,:)
+integer :: maxring,nring,ierr_type
+integer,allocatable :: ring_len(:),ring_atms(:,:)
+logical,allocatable :: ring_arom(:)
+
+bo_kek = 1; fchg_int = 0; atm_arom = .false.; bnd_arom = .false.
+mmff_type = 0; mmff_fchg = 0.0D0; qarr = 0.0D0
+warn_mask = 0; q_nat = chgnet_int; npbci_fb = 0; ierr = 0
+
+call mmff94_perceive_3d(natm,eleidx,xyz_ang,chgnet_int,pbc_dim,cellv_ang, &
+     nbond,b_i,b_j,b_shift,b_len,b_long,bo_kek,fchg_int,warn_mask,q_nat)
+
+call mmff94_cleanup_hypervalent(natm,eleidx,nbond,b_i,b_j,bo_kek,fchg_int)
+
+allocate(nnb(natm), nb_atm(maxnb, natm), nb_bnd(maxnb, natm))
+call mmff94_build_adj(natm,nbond,b_i,b_j,maxnb,nnb,nb_atm,nb_bnd)
+
+maxring = max(512, 8 * natm)
+allocate(ring_len(maxring), ring_atms(maxrlen, maxring), ring_arom(maxring))
+
+call mmff94_find_rings(natm,nbond,b_i,b_j,b_shift,b_long,maxnb,nnb,nb_atm,nb_bnd, &
+                       maxring,maxrlen,nring,ring_len,ring_atms)
+call mmff94_set_aromaticity(natm,eleidx,nbond,b_i,b_j,bo_kek,fchg_int, &
+     maxnb,nnb,nb_atm,nb_bnd,nring,ring_len,ring_atms,maxrlen, &
+     atm_arom,bnd_arom,ring_arom)
+call mmff94_assign_types(natm,eleidx,nbond,b_i,b_j,bo_kek,fchg_int, &
+     maxnb,nnb,nb_atm,nb_bnd,nring,ring_len,ring_atms,maxrlen, &
+     atm_arom,bnd_arom,ring_arom,mmff_type,ierr_type)
+
+if (ierr_type == 0) then
+    call mmff94_compute_charges(natm,eleidx,nbond,b_i,b_j,bo_kek,fchg_int, &
+         maxnb,nnb,nb_atm,nb_bnd,nring,ring_len,ring_atms,maxrlen, &
+         atm_arom,bnd_arom,mmff_type,prop_tab,pbci_tab,fcadj_tab,bci_tab,bci_has, &
+         mmff_fchg,qarr,npbci_fb)
+else
+    ierr = 1
+end if
+
+deallocate(nnb, nb_atm, nb_bnd, ring_len, ring_atms, ring_arom)
+end subroutine
+
+
+!!---- Map perceived MMFF94 / topological information to TRIPOS Sybyl atom types
+!!     and TRIPOS bond types ('1', '2', '3', 'ar', 'am') for .mol2 export.
+subroutine mmff94_to_sybyl(natm,eleidx,elename,maxbond,nbond,b_i,b_j,bo_kek,atm_arom,bnd_arom, &
+                           mmff_type,syb_atm,syb_bnd)
+implicit none
+integer,intent(in) :: natm,eleidx(natm),maxbond,nbond,b_i(maxbond),b_j(maxbond),bo_kek(maxbond)
+character(len=2),intent(in) :: elename(natm)
+logical,intent(in) :: atm_arom(natm),bnd_arom(maxbond)
+integer,intent(in) :: mmff_type(natm)
+character(len=6),intent(out) :: syb_atm(natm)
+character(len=2),intent(out) :: syb_bnd(maxbond)
+
+integer,parameter :: maxnb = 12
+integer :: nnb(natm),nb_atm(maxnb,natm),nb_bnd(maxnb,natm)
+integer :: i,k,u,v,at,z,nTermO,k2,v2
+logical :: has_dbl,has_trp,adj_co_cs,u_co,v_co
+
+call mmff94_build_adj(natm,nbond,b_i,b_j,maxnb,nnb,nb_atm,nb_bnd)
+
+do i = 1, natm
+    z = eleidx(i)
+    at = mmff_type(i)
+    has_dbl = .false.; has_trp = .false.
+    do k = 1, nnb(i)
+        if (bo_kek(nb_bnd(k, i)) == 2) has_dbl = .true.
+        if (bo_kek(nb_bnd(k, i)) == 3) has_trp = .true.
+    end do
+
+    select case (z)
+    case (1)
+        syb_atm(i) = "H     "
+    case (6)
+        if (at == 57 .or. at == 80) then
+            syb_atm(i) = "C.cat "
+        else if (atm_arom(i)) then
+            syb_atm(i) = "C.ar  "
+        else if (nnb(i) == 4) then
+            syb_atm(i) = "C.3   "
+        else if (nnb(i) == 3) then
+            syb_atm(i) = "C.2   "
+        else if (nnb(i) <= 2) then
+            syb_atm(i) = "C.1   "
+        else
+            syb_atm(i) = "C.3   "
+        end if
+    case (7)
+        if (at == 34 .or. at == 68 .or. nnb(i) == 4) then
+            syb_atm(i) = "N.4   "
+        else if (at == 38 .or. at == 58 .or. at == 65 .or. at == 66 .or. &
+                 at == 69 .or. at == 76 .or. at == 79 .or. at == 82) then
+            syb_atm(i) = "N.ar  "
+        else if (at == 10) then
+            ! Distinguish true amide N (N.am) from hydrazone/urea-like N.pl3
+            adj_co_cs = .false.
+            do k = 1, nnb(i)
+                v = nb_atm(k, i)
+                if (eleidx(v) == 6) then
+                    do k2 = 1, nnb(v)
+                        v2 = nb_atm(k2, v)
+                        if ((eleidx(v2) == 8 .or. eleidx(v2) == 16) .and. &
+                            bo_kek(nb_bnd(k2, v)) == 2) adj_co_cs = .true.
+                    end do
+                end if
+            end do
+            if (adj_co_cs) then
+                syb_atm(i) = "N.am  "
+            else
+                syb_atm(i) = "N.pl3 "
+            end if
+        else if (at == 39 .or. at == 40 .or. at == 43 .or. at == 45 .or. &
+                 at == 54 .or. at == 55 .or. at == 56 .or. at == 67 .or. at == 81) then
+            syb_atm(i) = "N.pl3 "
+        else if (at == 42 .or. at == 53 .or. at == 61 .or. has_trp) then
+            syb_atm(i) = "N.1   "
+        else if (at == 9 .or. at == 46 .or. at == 47 .or. at == 48 .or. has_dbl) then
+            syb_atm(i) = "N.2   "
+        else
+            syb_atm(i) = "N.3   "
+        end if
+    case (8)
+        if (at == 32 .and. nnb(i) == 1) then
+            v = nb_atm(1, i)
+            nTermO = 0
+            do k2 = 1, nnb(v)
+                v2 = nb_atm(k2, v)
+                if (eleidx(v2) == 8 .and. nnb(v2) == 1) nTermO = nTermO + 1
+            end do
+            if (nTermO >= 2 .and. (eleidx(v) == 6 .or. eleidx(v) == 15 .or. eleidx(v) == 16)) then
+                syb_atm(i) = "O.co2 "
+            else
+                syb_atm(i) = "O.2   "
+            end if
+        else if (at == 7 .or. (nnb(i) == 1 .and. has_dbl)) then
+            syb_atm(i) = "O.2   "
+        else
+            syb_atm(i) = "O.3   "
+        end if
+    case (16)
+        if (at == 18) then
+            syb_atm(i) = "S.o2  "
+        else if (at == 17 .or. at == 73 .or. at == 74) then
+            syb_atm(i) = "S.o   "
+        else if (at == 16 .or. at == 44 .or. has_dbl) then
+            syb_atm(i) = "S.2   "
+        else
+            syb_atm(i) = "S.3   "
+        end if
+    case (15)
+        syb_atm(i) = "P.3   "
+    case default
+        syb_atm(i) = adjustl(elename(i))//"    "
+    end select
+end do
+
+do k = 1, nbond
+    u = b_i(k); v = b_j(k)
+    if (bnd_arom(k)) then
+        syb_bnd(k) = "ar"
+    else if ((syb_atm(u) == "C.cat " .and. syb_atm(v) == "N.pl3 ") .or. &
+             (syb_atm(v) == "C.cat " .and. syb_atm(u) == "N.pl3 ")) then
+        syb_bnd(k) = "ar"
+    else if ((mmff_type(u) == 41 .and. syb_atm(v) == "O.co2 ") .or. &
+             (mmff_type(v) == 41 .and. syb_atm(u) == "O.co2 ")) then
+        syb_bnd(k) = "ar"
+    else if (bo_kek(k) == 1 .and. ((syb_atm(u) == "N.am  " .and. eleidx(v) == 6) .or. &
+                                   (syb_atm(v) == "N.am  " .and. eleidx(u) == 6))) then
+        u_co = .false.; v_co = .false.
+        if (eleidx(u) == 6) then
+            do i = 1, nnb(u)
+                if ((eleidx(nb_atm(i,u)) == 8 .or. eleidx(nb_atm(i,u)) == 16) .and. &
+                    bo_kek(nb_bnd(i,u)) == 2) u_co = .true.
+            end do
+        end if
+        if (eleidx(v) == 6) then
+            do i = 1, nnb(v)
+                if ((eleidx(nb_atm(i,v)) == 8 .or. eleidx(nb_atm(i,v)) == 16) .and. &
+                    bo_kek(nb_bnd(i,v)) == 2) v_co = .true.
+            end do
+        end if
+        if (u_co .or. v_co) then
+            syb_bnd(k) = "am"
+        else
+            syb_bnd(k) = "1 "
+        end if
+    else if (bo_kek(k) == 2) then
+        syb_bnd(k) = "2 "
+    else if (bo_kek(k) == 3) then
+        syb_bnd(k) = "3 "
+    else
+        syb_bnd(k) = "1 "
+    end if
+end do
+end subroutine
+
+
+!!---- Official MMFF94 parameter tables (MMFFPROP, MMFFPBCI, MMFFCHG, symbols)
+!! Source: T. A. Halgren, J. Comput. Chem., 17, 490-641 (1996); CCL MMFF94 archive
+subroutine mmff94_load_params(prop_tab,pbci_tab,fcadj_tab,bci_tab,bci_has,sym_tab)
+implicit none
+integer,intent(out) :: prop_tab(8,99)
+real*8,intent(out) :: pbci_tab(99),fcadj_tab(99)
+real*8,intent(out) :: bci_tab(0:1,99,99)
+logical,intent(out) :: bci_has(0:1,99,99)
+character(len=6),intent(out) :: sym_tab(99)
+integer :: k,bt,ti,tj
+
+integer,parameter :: nprop = 95
+integer,parameter :: prop_id(nprop) = [ &
+   1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16, &
+  17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32, &
+  33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48, &
+  49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64, &
+  65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80, &
+  81,82,87,88,89,90,91,92,93,94,95,96,97,98,99 ]
+integer,parameter :: prop_dat(8,nprop) = reshape([ &
+   6, 4, 4, 0, 0, 0, 0, 0, &
+   6, 3, 4, 0, 2, 0, 0, 1, &
+   6, 3, 4, 0, 2, 0, 0, 1, &
+   6, 2, 4, 0, 3, 0, 1, 1, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   8, 2, 2, 1, 0, 0, 0, 0, &
+   8, 1, 2, 0, 2, 0, 0, 0, &
+   7, 3, 3, 1, 0, 0, 0, 0, &
+   7, 2, 3, 0, 2, 0, 0, 1, &
+   7, 3, 3, 1, 1, 0, 0, 0, &
+   9, 1, 1, 1, 0, 0, 0, 0, &
+  17, 1, 1, 1, 0, 0, 0, 0, &
+  35, 1, 1, 1, 0, 0, 0, 0, &
+  53, 1, 1, 1, 0, 0, 0, 0, &
+  16, 2, 2, 1, 0, 0, 0, 0, &
+  16, 1, 2, 0, 2, 0, 0, 0, &
+  16, 3, 4, 0, 2, 0, 0, 0, &
+  16, 4, 4, 0, 0, 0, 0, 0, &
+  14, 4, 4, 0, 0, 0, 0, 0, &
+   6, 4, 4, 0, 0, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   6, 4, 4, 0, 0, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+  15, 4, 4, 0, 0, 0, 0, 0, &
+  15, 3, 3, 1, 0, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   6, 3, 4, 0, 2, 0, 0, 1, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   8, 1,12, 1, 1, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   7, 4, 4, 0, 0, 0, 0, 0, &
+   8, 1, 1, 1, 1, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   6, 3, 4, 0, 2, 1, 0, 1, &
+   7, 2, 3, 0, 2, 1, 0, 0, &
+   7, 3, 3, 1, 1, 1, 0, 1, &
+   7, 3, 3, 1, 0, 0, 0, 0, &
+   6, 3, 4, 0, 1, 0, 0, 0, &
+   7, 1, 3, 0, 3, 0, 0, 0, &
+   7, 3, 3, 1, 0, 0, 0, 0, &
+  16, 2, 2, 1, 1, 1, 0, 0, &
+   7, 3, 4, 0, 2, 0, 0, 0, &
+   7, 2, 3, 0, 2, 0, 0, 0, &
+   7, 1, 2, 0, 2, 0, 0, 0, &
+   7, 2, 2, 0, 0, 0, 0, 0, &
+   8, 3, 3, 0, 0, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   8, 2, 3, 0, 2, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+   7, 2, 4, 0, 2, 0, 1, 0, &
+   7, 3, 4, 0, 2, 0, 0, 1, &
+   7, 3,34, 0, 1, 0, 0, 0, &
+   7, 3,34, 0, 1, 0, 0, 0, &
+   6, 3, 4, 0, 2, 0, 0, 1, &
+   7, 3, 4, 0, 1, 1, 0, 1, &
+   8, 2, 2, 1, 1, 1, 0, 0, &
+   6, 1, 3, 0, 3, 0, 0, 0, &
+   7, 2, 4, 0, 3, 0, 1, 0, &
+   7, 2, 2, 1, 0, 0, 0, 0, &
+   6, 3, 4, 0, 2, 1, 0, 1, &
+   6, 3, 4, 0, 2, 1, 0, 1, &
+   7, 2, 3, 0, 2, 1, 0, 0, &
+   7, 2, 3, 0, 2, 1, 0, 0, &
+   7, 3, 4, 0, 2, 0, 0, 1, &
+   7, 4, 4, 0, 0, 0, 0, 0, &
+   7, 3, 4, 0, 1, 1, 0, 0, &
+   8, 2, 2, 1, 0, 0, 0, 0, &
+   1, 1, 1, 0, 0, 0, 0, 0, &
+  16, 1, 1, 1, 1, 0, 0, 0, &
+  16, 3, 3, 0, 0, 0, 0, 0, &
+  16, 2, 4, 0, 2, 0, 0, 0, &
+  15, 2, 3, 0, 2, 0, 0, 1, &
+   7, 2, 2, 1, 0, 0, 0, 0, &
+  17, 4, 4, 0, 0, 0, 0, 0, &
+   6, 3, 4, 0, 2, 1, 0, 1, &
+   7, 2, 3, 0, 2, 1, 0, 0, &
+   6, 3, 4, 0, 2, 0, 0, 1, &
+   7, 3, 4, 0, 1, 1, 0, 1, &
+   7, 3, 4, 0, 1, 1, 0, 0, &
+  26, 0, 0, 0, 0, 0, 0, 0, &
+  26, 0, 0, 0, 0, 0, 0, 0, &
+   9, 0, 0, 0, 0, 0, 0, 0, &
+  17, 0, 0, 0, 0, 0, 0, 0, &
+  35, 0, 0, 0, 0, 0, 0, 0, &
+   3, 0, 0, 0, 0, 0, 0, 0, &
+  11, 0, 0, 0, 0, 0, 0, 0, &
+  19, 0, 0, 0, 0, 0, 0, 0, &
+  30, 0, 0, 0, 0, 0, 0, 0, &
+  20, 0, 0, 0, 0, 0, 0, 0, &
+  29, 0, 0, 0, 0, 0, 0, 0, &
+  29, 0, 0, 0, 0, 0, 0, 0, &
+  12, 0, 0, 0, 0, 0, 0, 0 ], [8,nprop])
+
+integer,parameter :: npbci = 99
+integer,parameter :: pbci_id(npbci) = [ &
+   1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16, &
+  17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32, &
+  33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48, &
+  49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64, &
+  65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80, &
+  81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96, &
+  97,98,99 ]
+real*8,parameter :: pbci_dat(npbci) = [ &
+  0.0000D0,-0.1350D0,-0.0950D0,-0.2000D0,-0.0230D0,-0.2430D0,-0.6870D0,-0.2530D0, &
+  -0.3060D0,-0.2440D0,-0.3170D0,-0.3040D0,-0.2380D0,-0.2080D0,-0.2360D0,-0.4750D0, &
+  -0.1910D0,-0.1180D0,0.0940D0,-0.0190D0,0.1570D0,-0.0950D0,0.1930D0,0.2570D0, &
+  0.0120D0,-0.1420D0,0.0940D0,0.0580D0,0.2070D0,-0.1660D0,0.1610D0,-0.7320D0, &
+  0.2570D0,-0.4910D0,-0.4560D0,-0.0310D0,-0.1270D0,-0.4370D0,-0.1040D0,-0.2640D0, &
+  0.0520D0,-0.7570D0,-0.3260D0,-0.2370D0,-0.2600D0,-0.4290D0,-0.4180D0,-0.5250D0, &
+  -0.2830D0,0.2840D0,-1.0460D0,-0.5460D0,-0.0480D0,-0.4240D0,-0.4760D0,-0.4380D0, &
+  -0.1050D0,-0.4880D0,-0.3370D0,-0.6350D0,-0.2650D0,-0.1250D0,-0.1800D0,-0.1810D0, &
+  -0.4750D0,-0.4670D0,-0.0990D0,-0.1350D0,-0.0990D0,-0.2690D0,-0.0710D0,-0.5800D0, &
+  -0.2000D0,-0.3010D0,-0.2550D0,-0.5680D0,-0.2820D0,-0.1680D0,-0.4710D0,-0.1440D0, &
+  -0.5140D0,-0.0990D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0,1.0000D0,1.0000D0,1.0000D0,2.0000D0,2.0000D0, &
+  1.0000D0,2.0000D0,0.0000D0 ]
+real*8,parameter :: fcadj_dat(npbci) = [ &
+  0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.5000D0, &
+  0.0000D0,0.0000D0,0.5000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.2500D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.5000D0, &
+  0.0000D0,0.0000D0,0.0000D0,0.2500D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0,0.0000D0, &
+  0.0000D0,0.0000D0,0.0000D0 ]
+
+integer,parameter :: nbci = 498
+integer,parameter :: bci_bt(nbci) = [ &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, &
+  1,1,0,1,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1, &
+  0,0,0,0,0,0,0,0,1,1,1,0,1,1,1,0,0,0,0,1,0,0,0,0, &
+  0,0,0,0,0,0,1,0,1,1,0,0,0,0,0,0,0,0,1,0,0,1,1,0, &
+  1,1,0,0,0,1,1,0,0,0,0,1,0,0,0,0,0,1,0,0,0,1,1,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, &
+  0,1,1,0,0,0,0,0,0,0,1,0,1,1,0,1,1,0,0,0,0,0,0,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, &
+  1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,1,0, &
+  0,1,0,0,0,0,0,0,0,1,0,1,4,0,0,0,1,0,1,1,0,0,0,1, &
+  0,0,0,0,0,1,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4, &
+  1,1,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0, &
+  0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0 ]
+integer,parameter :: bci_i(nbci) = [ &
+   1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, &
+   1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, &
+   1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, &
+   2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, &
+   2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, &
+   3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, &
+   3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, &
+   4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, &
+   6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, &
+   6, 6, 6, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, &
+   8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, &
+   9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,10,10,10,10,10,10,10, &
+  10,10,10,10,10,10,10,10,10,10,10,10,11,11,11,11,11,11,12,12, &
+  12,12,12,12,12,12,12,12,12,12,13,13,13,13,14,14,15,15,15,15, &
+  15,15,15,15,15,15,15,15,15,15,15,16,17,17,17,17,17,18,18,18, &
+  18,18,18,18,18,18,18,18,18,18,18,19,19,19,19,19,19,20,20,20, &
+  20,20,20,20,20,20,20,20,22,22,22,22,22,22,22,22,23,23,23,23, &
+  25,25,25,25,25,25,25,25,25,25,26,26,26,26,26,28,28,28,30,30, &
+  30,31,32,32,32,32,32,32,32,32,34,34,34,35,35,36,36,36,36,36, &
+  36,37,37,37,37,37,37,37,37,37,37,37,37,37,37,37,37,37,37,37, &
+  37,37,37,37,37,37,37,37,38,38,38,38,38,39,39,39,39,39,39,39, &
+  39,39,40,40,40,40,40,40,40,41,41,41,41,41,42,43,43,43,44,44, &
+  44,44,45,45,45,47,49,51,55,55,55,55,56,56,56,57,57,57,58,58, &
+  59,59,59,59,59,60,62,62,63,63,63,63,63,63,63,64,64,64,64,64, &
+  64,65,65,65,65,66,66,66,71,72,76,76,78,78,78,78,79,80 ]
+integer,parameter :: bci_j(nbci) = [ &
+   1, 2, 3, 4, 5, 6, 8, 9,10,11,12,13,14,15,17,18,19,20,22,25, &
+  26,34,35,37,39,40,41,43,45,46,54,55,56,57,58,61,62,63,64,67, &
+  68,72,73,75,78,80,81, 2, 2, 3, 4, 4, 5, 6, 9,10,11,12,13,14, &
+  15,17,18,19,20,22,25,30,34,35,37,39,40,41,43,45,46,55,56,62, &
+  63,64,67,72,81, 3, 4, 5, 6, 7, 9, 9,10,11,12,15,16,17,18,20, &
+  22,25,30,35,37,39,40,41,43,45,48,51,53,54,54,55,56,57,58,62, &
+  63,64,67,74,75,78,80, 5, 6, 7, 9, 9,10,15,20,22,30,37,40,42, &
+  43,63,64,19,20,22,30,37,41,57,63,64,78,80, 6, 8, 9,10,15,17, &
+  18,19,20,21,22,24,25,26,29,30,33,37,39,40,41,43,45,54,55,57, &
+  58,63,64,17,46,74, 8, 9,10,12,15,17,19,20,22,23,25,26,34,39, &
+  40,43,45,46,55,56, 9,10,12,15,18,19,20,25,27,34,35,37,39,40, &
+  41,45,53,54,55,56,57,62,63,64,67,78,81,10,13,14,15,17,20,22, &
+  25,26,28,34,35,37,39,40,41,45,63,64,20,22,25,26,37,40,15,18, &
+  19,20,22,25,26,37,40,57,63,64,20,22,37,64,20,37,15,18,19,20, &
+  22,25,26,30,37,40,43,57,63,64,71,16,17,20,22,37,43,18,20,22, &
+  32,37,39,43,48,55,58,62,63,64,80,19,20,37,40,63,75,20,22,25, &
+  26,30,34,37,40,41,43,45,22,30,34,37,40,41,43,45,39,62,67,68, &
+  25,32,37,39,40,43,57,63,71,72,26,34,37,40,71,40,43,48,30,40, &
+  67,70,41,45,67,68,69,73,77,82,36,37,43,37,63,54,55,56,58,58, &
+  81,37,37,38,39,39,40,41,43,45,46,55,56,57,58,58,58,61,62,63, &
+  63,64,64,67,69,78,81,81,38,63,64,69,78,39,40,45,63,63,64,64, &
+  65,78,40,45,46,54,63,64,78,41,55,62,72,80,61,43,45,64,63,65, &
+  78,80,63,64,78,53,50,52,57,62,64,80,57,63,80,58,63,64,63,64, &
+  63,65,78,80,82,61,63,64,63,63,64,66,72,78,81,64,65,66,78,81, &
+  82,66,78,81,82,66,78,81,75,73,76,78,78,78,79,81,81,81 ]
+real*8,parameter :: bci_v(nbci) = [ &
+  0.0000D0,-0.1382D0,-0.0610D0,-0.2000D0,0.0000D0,-0.2800D0,-0.2700D0,-0.2460D0, &
+  -0.3001D0,-0.3400D0,-0.2900D0,-0.2300D0,-0.1900D0,-0.2300D0,-0.1935D0,-0.1052D0, &
+  0.0805D0,0.0000D0,-0.0950D0,0.0000D0,-0.1669D0,-0.5030D0,-0.4274D0,-0.1435D0, &
+  -0.2556D0,-0.3691D0,0.1060D0,-0.3557D0,-0.2402D0,-0.3332D0,-0.3461D0,-0.4895D0, &
+  -0.3276D0,-0.1050D0,-0.4880D0,-0.2657D0,-0.2000D0,-0.1800D0,-0.1810D0,-0.0990D0, &
+  -0.2560D0,-0.5500D0,-0.0877D0,-0.2550D0,-0.1680D0,-0.1440D0,-0.5140D0,0.0000D0, &
+  0.0000D0,-0.0144D0,-0.0650D0,-0.0650D0,0.1500D0,-0.0767D0,-0.1710D0,-0.1090D0, &
+  -0.1495D0,-0.1400D0,-0.1100D0,-0.0900D0,-0.1010D0,-0.0560D0,0.0170D0,0.2290D0, &
+  0.1160D0,0.0400D0,0.1470D0,-0.0310D0,-0.3560D0,-0.3500D0,0.0284D0,0.0310D0, &
+  -0.1000D0,0.2500D0,-0.1910D0,-0.2044D0,-0.2940D0,-0.3410D0,-0.3030D0,-0.0500D0, &
+  -0.0450D0,-0.0460D0,0.0360D0,-0.4500D0,-0.3790D0,0.0000D0,-0.1050D0,0.0600D0, &
+  -0.1500D0,-0.5700D0,-0.4500D0,-0.2110D0,-0.0600D0,-0.2220D0,-0.2090D0,-0.1410D0, &
+  -0.3800D0,-0.0960D0,-0.0230D0,0.0530D0,0.0000D0,0.1070D0,-0.0710D0,-0.3610D0, &
+  0.0862D0,-0.0090D0,-0.0500D0,0.1470D0,-0.2363D0,-0.1650D0,-0.4300D0,-0.9500D0, &
+  -0.0134D0,-0.4000D0,-0.3290D0,-0.3810D0,-0.3430D0,-0.0100D0,-0.3930D0,-0.0300D0, &
+  -0.0850D0,-0.0860D0,-0.0040D0,-0.3190D0,-0.2474D0,-0.0730D0,-0.0490D0,0.1770D0, &
+  -0.0430D0,-0.4870D0,-0.3000D0,-0.1060D0,-0.0440D0,-0.0360D0,0.1810D0,0.1050D0, &
+  0.0340D0,0.0730D0,-0.0640D0,-0.5571D0,-0.1260D0,0.0200D0,0.0190D0,0.2000D0, &
+  0.0000D0,-0.1000D0,-0.1500D0,-0.1500D0,0.2203D0,-0.1500D0,-0.1500D0,-0.1500D0, &
+  -0.1500D0,-0.1500D0,0.0000D0,-0.1000D0,-0.0630D0,0.0355D0,0.0070D0,0.0520D0, &
+  0.1837D0,0.2974D0,0.2579D0,0.4000D0,0.1480D0,0.5000D0,0.2712D0,0.1010D0, &
+  0.4500D0,0.0770D0,0.5000D0,0.0825D0,0.1390D0,-0.0210D0,0.2950D0,-0.0830D0, &
+  -0.0090D0,-0.1810D0,-0.2330D0,0.1380D0,-0.2450D0,0.0630D0,0.0620D0,0.5000D0, &
+  0.1618D0,0.5000D0,0.0000D0,-0.0530D0,0.0090D0,-0.0510D0,0.0170D0,0.0620D0, &
+  0.3470D0,0.2096D0,0.1580D0,0.3600D0,0.2679D0,0.1110D0,-0.2380D0,0.1490D0, &
+  -0.0110D0,-0.0730D0,-0.0070D0,-0.1760D0,-0.2230D0,-0.1850D0,0.0000D0,0.0620D0, &
+  0.0020D0,0.0700D0,0.1880D0,0.4000D0,0.2870D0,0.3180D0,0.4000D0,-0.1850D0, &
+  -0.1500D0,0.1790D0,0.2020D0,0.0420D0,0.3580D0,0.0460D0,0.3179D0,-0.1180D0, &
+  -0.1700D0,-0.1320D0,0.2010D0,0.1810D0,0.1260D0,0.1250D0,0.2070D0,0.1380D0, &
+  -0.2080D0,0.0000D0,0.0060D0,0.0360D0,0.0080D0,0.0530D0,0.2250D0,0.1490D0, &
+  0.2560D0,0.1020D0,0.3700D0,-0.2470D0,-0.2120D0,0.1170D0,0.1400D0,-0.0200D0, &
+  0.2960D0,-0.0160D0,0.0640D0,0.0630D0,0.2980D0,0.2317D0,0.3290D0,0.1750D0, &
+  0.1900D0,0.0530D0,0.0680D0,0.1860D0,0.3701D0,0.2900D0,0.2273D0,0.3160D0, &
+  0.2112D0,0.1770D0,0.0400D0,0.1990D0,0.1240D0,0.1230D0,0.2190D0,0.1430D0, &
+  0.1110D0,0.0570D0,0.1890D0,0.0810D0,0.0000D0,0.1180D0,0.3300D0,0.2170D0, &
+  0.1410D0,0.2480D0,0.0940D0,0.0700D0,0.1015D0,-0.0280D0,-0.0900D0,0.1310D0, &
+  0.0560D0,0.0550D0,0.1800D0,0.0000D0,0.0000D0,0.1720D0,0.0960D0,0.0640D0, &
+  -0.1350D0,0.0000D0,0.0990D0,0.0230D0,-0.6500D0,-0.0090D0,0.0140D0,-0.1380D0, &
+  -0.5895D0,-0.3580D0,-0.3700D0,0.2099D0,-0.0620D0,-0.0630D0,-0.0260D0,0.0000D0, &
+  -0.1130D0,-0.2210D0,-0.3580D0,-0.2740D0,-0.3490D0,0.0000D0,-0.0760D0,0.0310D0, &
+  -0.1230D0,-0.1380D0,-0.4720D0,-0.1080D0,-0.2450D0,0.0710D0,-0.3070D0,-0.2410D0, &
+  0.0000D0,-0.0710D0,-0.3960D0,-0.0320D0,-0.1690D0,0.1470D0,-0.2310D0,-0.1650D0, &
+  -0.2700D0,-0.4000D0,-0.2920D0,-0.3600D0,0.0000D0,-0.7000D0,-0.1390D0,-0.1160D0, &
+  -0.2760D0,-0.3380D0,-0.1170D0,-0.1920D0,-0.0362D0,-0.6773D0,0.0000D0,-0.3490D0, &
+  0.0150D0,-0.1220D0,0.0960D0,-0.4000D0,-0.4200D0,-0.4000D0,0.0000D0,-0.0980D0, &
+  0.0670D0,-0.4300D0,0.6500D0,0.5200D0,0.6330D0,0.7500D0,0.7500D0,0.3500D0, &
+  0.4500D0,0.6330D0,0.4500D0,0.3640D0,0.1650D0,0.3290D0,0.2760D0,-0.4000D0, &
+  -0.4500D0,-0.4500D0,-0.4570D0,-0.4500D0,-0.4500D0,0.0000D0,0.0000D0,-0.3100D0, &
+  0.0230D0,0.0230D0,-0.1000D0,0.1790D0,-0.1990D0,-0.1330D0,-0.3020D0,-0.3490D0, &
+  -0.3110D0,0.0220D0,-0.3610D0,-0.3610D0,-0.3500D0,-0.1380D0,0.0020D0,0.0000D0, &
+  -0.0530D0,0.0000D0,-0.0540D0,0.0280D0,-0.0895D0,-0.0410D0,-0.3870D0,-0.3870D0, &
+  0.0000D0,0.2570D0,0.2560D0,0.3380D0,0.2690D0,0.0000D0,-0.1600D0,-0.1560D0, &
+  -0.1516D0,-0.0760D0,-0.0770D0,-0.0770D0,-0.4180D0,-0.0640D0,0.0000D0,0.0040D0, &
+  -0.1650D0,-0.1600D0,0.0840D0,0.0830D0,0.0960D0,0.0000D0,-0.5280D0,-0.1770D0, &
+  -0.5000D0,-0.1960D0,0.4920D0,0.0000D0,0.0660D0,0.1450D0,0.0400D0,-0.2207D0, &
+  0.0690D0,0.0930D0,0.0800D0,0.0790D0,0.0920D0,0.3700D0,0.5673D0,0.5000D0, &
+  0.3544D0,0.3510D0,0.2950D0,0.3320D0,0.4000D0,0.2580D0,0.2700D0,-0.4000D0, &
+  -0.0750D0,-0.0760D0,0.3080D0,0.3070D0,0.1400D0,-0.1209D0,0.1690D0,0.1930D0, &
+  0.2380D0,0.3700D0,-0.0550D0,-0.0560D0,0.0000D0,0.0000D0,0.0000D0,-0.3381D0, &
+  -0.4000D0,0.0120D0,-0.3340D0,0.0000D0,-0.2888D0,-0.2272D0,0.0130D0,-0.3330D0, &
+  0.0820D0,0.0000D0,0.3070D0,-0.0390D0,0.3760D0,0.0000D0,0.2990D0,-0.0470D0, &
+  -0.0958D0,0.4500D0,0.0000D0,0.4000D0,0.0000D0,0.0000D0,-0.3030D0,-0.3500D0, &
+  -0.0430D0,-0.4000D0 ]
+
+prop_tab = 0
+pbci_tab = 0.0D0
+fcadj_tab = 0.0D0
+bci_tab = 0.0D0
+bci_has = .false.
+sym_tab = 'UNKN  '
+do k = 1, nprop
+    prop_tab(:, prop_id(k)) = prop_dat(:, k)
+end do
+do k = 1, npbci
+    pbci_tab(pbci_id(k)) = pbci_dat(k)
+    fcadj_tab(pbci_id(k)) = fcadj_dat(k)
+end do
+do k = 1, nbci
+    bt = bci_bt(k); ti = bci_i(k); tj = bci_j(k)
+    if (bt < 0 .or. bt > 1) cycle
+    if (ti < 1 .or. ti > 99 .or. tj < 1 .or. tj > 99) cycle
+    bci_tab(bt, ti, tj) = -bci_v(k)
+    bci_has(bt, ti, tj) = .true.
+    if (ti /= tj) then
+        bci_tab(bt, tj, ti) = bci_v(k)
+        bci_has(bt, tj, ti) = .true.
+    end if
+end do
+sym_tab( 1) = 'CR    '
+sym_tab( 2) = 'C=C   '
+sym_tab( 3) = 'C=O   '
+sym_tab( 4) = 'CSP   '
+sym_tab( 5) = 'HC    '
+sym_tab( 6) = 'OR    '
+sym_tab( 7) = 'O=C   '
+sym_tab( 8) = 'NR    '
+sym_tab( 9) = 'N=C   '
+sym_tab(10) = 'NC=O  '
+sym_tab(11) = 'F     '
+sym_tab(12) = 'CL    '
+sym_tab(13) = 'BR    '
+sym_tab(14) = 'I     '
+sym_tab(15) = 'S     '
+sym_tab(16) = 'S=C   '
+sym_tab(17) = 'S=O   '
+sym_tab(18) = 'SO2   '
+sym_tab(19) = 'SI    '
+sym_tab(20) = 'CR4R  '
+sym_tab(21) = 'HOR   '
+sym_tab(22) = 'CR3R  '
+sym_tab(23) = 'HNR   '
+sym_tab(24) = 'HOCO  '
+sym_tab(25) = 'PO4   '
+sym_tab(26) = 'P     '
+sym_tab(27) = 'HN=C  '
+sym_tab(28) = 'HNCO  '
+sym_tab(29) = 'HOCC  '
+sym_tab(30) = 'CE4R  '
+sym_tab(31) = 'HOH   '
+sym_tab(32) = 'O2CM  '
+sym_tab(33) = 'HOS   '
+sym_tab(34) = 'NR+   '
+sym_tab(35) = 'OM    '
+sym_tab(36) = 'HNR+  '
+sym_tab(37) = 'CB    '
+sym_tab(38) = 'NPYD  '
+sym_tab(39) = 'NPYL  '
+sym_tab(40) = 'NC=C  '
+sym_tab(41) = 'CO2M  '
+sym_tab(42) = 'NSP   '
+sym_tab(43) = 'NSO2  '
+sym_tab(44) = 'STHI  '
+sym_tab(45) = 'NO2   '
+sym_tab(46) = 'N=O   '
+sym_tab(47) = 'NAZT  '
+sym_tab(48) = 'NSO   '
+sym_tab(49) = 'O+    '
+sym_tab(50) = 'HO+   '
+sym_tab(51) = 'O=+   '
+sym_tab(52) = 'HO=+  '
+sym_tab(53) = '=N=   '
+sym_tab(54) = 'N+=C  '
+sym_tab(55) = 'NCN+  '
+sym_tab(56) = 'NGD+  '
+sym_tab(57) = 'CGD+  '
+sym_tab(58) = 'NPD+  '
+sym_tab(59) = 'OFUR  '
+sym_tab(60) = 'C%    '
+sym_tab(61) = 'NR%   '
+sym_tab(62) = 'NM    '
+sym_tab(63) = 'C5A   '
+sym_tab(64) = 'C5B   '
+sym_tab(65) = 'N5A   '
+sym_tab(66) = 'N5B   '
+sym_tab(67) = 'N2OX  '
+sym_tab(68) = 'N3OX  '
+sym_tab(69) = 'NPOX  '
+sym_tab(70) = 'OH2   '
+sym_tab(71) = 'HS    '
+sym_tab(72) = 'S2CM  '
+sym_tab(73) = 'SO2M  '
+sym_tab(74) = '=S=O  '
+sym_tab(75) = '-P=C  '
+sym_tab(76) = 'N5M   '
+sym_tab(77) = 'CLO4  '
+sym_tab(78) = 'C5    '
+sym_tab(79) = 'N5    '
+sym_tab(80) = 'CIM+  '
+sym_tab(81) = 'NIM+  '
+sym_tab(82) = 'N5AX  '
+sym_tab(87) = 'FE+2  '
+sym_tab(88) = 'FE+3  '
+sym_tab(89) = 'F-    '
+sym_tab(90) = 'CL-   '
+sym_tab(91) = 'BR-   '
+sym_tab(92) = 'LI+   '
+sym_tab(93) = 'NA+   '
+sym_tab(94) = 'K+    '
+sym_tab(95) = 'ZN+2  '
+sym_tab(96) = 'CA+2  '
+sym_tab(97) = 'CU+1  '
+sym_tab(98) = 'CU+2  '
+sym_tab(99) = 'MG+2  '
+end subroutine
+
+
+!!==============================================================================
+!! Core MMFF94 topological engine (Ring perception, MMFF94 aromaticity,
+!! atom typing, bond typing, formal-charge sharing, and partial charges).
+!! Pure external subroutines (Fortran 2008 compliant) for direct inclusion
+!! in Multiwfn's population_geom.f90.
+!!==============================================================================
+
+!!---- Canonicalize hypervalent dative bonds (S+-O-, P+-O-, Cl+-O-) to
+!!     hypervalent double bonds so dative and hypervalent inputs yield
+!!     identical MMFF94 atom types and partial charges.
+subroutine mmff94_cleanup_hypervalent(natm,eleidx,nbond,b_i,b_j,b_ord,fchg)
+implicit none
+integer,intent(in) :: natm,eleidx(natm),nbond,b_i(nbond),b_j(nbond)
+integer,intent(inout) :: b_ord(nbond),fchg(natm)
+integer :: i,k,u,v,nnb(natm),term_o_idx(8),nterm_o,nconv,max_conv
+
+nnb = 0
+do k = 1, nbond
+    nnb(b_i(k)) = nnb(b_i(k)) + 1
+    nnb(b_j(k)) = nnb(b_j(k)) + 1
+end do
+
+do i = 1, natm
+    if (fchg(i) <= 0) cycle
+    if (eleidx(i) /= 15 .and. eleidx(i) /= 16 .and. eleidx(i) /= 17) cycle
+    ! Count single-bonded anionic terminal O or S (or N with fchg<0) attached to i
+    nterm_o = 0
+    do k = 1, nbond
+        if (b_ord(k) /= 1) cycle
+        if (b_i(k) == i) then
+            v = b_j(k)
+        else if (b_j(k) == i) then
+            v = b_i(k)
+        else
+            cycle
+        end if
+        if ((eleidx(v) == 8 .or. eleidx(v) == 16) .and. nnb(v) == 1 .and. fchg(v) == -1) then
+            if (nterm_o < 8) then
+                nterm_o = nterm_o + 1
+                term_o_idx(nterm_o) = k
+            end if
+        end if
+    end do
+    if (nterm_o == 0) cycle
+    if (eleidx(i) == 15) then
+        max_conv = min(fchg(i), 1)
+    else if (eleidx(i) == 16) then
+        if (nnb(i) == 3 .or. nnb(i) == 2) then
+            max_conv = min(fchg(i), 1)
+        else
+            max_conv = min(fchg(i), 2)
+        end if
+    else ! Cl (ClO4-, ClO3-)
+        max_conv = min(fchg(i), 3)
+    end if
+    nconv = min(max_conv, nterm_o)
+    do u = 1, nconv
+        k = term_o_idx(u)
+        v = b_i(k) + b_j(k) - i
+        b_ord(k) = 2
+        fchg(i) = fchg(i) - 1
+        fchg(v) = fchg(v) + 1
+    end do
+end do
+end subroutine
+
+
+!!---- Build adjacency lists from bond list
+subroutine mmff94_build_adj(natm,nbond,b_i,b_j,maxnb,nnb,nb_atm,nb_bnd)
+implicit none
+integer,intent(in) :: natm,nbond,b_i(nbond),b_j(nbond),maxnb
+integer,intent(out) :: nnb(natm),nb_atm(maxnb,natm),nb_bnd(maxnb,natm)
+integer :: k,u,v
+
+nnb = 0
+nb_atm = 0
+nb_bnd = 0
+do k = 1, nbond
+    u = b_i(k); v = b_j(k)
+    if (u < 1 .or. u > natm .or. v < 1 .or. v > natm .or. u == v) cycle
+    if (nnb(u) < maxnb) then
+        nnb(u) = nnb(u) + 1
+        nb_atm(nnb(u), u) = v
+        nb_bnd(nnb(u), u) = k
+    end if
+    if (nnb(v) < maxnb) then
+        nnb(v) = nnb(v) + 1
+        nb_atm(nnb(v), v) = u
+        nb_bnd(nnb(v), v) = k
+    end if
+end do
+end subroutine
+
+
+!!---- Find Symmetrized SSSR (union of all smallest finite rings per biconnected component)
+!!     Uses iterative Tarjan biconnected components + shortest-cycle BFS +
+!!     length-layered GF(2) cycle basis (exact Symmetrized SSSR).
+!!     Under PBC / cross-cell connectivity, periodic winding cycles (non-zero net
+!!     lattice shift or single long-bond cycles) are excluded.
+subroutine mmff94_find_rings(natm,nbond,b_i,b_j,b_shift,b_long,maxnb,nnb,nb_atm,nb_bnd, &
+                             maxring,maxrlen,nring,ring_len,ring_atms)
+implicit none
+integer,intent(in) :: natm,nbond,b_i(max(1,nbond)),b_j(max(1,nbond)),b_shift(3,max(1,nbond)),maxnb
+logical,intent(in) :: b_long(max(1,nbond))
+integer,intent(in) :: nnb(natm),nb_atm(maxnb,natm),nb_bnd(maxnb,natm)
+integer,intent(in) :: maxring,maxrlen
+integer,intent(out) :: nring,ring_len(maxring),ring_atms(maxrlen,maxring)
+
+! Iterative Tarjan biconnected components (edge-based)
+integer,allocatable :: disc(:),low(:),par(:),par_e(:),cur_idx(:),dfs_stk(:)
+integer,allocatable :: estk(:),comp_edges(:),comp_verts(:),v_in_comp(:)
+integer :: timer,top_dfs,top_e,u,v,w,e,k,i,j,ncomp_e,ncomp_v,cyclomatic
+integer :: start_v
+
+nring = 0
+ring_len = 0
+ring_atms = 0
+if (natm < 3 .or. nbond < 3) return
+
+allocate(disc(natm),low(natm),par(natm),par_e(natm),cur_idx(natm),dfs_stk(natm))
+allocate(estk(nbond+1),comp_edges(nbond),comp_verts(natm),v_in_comp(natm))
+disc = 0; low = 0; par = 0; par_e = 0; cur_idx = 0
+timer = 0; top_e = 0; v_in_comp = 0
+
+do start_v = 1, natm
+    if (disc(start_v) /= 0 .or. nnb(start_v) < 2) cycle
+    top_dfs = 1
+    dfs_stk(1) = start_v
+    timer = timer + 1
+    disc(start_v) = timer
+    low(start_v) = timer
+    cur_idx(start_v) = 1
+
+    do while (top_dfs > 0)
+        u = dfs_stk(top_dfs)
+        if (cur_idx(u) <= nnb(u)) then
+            k = cur_idx(u)
+            cur_idx(u) = k + 1
+            v = nb_atm(k, u)
+            e = nb_bnd(k, u)
+            if (e == par_e(u)) cycle
+            if (disc(v) == 0) then
+                top_e = top_e + 1
+                estk(top_e) = e
+                par(v) = u
+                par_e(v) = e
+                timer = timer + 1
+                disc(v) = timer
+                low(v) = timer
+                cur_idx(v) = 1
+                top_dfs = top_dfs + 1
+                dfs_stk(top_dfs) = v
+            else if (disc(v) < disc(u)) then
+                top_e = top_e + 1
+                estk(top_e) = e
+                if (disc(v) < low(u)) low(u) = disc(v)
+            end if
+        else
+            top_dfs = top_dfs - 1
+            if (top_dfs > 0) then
+                w = par(u)
+                if (low(u) < low(w)) low(w) = low(u)
+                if (low(u) >= disc(w)) then
+                    ! Pop biconnected component edges up to par_e(u)
+                    ncomp_e = 0
+                    ncomp_v = 0
+                    do while (top_e > 0)
+                        e = estk(top_e)
+                        top_e = top_e - 1
+                        ncomp_e = ncomp_e + 1
+                        comp_edges(ncomp_e) = e
+                        i = b_i(e); j = b_j(e)
+                        if (v_in_comp(i) == 0) then
+                            ncomp_v = ncomp_v + 1
+                            comp_verts(ncomp_v) = i
+                            v_in_comp(i) = ncomp_v
+                        end if
+                        if (v_in_comp(j) == 0) then
+                            ncomp_v = ncomp_v + 1
+                            comp_verts(ncomp_v) = j
+                            v_in_comp(j) = ncomp_v
+                        end if
+                        if (e == par_e(u)) exit
+                    end do
+                    cyclomatic = ncomp_e - ncomp_v + 1
+                    if (cyclomatic >= 1 .and. ncomp_v >= 3) then
+                        call mmff94_sssr_biconn(ncomp_v,ncomp_e,comp_verts(1:ncomp_v), &
+                             comp_edges(1:ncomp_e),b_i,b_j,b_shift,b_long,nbond,natm,v_in_comp, &
+                             maxring,maxrlen,nring,ring_len,ring_atms)
+                    end if
+                    do i = 1, ncomp_v
+                        v_in_comp(comp_verts(i)) = 0
+                    end do
+                end if
+            end if
+        end if
+    end do
+end do
+
+deallocate(disc,low,par,par_e,cur_idx,dfs_stk,estk,comp_edges,comp_verts,v_in_comp)
+end subroutine
+
+
+!!---- Check whether an ordered cycle in a biconnected component is a finite
+!!     molecular ring (net lattice shift == (0,0,0) and not a single long-bond wrap).
+subroutine mmff94_check_finite_cycle(rlen,cyc_v,nv,ne,maxnb_c,deg,adj_v,adj_e, &
+                                     eu,edges,nbond,b_shift,b_long,is_finite)
+implicit none
+integer,intent(in) :: rlen,cyc_v(rlen),nv,ne,maxnb_c,deg(nv),adj_v(maxnb_c,nv),adj_e(maxnb_c,nv)
+integer,intent(in) :: eu(ne),edges(ne),nbond,b_shift(3,max(1,nbond))
+logical,intent(in) :: b_long(max(1,nbond))
+logical,intent(out) :: is_finite
+
+integer :: i,k,u,v,e,ge,n_long,cyc_shift(3)
+
+cyc_shift = 0
+n_long = 0
+do i = 1, rlen
+    u = cyc_v(i)
+    if (i == rlen) then
+        v = cyc_v(1)
+    else
+        v = cyc_v(i + 1)
+    end if
+    e = 0
+    do k = 1, deg(u)
+        if (adj_v(k, u) == v) then
+            e = adj_e(k, u); exit
+        end if
+    end do
+    if (e == 0) then
+        is_finite = .false.; return
+    end if
+    ge = edges(e)
+    if (eu(e) == u) then
+        cyc_shift(:) = cyc_shift(:) + b_shift(:, ge)
+    else
+        cyc_shift(:) = cyc_shift(:) - b_shift(:, ge)
+    end if
+    if (b_long(ge)) n_long = n_long + 1
+end do
+is_finite = (all(cyc_shift == 0) .and. n_long /= 1)
+end subroutine
+
+
+!!---- Compute Symmetrized SSSR inside a single biconnected component
+subroutine mmff94_sssr_biconn(nv,ne,verts,edges,b_i,b_j,b_shift,b_long,nbond,natm,v2loc, &
+                              maxring,maxrlen,nring,ring_len,ring_atms)
+implicit none
+integer,intent(in) :: nv,ne,verts(nv),edges(ne),nbond,natm
+integer,intent(in) :: b_i(max(1,nbond)),b_j(max(1,nbond)),b_shift(3,max(1,nbond))
+logical,intent(in) :: b_long(max(1,nbond))
+integer,intent(in) :: v2loc(natm),maxring,maxrlen
+integer,intent(inout) :: nring,ring_len(maxring),ring_atms(maxrlen,maxring)
+
+integer :: cyclomatic,maxnb_c,i,j,k,u,v,w,e,ge,rlen,nwords,maxcand,rlen_cap
+integer,allocatable :: deg(:),adj_v(:,:),adj_e(:,:)
+integer,allocatable :: eu(:),ev(:),dist(:),q(:),par_v(:),par_e(:)
+integer :: ncand,ic,cur_len,rank_b,nadd,piv
+integer,allocatable :: clen(:),catms(:,:),order(:),basis_piv(:)
+integer(8),allocatable :: cmask(:,:),basis(:,:),work(:),cur_mask(:)
+integer,allocatable :: path1(:),path2(:),cyc(:),vis_tmp(:)
+logical :: dup,is_pbc_comp,is_finite
+integer :: n1,n2,tail,head,idx_c,src,b_skip,sp_cnt
+integer,allocatable :: par_cnt(:),par_list(:,:),par_elist(:,:)
+
+cyclomatic = ne - nv + 1
+if (cyclomatic <= 0) return
+
+allocate(eu(ne),ev(ne),deg(nv))
+deg = 0
+is_pbc_comp = .false.
+do e = 1, ne
+    ge = edges(e)
+    eu(e) = v2loc(b_i(ge))
+    ev(e) = v2loc(b_j(ge))
+    deg(eu(e)) = deg(eu(e)) + 1
+    deg(ev(e)) = deg(ev(e)) + 1
+    if (any(b_shift(:, ge) /= 0) .or. b_long(ge)) is_pbc_comp = .true.
+end do
+maxnb_c = max(1, maxval(deg))
+allocate(adj_v(maxnb_c,nv),adj_e(maxnb_c,nv))
+deg = 0
+do e = 1, ne
+    u = eu(e); v = ev(e)
+    deg(u) = deg(u) + 1; adj_v(deg(u), u) = v; adj_e(deg(u), u) = e
+    deg(v) = deg(v) + 1; adj_v(deg(v), v) = u; adj_e(deg(v), v) = e
+end do
+
+! Fast path: single simple cycle (most organic rings: benzene, furan, proline, etc.)
+if (cyclomatic == 1) then
+    if (nv <= maxrlen .and. nring < maxring) then
+        allocate(cyc(nv))
+        u = 1; w = 0
+        do i = 1, nv
+            cyc(i) = u
+            if (adj_v(1, u) /= w) then
+                v = adj_v(1, u)
+            else
+                v = adj_v(2, u)
+            end if
+            w = u; u = v
+        end do
+        is_finite = .true.
+        if (is_pbc_comp) then
+            call mmff94_check_finite_cycle(nv,cyc,nv,ne,maxnb_c,deg,adj_v,adj_e, &
+                 eu,edges,nbond,b_shift,b_long,is_finite)
+        end if
+        if (is_finite) then
+            nring = nring + 1
+            ring_len(nring) = nv
+            do i = 1, nv
+                ring_atms(i, nring) = verts(cyc(i))
+            end do
+        end if
+        deallocate(cyc)
+    end if
+    deallocate(eu,ev,deg,adj_v,adj_e)
+    return
+end if
+
+! Multi-ring biconnected component: collect candidate short finite simple cycles
+rlen_cap = maxrlen
+if (is_pbc_comp .and. nv > 40) rlen_cap = min(maxrlen, 8)
+maxcand = max(4096, 16 * ne)
+nwords = (ne + 63) / 64
+allocate(clen(maxcand),catms(maxrlen,maxcand),cmask(nwords,maxcand))
+allocate(dist(nv),q(nv+2),par_v(nv),par_e(nv),path1(nv+2),path2(nv+2),cyc(maxrlen+2))
+allocate(cur_mask(nwords),vis_tmp(nv))
+allocate(par_cnt(nv),par_list(maxnb_c,nv),par_elist(maxnb_c,nv))
+ncand = 0
+
+! Pass 1: BFS per edge to collect ALL shortest paths (up to 64 per edge)
+do b_skip = 1, ne
+    src = eu(b_skip)
+    w = ev(b_skip)
+    dist = -1
+    par_cnt = 0
+    dist(src) = 0
+    head = 1; tail = 1; q(1) = src
+    do while (head <= tail)
+        u = q(head); head = head + 1
+        if (dist(w) >= 0 .and. dist(u) >= dist(w)) cycle
+        if (dist(u) >= rlen_cap - 1) cycle
+        do k = 1, deg(u)
+            e = adj_e(k, u)
+            if (e == b_skip) cycle
+            v = adj_v(k, u)
+            if (dist(v) == -1) then
+                dist(v) = dist(u) + 1
+                par_cnt(v) = 1
+                par_list(1, v) = u
+                par_elist(1, v) = e
+                tail = tail + 1
+                q(tail) = v
+            else if (dist(v) == dist(u) + 1) then
+                if (par_cnt(v) < maxnb_c) then
+                    par_cnt(v) = par_cnt(v) + 1
+                    par_list(par_cnt(v), v) = u
+                    par_elist(par_cnt(v), v) = e
+                end if
+            end if
+        end do
+    end do
+    if (dist(w) < 2) cycle
+    rlen = dist(w) + 1
+    if (rlen > rlen_cap) cycle
+    ! Enumerate all shortest paths from w back to src (capped at 64 per edge)
+    sp_cnt = 0
+    call mmff94_enum_short_paths(w, src, rlen, b_skip, nv, ne, maxnb_c, deg, adj_v, adj_e, &
+         eu, edges, nbond, b_shift, b_long, is_pbc_comp, par_cnt, par_list, par_elist, &
+         nwords, maxcand, maxrlen, ncand, clen, catms, cmask, sp_cnt)
+end do
+
+! Pass 2: Horton BFS from every vertex (guarantees spanning full cycle space)
+do src = 1, nv
+    if (ncand >= maxcand) exit
+    dist = -1; par_v = 0; par_e = 0
+    dist(src) = 0
+    head = 1; tail = 1; q(1) = src
+    do while (head <= tail)
+        u = q(head); head = head + 1
+        if (dist(u) >= rlen_cap - 1) cycle
+        do k = 1, deg(u)
+            v = adj_v(k, u)
+            e = adj_e(k, u)
+            if (dist(v) == -1) then
+                dist(v) = dist(u) + 1
+                par_v(v) = u
+                par_e(v) = e
+                tail = tail + 1
+                q(tail) = v
+            end if
+        end do
+    end do
+    do e = 1, ne
+        u = eu(e); v = ev(e)
+        if (par_e(u) == e .or. par_e(v) == e) cycle
+        if (dist(u) < 0 .or. dist(v) < 0) cycle
+        rlen = dist(u) + dist(v) + 1
+        if (rlen < 3 .or. rlen > rlen_cap) cycle
+        ! Check vertex-disjoint shortest paths from u and v to src
+        n1 = 0; i = u
+        do while (i /= 0)
+            n1 = n1 + 1; path1(n1) = i; i = par_v(i)
+        end do
+        n2 = 0; i = v
+        do while (i /= 0)
+            n2 = n2 + 1; path2(n2) = i; i = par_v(i)
+        end do
+        if (path1(n1) /= src .or. path2(n2) /= src) cycle
+        vis_tmp = 0
+        do i = 1, n1 - 1
+            vis_tmp(path1(i)) = 1
+        end do
+        dup = .false.
+        do i = 1, n2 - 1
+            if (vis_tmp(path2(i)) /= 0) then
+                dup = .true.; exit
+            end if
+        end do
+        if (dup) cycle
+        idx_c = 0
+        do i = 1, n1
+            idx_c = idx_c + 1
+            cyc(idx_c) = path1(i)
+        end do
+        do i = n2 - 1, 1, -1
+            idx_c = idx_c + 1
+            cyc(idx_c) = path2(i)
+        end do
+        if (is_pbc_comp) then
+            call mmff94_check_finite_cycle(rlen,cyc(1:rlen),nv,ne,maxnb_c,deg,adj_v,adj_e, &
+                 eu,edges,nbond,b_shift,b_long,is_finite)
+            if (.not. is_finite) cycle
+        end if
+        ! Build cycle mask
+        cur_mask = 0_8
+        call mmff94_setbit(cur_mask, e)
+        i = u
+        do while (par_v(i) /= 0)
+            call mmff94_setbit(cur_mask, par_e(i))
+            i = par_v(i)
+        end do
+        i = v
+        do while (par_v(i) /= 0)
+            call mmff94_setbit(cur_mask, par_e(i))
+            i = par_v(i)
+        end do
+        ! Check duplicate against existing candidates
+        dup = .false.
+        do ic = 1, ncand
+            if (clen(ic) /= rlen) cycle
+            if (all(cmask(:, ic) == cur_mask(:))) then
+                dup = .true.; exit
+            end if
+        end do
+        if (.not. dup .and. ncand < maxcand) then
+            ncand = ncand + 1
+            clen(ncand) = rlen
+            cmask(:, ncand) = cur_mask(:)
+            do i = 1, rlen
+                catms(i, ncand) = cyc(i)
+            end do
+        end if
+    end do
+end do
+
+! Sort candidates by cycle length ascending (insertion sort)
+allocate(order(max(1,ncand)))
+do i = 1, ncand
+    order(i) = i
+end do
+do i = 2, ncand
+    k = order(i)
+    j = i - 1
+    do while (j >= 1)
+        if (clen(order(j)) <= clen(k)) exit
+        order(j + 1) = order(j)
+        j = j - 1
+    end do
+    order(j + 1) = k
+end do
+
+! Length-layered GF(2) cycle basis (exact Symmetrized SSSR / Relevant Cycles)
+allocate(basis(nwords, cyclomatic), basis_piv(cyclomatic), work(nwords))
+basis = 0_8; basis_piv = 0; rank_b = 0
+
+i = 1
+do while (i <= ncand .and. rank_b < cyclomatic)
+    cur_len = clen(order(i))
+    ! Find end of length layer cur_len
+    j = i
+    do while (j < ncand)
+        if (clen(order(j + 1)) /= cur_len) exit
+        j = j + 1
+    end do
+    ! Phase A: test every cycle in this layer against strictly shorter basis (< cur_len)
+    nadd = 0
+    do ic = i, j
+        idx_c = order(ic)
+        work(:) = cmask(:, idx_c)
+        call mmff94_gf2_reduce(nwords, rank_b, basis, basis_piv, work, piv)
+        if (piv > 0) then
+            ! Linearly independent of all strictly shorter cycles -> belongs to Symmetrized SSSR!
+            if (nring < maxring) then
+                nring = nring + 1
+                ring_len(nring) = cur_len
+                do k = 1, cur_len
+                    ring_atms(k, nring) = verts(catms(k, idx_c))
+                end do
+            end if
+            nadd = nadd + 1
+        end if
+    end do
+    ! Phase B: insert all independent cycles from this layer into the GF(2) basis
+    if (nadd > 0) then
+        do ic = i, j
+            if (rank_b >= cyclomatic) exit
+            idx_c = order(ic)
+            work(:) = cmask(:, idx_c)
+            call mmff94_gf2_reduce(nwords, rank_b, basis, basis_piv, work, piv)
+            if (piv > 0) then
+                rank_b = rank_b + 1
+                basis(:, rank_b) = work(:)
+                basis_piv(rank_b) = piv
+            end if
+        end do
+    end if
+    i = j + 1
+end do
+
+deallocate(eu,ev,deg,adj_v,adj_e,clen,catms,cmask,dist,q,par_v,par_e)
+deallocate(path1,path2,cyc,cur_mask,vis_tmp,par_cnt,par_list,par_elist)
+deallocate(order,basis,basis_piv,work)
+end subroutine
+
+
+!!---- Enumerate all shortest paths from target back to src to form finite candidate cycles
+subroutine mmff94_enum_short_paths(tgt,src,rlen,b_skip,nv,ne,maxnb_c,deg,adj_v,adj_e, &
+           eu,edges,nbond,b_shift,b_long,is_pbc_comp,par_cnt,par_list,par_elist, &
+           nwords,maxcand,maxrlen,ncand,clen,catms,cmask,sp_cnt)
+implicit none
+integer,intent(in) :: tgt,src,rlen,b_skip,nv,ne,maxnb_c,deg(nv),adj_v(maxnb_c,nv),adj_e(maxnb_c,nv)
+integer,intent(in) :: eu(ne),edges(ne),nbond,b_shift(3,max(1,nbond))
+logical,intent(in) :: b_long(max(1,nbond)),is_pbc_comp
+integer,intent(in) :: par_cnt(nv),par_list(maxnb_c,nv),par_elist(maxnb_c,nv)
+integer,intent(in) :: nwords,maxcand,maxrlen
+integer,intent(inout) :: ncand,clen(maxcand),catms(maxrlen,maxcand),sp_cnt
+integer(8),intent(inout) :: cmask(nwords,maxcand)
+
+integer :: depth,stk_v(maxrlen+2),stk_k(maxrlen+2),stk_e(maxrlen+2)
+integer :: u,k,ic,i
+integer(8) :: cur_mask(nwords)
+logical :: dup,is_finite
+
+depth = 1
+stk_v(1) = tgt
+stk_k(1) = 1
+stk_e(1) = 0
+
+do while (depth >= 1)
+    if (sp_cnt >= 64 .or. ncand >= maxcand) exit
+    u = stk_v(depth)
+    if (u == src) then
+        sp_cnt = sp_cnt + 1
+        is_finite = .true.
+        if (is_pbc_comp) then
+            call mmff94_check_finite_cycle(rlen,stk_v(1:rlen),nv,ne,maxnb_c,deg,adj_v,adj_e, &
+                 eu,edges,nbond,b_shift,b_long,is_finite)
+        end if
+        if (is_finite) then
+            cur_mask = 0_8
+            call mmff94_setbit(cur_mask, b_skip)
+            do i = 2, depth
+                call mmff94_setbit(cur_mask, stk_e(i))
+            end do
+            dup = .false.
+            do ic = 1, ncand
+                if (clen(ic) /= rlen) cycle
+                if (all(cmask(:, ic) == cur_mask(:))) then
+                    dup = .true.; exit
+                end if
+            end do
+            if (.not. dup .and. ncand < maxcand) then
+                ncand = ncand + 1
+                clen(ncand) = rlen
+                cmask(:, ncand) = cur_mask(:)
+                do i = 1, rlen
+                    catms(i, ncand) = stk_v(i)
+                end do
+            end if
+        end if
+        depth = depth - 1
+    else if (stk_k(depth) <= par_cnt(u) .and. depth < rlen) then
+        k = stk_k(depth)
+        stk_k(depth) = k + 1
+        depth = depth + 1
+        stk_v(depth) = par_list(k, u)
+        stk_e(depth) = par_elist(k, u)
+        stk_k(depth) = 1
+    else
+        depth = depth - 1
+    end if
+end do
+end subroutine
+
+
+subroutine mmff94_setbit(mask,bitidx)
+implicit none
+integer(8),intent(inout) :: mask(*)
+integer,intent(in) :: bitidx
+integer :: w,b
+w = (bitidx - 1) / 64 + 1
+b = mod(bitidx - 1, 64)
+mask(w) = ibset(mask(w), b)
+end subroutine
+
+
+subroutine mmff94_gf2_reduce(nwords,rank_b,basis,basis_piv,work,piv)
+implicit none
+integer,intent(in) :: nwords,rank_b,basis_piv(*)
+integer(8),intent(in) :: basis(nwords,*)
+integer(8),intent(inout) :: work(nwords)
+integer,intent(out) :: piv
+integer :: r,w,b,pw,pb
+
+do r = 1, rank_b
+    piv = basis_piv(r)
+    pw = (piv - 1) / 64 + 1
+    pb = mod(piv - 1, 64)
+    if (btest(work(pw), pb)) then
+        work(1:nwords) = ieor(work(1:nwords), basis(1:nwords, r))
+    end if
+end do
+
+piv = 0
+do w = 1, nwords
+    if (work(w) /= 0_8) then
+        do b = 0, 63
+            if (btest(work(w), b)) then
+                piv = (w - 1) * 64 + b + 1
+                return
+            end if
+        end do
+    end if
+end do
+end subroutine
+
+
+!!---- MMFF94 Aromaticity perception (exact Halgren / RDKit setMMFFAromaticity)
+subroutine mmff94_set_aromaticity(natm,eleidx,nbond,b_i,b_j,bo_kek,fchg, &
+           maxnb,nnb,nb_atm,nb_bnd,nring,ring_len,ring_atms,maxrlen, &
+           atm_arom,bnd_arom,ring_arom)
+implicit none
+integer,intent(in) :: natm,eleidx(natm),nbond,b_i(nbond),b_j(nbond)
+integer,intent(in) :: bo_kek(nbond),fchg(natm),maxnb
+integer,intent(in) :: nnb(natm),nb_atm(maxnb,natm),nb_bnd(maxnb,natm)
+integer,intent(in) :: nring,maxrlen,ring_len(nring),ring_atms(maxrlen,nring)
+logical,intent(out) :: atm_arom(natm),bnd_arom(nbond),ring_arom(nring)
+
+integer :: i,j,k,u,v,e,nxt,nset,old_nset,pi_e,tbo(natm),hyb(natm)
+integer :: val_e,lp,norbs,rlen
+logical :: in_any_ring(natm),arom_seen(natm),has_mult(natm)
+logical :: all_set,move_next,has_nos,exo_dbl,can_arom,in_this_ring
+logical :: is_conj_atm
+
+atm_arom = .false.
+bnd_arom = .false.
+ring_arom = .false.
+if (nring <= 0) return
+
+in_any_ring = .false.
+do i = 1, nring
+    do j = 1, ring_len(i)
+        in_any_ring(ring_atms(j, i)) = .true.
+    end do
+end do
+
+! Compute total Kekule bond order and RDKit-equivalent hybridization (2=SP,3=SP2,4=SP3)
+tbo = 0
+has_mult = .false.
+do e = 1, nbond
+    tbo(b_i(e)) = tbo(b_i(e)) + bo_kek(e)
+    tbo(b_j(e)) = tbo(b_j(e)) + bo_kek(e)
+    if (bo_kek(e) >= 2) then
+        has_mult(b_i(e)) = .true.
+        has_mult(b_j(e)) = .true.
+    end if
+end do
+
+hyb = 4
+do i = 1, natm
+    if (eleidx(i) == 6) then
+        val_e = 4
+    else if (eleidx(i) == 7) then
+        val_e = 5
+    else if (eleidx(i) == 8) then
+        val_e = 6
+    else if (eleidx(i) == 15) then
+        val_e = 5
+    else if (eleidx(i) == 16) then
+        val_e = 6
+    else
+        hyb(i) = 4
+        cycle
+    end if
+    lp = max(0, (val_e - fchg(i) - tbo(i)) / 2)
+    norbs = nnb(i) + lp
+    if (norbs <= 2) then
+        hyb(i) = 2
+    else if (norbs == 3) then
+        hyb(i) = 3
+    else if (norbs == 4) then
+        is_conj_atm = .false.
+        if (nnb(i) <= 3) then
+            do k = 1, nnb(i)
+                v = nb_atm(k, i)
+                if (has_mult(v)) then
+                    is_conj_atm = .true.; exit
+                end if
+            end do
+        end if
+        if (is_conj_atm) then
+            hyb(i) = 3
+        else
+            hyb(i) = 4
+        end if
+    else
+        hyb(i) = 5
+    end if
+end do
+
+arom_seen = .false.
+all_set = .false.
+nset = 0
+old_nset = -1
+
+do while ((.not. all_set) .and. nset > old_nset)
+    do i = 1, nring
+        rlen = ring_len(i)
+        pi_e = 0
+        move_next = .false.
+        has_nos = .false.
+        exo_dbl = .false.
+
+        do j = 1, rlen
+            if (move_next) exit
+            u = ring_atms(j, i)
+            if (eleidx(u) == 7 .or. eleidx(u) == 8 .or. &
+                (eleidx(u) == 16 .and. nnb(u) == 2)) then
+                has_nos = .true.
+            end if
+            if (j == rlen) then
+                nxt = ring_atms(1, i)
+            else
+                nxt = ring_atms(j + 1, i)
+            end if
+            ! Find bond between u and nxt
+            e = 0
+            do k = 1, nnb(u)
+                if (nb_atm(k, u) == nxt) then
+                    e = nb_bnd(k, u); exit
+                end if
+            end do
+            is_conj_atm = .false.
+            if (e > 0) is_conj_atm = (bo_kek(e) == 2)
+            if (is_conj_atm) then
+                pi_e = pi_e + 2
+            else
+                if (eleidx(u) == 6 .or. (eleidx(u) == 7 .and. tbo(u) == 4)) then
+                    do k = 1, nnb(u)
+                        v = nb_atm(k, u)
+                        ! Check if v is inside ring i
+                        in_this_ring = .false.
+                        do e = 1, rlen
+                            if (ring_atms(e, i) == v) then
+                                in_this_ring = .true.; exit
+                            end if
+                        end do
+                        if (in_this_ring) cycle
+                        e = nb_bnd(k, u)
+                        if (bo_kek(e) == 1) cycle
+                        if (in_any_ring(v) .and. (.not. arom_seen(v))) then
+                            move_next = .true.; exit
+                        end if
+                        if (bo_kek(e) == 2) then
+                            if (atm_arom(v)) then
+                                pi_e = pi_e + 1
+                            else
+                                exo_dbl = .true.
+                            end if
+                        end if
+                    end do
+                end if
+            end if
+        end do
+
+        if (move_next) cycle
+
+        can_arom = .true.
+        do j = 1, rlen
+            u = ring_atms(j, i)
+            arom_seen(u) = .true.
+            if ((eleidx(u) == 6 .or. eleidx(u) == 7) .and. hyb(u) /= 3) then
+                can_arom = .false.
+            end if
+        end do
+        if (.not. can_arom) cycle
+
+        if (has_nos .and. (.not. exo_dbl) .and. (mod(rlen, 2) == 1)) then
+            pi_e = pi_e + 2
+        end if
+
+        if (pi_e > 2 .and. mod(pi_e - 2, 4) == 0) then
+            ring_arom(i) = .true.
+            do j = 1, rlen
+                atm_arom(ring_atms(j, i)) = .true.
+            end do
+        end if
+    end do
+
+    old_nset = nset
+    nset = 0
+    all_set = .true.
+    do i = 1, nring
+        do j = 1, ring_len(i)
+            if (arom_seen(ring_atms(j, i))) then
+                nset = nset + 1
+            else
+                all_set = .false.
+            end if
+        end do
+    end do
+end do
+
+do i = 1, nring
+    if (.not. ring_arom(i)) cycle
+    rlen = ring_len(i)
+    do j = 1, rlen
+        u = ring_atms(j, i)
+        if (j == rlen) then
+            nxt = ring_atms(1, i)
+        else
+            nxt = ring_atms(j + 1, i)
+        end if
+        do k = 1, nnb(u)
+            if (nb_atm(k, u) == nxt) then
+                bnd_arom(nb_bnd(k, u)) = .true.
+                exit
+            end if
+        end do
+    end do
+end do
+end subroutine
+
+
+!!---- Helper queries for MMFF94 typing
+logical function mmff94_is_noxide(u,natm,eleidx,maxnb,nnb,nb_atm)
+implicit none
+integer,intent(in) :: u,natm,eleidx(natm),maxnb,nnb(natm),nb_atm(maxnb,natm)
+integer :: k,v
+mmff94_is_noxide = .false.
+if (eleidx(u) == 7 .and. nnb(u) >= 3) then
+    do k = 1, nnb(u)
+        v = nb_atm(k, u)
+        if (eleidx(v) == 8 .and. nnb(v) == 1) then
+            mmff94_is_noxide = .true.
+            return
+        end if
+    end do
+end if
+end function
+
+
+logical function mmff94_in_ring_size(u,rsz,nring,ring_len,ring_atms,maxrlen)
+implicit none
+integer,intent(in) :: u,rsz,nring,maxrlen,ring_len(nring),ring_atms(maxrlen,nring)
+integer :: i,j
+mmff94_in_ring_size = .false.
+do i = 1, nring
+    if (ring_len(i) /= rsz) cycle
+    do j = 1, rsz
+        if (ring_atms(j, i) == u) then
+            mmff94_in_ring_size = .true.
+            return
+        end if
+    end do
+end do
+end function
+
+
+logical function mmff94_in_arom_ring_size(u,rsz,nring,ring_len,ring_atms,ring_arom,maxrlen)
+implicit none
+integer,intent(in) :: u,rsz,nring,maxrlen,ring_len(nring),ring_atms(maxrlen,nring)
+logical,intent(in) :: ring_arom(nring)
+integer :: i,j
+mmff94_in_arom_ring_size = .false.
+do i = 1, nring
+    if ((.not. ring_arom(i)) .or. ring_len(i) /= rsz) cycle
+    do j = 1, rsz
+        if (ring_atms(j, i) == u) then
+            mmff94_in_arom_ring_size = .true.
+            return
+        end if
+    end do
+end do
+end function
+
+
+logical function mmff94_same_ring_size(u,v,rsz,nring,ring_len,ring_atms,maxrlen)
+implicit none
+integer,intent(in) :: u,v,rsz,nring,maxrlen,ring_len(nring),ring_atms(maxrlen,nring)
+integer :: i,j
+logical :: has_u,has_v
+mmff94_same_ring_size = .false.
+do i = 1, nring
+    if (ring_len(i) /= rsz) cycle
+    has_u = .false.; has_v = .false.
+    do j = 1, rsz
+        if (ring_atms(j, i) == u) has_u = .true.
+        if (ring_atms(j, i) == v) has_v = .true.
+    end do
+    if (has_u .and. has_v) then
+        mmff94_same_ring_size = .true.
+        return
+    end if
+end do
+end function
+
+
+integer function mmff94_num_rings_atm(u,nring,ring_len,ring_atms,maxrlen)
+implicit none
+integer,intent(in) :: u,nring,maxrlen,ring_len(nring),ring_atms(maxrlen,nring)
+integer :: i,j
+mmff94_num_rings_atm = 0
+do i = 1, nring
+    do j = 1, ring_len(i)
+        if (ring_atms(j, i) == u) then
+            mmff94_num_rings_atm = mmff94_num_rings_atm + 1
+            exit
+        end if
+    end do
+end do
+end function
+
+
+!!---- Assign MMFF94 numeric atom types (1..99) for all heavy atoms and hydrogens
+!!     Exact port of Halgren/RDKit setMMFFHeavyAtomType + setMMFFHydrogenType.
+subroutine mmff94_assign_types(natm,eleidx,nbond,b_i,b_j,bo_kek,fchg, &
+           maxnb,nnb,nb_atm,nb_bnd,nring,ring_len,ring_atms,maxrlen, &
+           atm_arom,bnd_arom,ring_arom,mmff_type,ierr)
+implicit none
+integer,intent(in) :: natm,eleidx(natm),nbond,b_i(nbond),b_j(nbond)
+integer,intent(in) :: bo_kek(nbond),fchg(natm),maxnb
+integer,intent(in) :: nnb(natm),nb_atm(maxnb,natm),nb_bnd(maxnb,natm)
+integer,intent(in) :: nring,maxrlen,ring_len(nring),ring_atms(maxrlen,nring)
+logical,intent(in) :: atm_arom(natm),bnd_arom(nbond),ring_arom(nring)
+integer,intent(out) :: mmff_type(natm),ierr
+
+logical,external :: mmff94_is_noxide,mmff94_in_ring_size,mmff94_in_arom_ring_size,mmff94_same_ring_size
+integer,external :: mmff94_num_rings_atm
+
+integer :: bo_eff(nbond),tbo(natm)
+integer :: i,j,k,k2,k3,u,v,v2,v3,e,e2,at,z
+integer :: nalpha,nbeta,alpha_het(16),beta_het(16)
+logical :: alpha_beta_same,is_alpha_os,is_beta_os,is_nso2_or_ncn
+logical :: surr_benz,surr_arom,dbl_cn,is_nco_ncs,is_ncn_p,is_ngd_p,is_nnn_nnc
+logical :: is_nbr_c,is_nbr_benz,is_isonit,is_nitroso,is_imine_azo,is_nso,is_nsp,is_nazt
+logical :: is_ox_h,is_carbox_o,is_carb_o,is_ox_c,is_nitroso_o,is_ox_n,is_nox_o
+logical :: is_nitro_o,is_thiosulf_o,is_sulfate_o,is_sulfox_o,is_p_cl_o
+logical :: is_cdbl_s,is_odbl_s,is_hocc,is_hoco,is_hop,is_hos
+integer :: nN,nfc,n_ar5,n_ar6,nN2,nN3,nO,nS,dbl_el,nTermO_N,nO_SP,nO_N3
+integer :: el_dbl_c,el_trp_c,nN2_c,nN3_c,nO_c,nS_c,nN_n,nO_n,nS_n,nTermO_S
+integer :: nH_O,nN_cns,nO_cns,nS_cns,nON_S,nS_S,nTermS_nbr,nO_Cl
+
+mmff_type = 0
+ierr = 0
+
+tbo = 0
+do e = 1, nbond
+    tbo(b_i(e)) = tbo(b_i(e)) + bo_kek(e)
+    tbo(b_j(e)) = tbo(b_j(e)) + bo_kek(e)
+    if (bnd_arom(e)) then
+        bo_eff(e) = 4
+    else
+        bo_eff(e) = bo_kek(e)
+    end if
+end do
+
+! Pass 1: Heavy atoms
+do u = 1, natm
+    z = eleidx(u)
+    if (z == 1) cycle
+    at = 0
+
+    if (atm_arom(u)) then
+        if (mmff94_in_arom_ring_size(u,5,nring,ring_len,ring_atms,ring_arom,maxrlen)) then
+            nalpha = 0; nbeta = 0
+            is_alpha_os = .false.; is_beta_os = .false.; alpha_beta_same = .false.
+            if (z == 6 .or. z == 7) then
+                do k = 1, nnb(u)
+                    v = nb_atm(k, u)
+                    if (.not. mmff94_in_arom_ring_size(v,5,nring,ring_len,ring_atms,ring_arom,maxrlen)) cycle
+                    if (mmff94_same_ring_size(u,v,5,nring,ring_len,ring_atms,maxrlen)) then
+                        if (eleidx(v) == 8 .or. eleidx(v) == 16 .or. &
+                            (eleidx(v) == 7 .and. nnb(v) == 3 .and. &
+                            (.not. mmff94_is_noxide(v,natm,eleidx,maxnb,nnb,nb_atm)))) then
+                            if (nalpha < 16) then
+                                nalpha = nalpha + 1
+                                alpha_het(nalpha) = v
+                            end if
+                        end if
+                    end if
+                    do k2 = 1, nnb(v)
+                        v2 = nb_atm(k2, v)
+                        if (v2 == u) cycle
+                        if (.not. mmff94_in_arom_ring_size(v2,5,nring,ring_len,ring_atms,ring_arom,maxrlen)) cycle
+                        if (mmff94_same_ring_size(u,v2,5,nring,ring_len,ring_atms,maxrlen)) then
+                            if (eleidx(v2) == 8 .or. eleidx(v2) == 16 .or. &
+                                (eleidx(v2) == 7 .and. nnb(v2) == 3 .and. &
+                                (.not. mmff94_is_noxide(v2,natm,eleidx,maxnb,nnb,nb_atm)))) then
+                                if (nbeta < 16) then
+                                    nbeta = nbeta + 1
+                                    beta_het(nbeta) = v2
+                                end if
+                            end if
+                        end if
+                    end do
+                end do
+                do i = 1, nalpha
+                    if (eleidx(alpha_het(i)) == 8 .or. eleidx(alpha_het(i)) == 16) is_alpha_os = .true.
+                end do
+                do i = 1, nbeta
+                    if (eleidx(beta_het(i)) == 8 .or. eleidx(beta_het(i)) == 16) is_beta_os = .true.
+                end do
+                if (nalpha > 0 .and. nbeta > 0) then
+                    do i = 1, nalpha
+                        do j = 1, nbeta
+                            if (mmff94_same_ring_size(alpha_het(i),beta_het(j),5, &
+                                nring,ring_len,ring_atms,maxrlen)) then
+                                alpha_beta_same = .true.
+                            end if
+                        end do
+                    end do
+                end if
+            end if
+
+            if (z == 6) then
+                if (nbeta == 0) then
+                    nN = 0; nfc = 0; n_ar5 = 0; n_ar6 = 0
+                    do k = 1, nnb(u)
+                        v = nb_atm(k, u)
+                        if (eleidx(v) == 7 .and. nnb(v) == 3) then
+                            nN = nN + 1
+                            if (fchg(v) > 0 .and. (.not. mmff94_is_noxide(v,natm,eleidx,maxnb,nnb,nb_atm))) nfc = nfc + 1
+                            if (mmff94_in_arom_ring_size(v,5,nring,ring_len,ring_atms,ring_arom,maxrlen)) n_ar5 = n_ar5 + 1
+                            if (mmff94_in_arom_ring_size(v,6,nring,ring_len,ring_atms,ring_arom,maxrlen)) n_ar6 = n_ar6 + 1
+                        end if
+                    end do
+                    if ((((nN == 2 .and. n_ar5 > 0) .or. (nN == 3 .and. n_ar5 == 2)) .and. &
+                         nfc > 0 .and. n_ar6 == 0)) then
+                        at = 80
+                    end if
+                end if
+                if (at == 0 .and. nalpha == nbeta) then
+                    surr_benz = .true.; surr_arom = .true.
+                    do k = 1, nnb(u)
+                        v = nb_atm(k, u)
+                        if (eleidx(v) /= 6 .or. (.not. mmff94_in_ring_size(v,6,nring,ring_len,ring_atms,maxrlen))) then
+                            surr_benz = .false.
+                        end if
+                        if (mmff94_same_ring_size(u,v,5,nring,ring_len,ring_atms,maxrlen) .and. &
+                            (.not. atm_arom(v))) then
+                            surr_arom = .false.
+                        end if
+                    end do
+                    if ((nalpha == 0 .and. nbeta == 0 .and. (.not. surr_benz) .and. surr_arom) .or. &
+                        (nalpha > 0 .and. nbeta > 0 .and. ((.not. alpha_beta_same) .or. &
+                         ((.not. is_alpha_os) .and. (.not. is_beta_os))))) then
+                        at = 78
+                    end if
+                end if
+                if (at == 0 .and. nalpha > 0 .and. (nbeta == 0 .or. is_alpha_os)) at = 63
+                if (at == 0 .and. nbeta > 0 .and. (nalpha == 0 .or. is_beta_os)) at = 64
+            else if (z == 7) then
+                if (mmff94_is_noxide(u,natm,eleidx,maxnb,nnb,nb_atm)) then
+                    at = 82
+                else if (nalpha == 0 .and. nbeta == 0) then
+                    if (nnb(u) == 3) then
+                        at = 39
+                    else
+                        at = 76
+                    end if
+                else if (nnb(u) == 3 .and. nalpha /= nbeta) then
+                    at = 81
+                else if (nalpha > 0 .and. (nbeta == 0 .or. is_alpha_os)) then
+                    at = 65
+                else if (nbeta > 0 .and. (nalpha == 0 .or. is_beta_os)) then
+                    at = 66
+                else if (nalpha > 0 .and. nbeta > 0) then
+                    at = 79
+                end if
+            else if (z == 8) then
+                at = 59
+            else if (z == 16) then
+                at = 44
+            end if
+        end if
+
+        if (at == 0 .and. mmff94_in_arom_ring_size(u,6,nring,ring_len,ring_atms,ring_arom,maxrlen)) then
+            if (z == 6) then
+                at = 37
+            else if (z == 7) then
+                if (mmff94_is_noxide(u,natm,eleidx,maxnb,nnb,nb_atm)) then
+                    at = 69
+                else if (nnb(u) == 3) then
+                    at = 58
+                else
+                    at = 38
+                end if
+            end if
+        end if
+    end if
+
+    ! Aliphatic heavy atoms
+    if (at == 0) then
+        select case (z)
+        case (3)
+            if (nnb(u) == 0) at = 92
+        case (6)
+            if (nnb(u) == 4) then
+                if (mmff94_in_ring_size(u,3,nring,ring_len,ring_atms,maxrlen)) then
+                    at = 22
+                else if (mmff94_in_ring_size(u,4,nring,ring_len,ring_atms,maxrlen)) then
+                    at = 20
+                else
+                    at = 1
+                end if
+            else if (nnb(u) == 3) then
+                nN2 = 0; nN3 = 0; nO = 0; nS = 0; dbl_el = 0
+                do k = 1, nnb(u)
+                    v = nb_atm(k, u); e = nb_bnd(k, u)
+                    if (bo_eff(e) == 2) dbl_el = eleidx(v)
+                    if (nnb(v) == 1) then
+                        if (eleidx(v) == 8) nO = nO + 1
+                        if (eleidx(v) == 16) nS = nS + 1
+                    else if (eleidx(v) == 7) then
+                        if (nnb(v) == 3) then
+                            nN3 = nN3 + 1
+                        else if (nnb(v) == 2 .and. bo_eff(e) == 2) then
+                            nN2 = nN2 + 1
+                        end if
+                    end if
+                end do
+                if (nN3 >= 2 .and. nN2 == 0 .and. dbl_el == 7) then
+                    at = 57
+                else if (nO == 2 .or. nS == 2) then
+                    at = 41
+                else if (mmff94_in_ring_size(u,4,nring,ring_len,ring_atms,maxrlen) .and. dbl_el == 6) then
+                    at = 30
+                else if (dbl_el == 7 .or. dbl_el == 8 .or. dbl_el == 15 .or. dbl_el == 16) then
+                    at = 3
+                else
+                    at = 2
+                end if
+            else if (nnb(u) == 2) then
+                at = 4
+            else if (nnb(u) == 1) then
+                at = 60
+            end if
+
+        case (7)
+            nTermO_N = 0
+            is_nso2_or_ncn = .false.
+            do k = 1, nnb(u)
+                v = nb_atm(k, u)
+                if (eleidx(v) == 8 .and. nnb(v) == 1) nTermO_N = nTermO_N + 1
+                if (tbo(u) >= 3 .and. (eleidx(v) == 15 .or. eleidx(v) == 16)) then
+                    nO_SP = 0
+                    do k2 = 1, nnb(v)
+                        v2 = nb_atm(k2, v)
+                        if (eleidx(v2) == 8 .and. nnb(v2) == 1) nO_SP = nO_SP + 1
+                    end do
+                    if (nO_SP >= 2) is_nso2_or_ncn = .true.
+                end if
+            end do
+
+            if (nnb(u) == 4) then
+                if (mmff94_is_noxide(u,natm,eleidx,maxnb,nnb,nb_atm)) then
+                    at = 68
+                else
+                    at = 34
+                end if
+            else if (nnb(u) == 3) then
+                if (tbo(u) >= 4) then
+                    dbl_cn = .false.
+                    do k = 1, nnb(u)
+                        v = nb_atm(k, u); e = nb_bnd(k, u)
+                        if (bo_eff(e) == 2) then
+                            dbl_cn = (eleidx(v) == 7 .or. eleidx(v) == 6)
+                            if (eleidx(v) == 6) then
+                                do k2 = 1, nnb(v)
+                                    if (.not. dbl_cn) exit
+                                    v2 = nb_atm(k2, v)
+                                    if (v2 == u) cycle
+                                    if (eleidx(v2) == 7 .and. nnb(v2) == 3) dbl_cn = .false.
+                                end do
+                            end if
+                        end if
+                    end do
+                    if (nTermO_N == 1) then
+                        at = 67
+                    else if (nTermO_N >= 2) then
+                        at = 45
+                    else if (dbl_cn) then
+                        at = 54
+                    end if
+                end if
+                if (at == 0 .and. tbo(u) >= 3) then
+                    is_nco_ncs = .false.; is_ncn_p = .false.; is_ngd_p = .false.
+                    is_nnn_nnc = .false.; is_nbr_c = .false.; is_nbr_benz = .false.
+                    el_dbl_c = 0; el_trp_c = 0
+                    nN2_c = 0; nN3_c = 0; nO_c = 0; nS_c = 0
+                    do k = 1, nnb(u)
+                        v = nb_atm(k, u)
+                        if (eleidx(v) == 6) then
+                            is_nbr_c = .true.
+                            if (atm_arom(v) .and. mmff94_in_ring_size(v,6,nring,ring_len,ring_atms,maxrlen)) then
+                                is_nbr_benz = .true.
+                            end if
+                            nN2_c = 0; nN3_c = 0; nO_c = 0; nS_c = 0
+                            nfc = 0; n_ar6 = 0
+                            do k2 = 1, nnb(v)
+                                v2 = nb_atm(k2, v); e2 = nb_bnd(k2, v)
+                                if (bo_eff(e2) == 2 .and. (eleidx(v2) == 8 .or. eleidx(v2) == 16)) is_nco_ncs = .true.
+                                if (bo_eff(e2) == 2 .or. (bo_eff(e2) == 4 .and. &
+                                    (eleidx(v2) == 6 .or. (eleidx(v2) == 7 .and. &
+                                     mmff94_num_rings_atm(v2,nring,ring_len,ring_atms,maxrlen) == 1)))) then
+                                    el_dbl_c = eleidx(v2)
+                                end if
+                                if (bo_eff(e2) == 3) el_trp_c = eleidx(v2)
+                                if (eleidx(v2) == 7 .and. nnb(v2) == 3) then
+                                    if (fchg(v2) == 1) nfc = nfc + 1
+                                    if (mmff94_in_arom_ring_size(v,6,nring,ring_len,ring_atms,ring_arom,maxrlen)) n_ar6 = n_ar6 + 1
+                                    nO_N3 = 0
+                                    do k3 = 1, nnb(v2)
+                                        if (eleidx(nb_atm(k3, v2)) == 8) nO_N3 = nO_N3 + 1
+                                    end do
+                                    if (nO_N3 < 2) nN3_c = nN3_c + 1
+                                end if
+                                if (eleidx(v2) == 7 .and. nnb(v2) == 2 .and. &
+                                    (bo_eff(e2) == 2 .or. bo_eff(e2) == 4)) nN2_c = nN2_c + 1
+                                if (atm_arom(v2)) then
+                                    if (eleidx(v2) == 8) nO_c = nO_c + 1
+                                    if (eleidx(v2) == 16) nS_c = nS_c + 1
+                                end if
+                            end do
+                            if (el_dbl_c == 7) then
+                                if (nN3_c == 2 .and. nN2_c == 0 .and. nfc > 0 .and. &
+                                    n_ar6 == 0 .and. nnb(v) < 4) is_ncn_p = .true.
+                                if (nN3_c == 3) is_ngd_p = .true.
+                            end if
+                        end if
+                        if (eleidx(v) == 7) then
+                            nN_n = 0; nO_n = 0; nS_n = 0
+                            do k2 = 1, nnb(v)
+                                v2 = nb_atm(k2, v); e2 = nb_bnd(k2, v)
+                                if (bo_eff(e2) == 2) then
+                                    if (eleidx(v2) == 6) then
+                                        do k3 = 1, nnb(v2)
+                                            v3 = nb_atm(k3, v2)
+                                            if (v3 == v) cycle
+                                            if (eleidx(v3) == 7) nN_n = nN_n + 1
+                                            if (eleidx(v3) == 8) nO_n = nO_n + 1
+                                            if (eleidx(v3) == 16) nS_n = nS_n + 1
+                                        end do
+                                        if (nO_n == 0 .and. nS_n == 0 .and. nN_n == 0 .and. (.not. is_nbr_benz)) then
+                                            is_nnn_nnc = .true.
+                                        end if
+                                    end if
+                                    if (eleidx(v2) == 7 .and. (.not. is_nbr_benz)) is_nnn_nnc = .true.
+                                end if
+                            end do
+                        end if
+                    end do
+                    if (is_nbr_c) then
+                        if (el_trp_c == 7) is_nso2_or_ncn = .true.
+                        if (is_ncn_p) then
+                            at = 55
+                        else if (is_ngd_p) then
+                            at = 56
+                        else if ((.not. is_nco_ncs) .and. (.not. is_nso2_or_ncn) .and. &
+                                 ((nO_c == 0 .and. nS_c == 0 .and. is_nbr_benz) .or. &
+                                  el_dbl_c == 6 .or. el_dbl_c == 7 .or. el_dbl_c == 15 .or. el_trp_c == 6)) then
+                            at = 40
+                        end if
+                    end if
+                    if (at == 0 .and. (.not. is_nso2_or_ncn) .and. (is_nco_ncs .or. is_nnn_nnc)) then
+                        at = 10
+                    end if
+                end if
+            else if (nnb(u) == 2) then
+                if (tbo(u) == 4) then
+                    is_isonit = .false.
+                    do k = 1, nnb(u)
+                        if (bo_eff(nb_bnd(k, u)) == 3) is_isonit = .true.
+                    end do
+                    if (is_isonit) then
+                        at = 61
+                    else
+                        at = 53
+                    end if
+                else if (tbo(u) == 3) then
+                    is_nitroso = .false.; is_imine_azo = .false.
+                    do k = 1, nnb(u)
+                        v = nb_atm(k, u); e = nb_bnd(k, u)
+                        if (bo_eff(e) == 2) then
+                            if (eleidx(v) == 8 .and. nTermO_N == 1) is_nitroso = .true.
+                            if (eleidx(v) == 6 .or. eleidx(v) == 7) is_imine_azo = .true.
+                        end if
+                    end do
+                    if (is_nitroso .and. (.not. is_imine_azo)) then
+                        at = 46
+                    else if (is_imine_azo) then
+                        at = 9
+                    end if
+                end if
+                if (at == 0 .and. tbo(u) >= 2) then
+                    is_nso = .false.
+                    do k = 1, nnb(u)
+                        v = nb_atm(k, u)
+                        if (eleidx(v) == 16) then
+                            nTermO_S = 0
+                            do k2 = 1, nnb(v)
+                                v2 = nb_atm(k2, v)
+                                if (eleidx(v2) == 8 .and. nnb(v2) == 1) nTermO_S = nTermO_S + 1
+                            end do
+                            if (nTermO_S == 1) is_nso = .true.
+                        end if
+                    end do
+                    if (is_nso) then
+                        at = 48
+                    else if (.not. is_nso2_or_ncn) then
+                        at = 62
+                    end if
+                end if
+            end if
+
+            if (at == 0 .and. is_nso2_or_ncn) then
+                at = 43
+            else if (at == 0 .and. nnb(u) == 1) then
+                is_nsp = .false.; is_nazt = .false.
+                v = nb_atm(1, u); e = nb_bnd(1, u)
+                if (bo_eff(e) == 3) is_nsp = .true.
+                if (eleidx(v) == 7 .and. nnb(v) == 2) then
+                    do k2 = 1, nnb(v)
+                        v2 = nb_atm(k2, v)
+                        if ((eleidx(v2) == 7 .and. nnb(v2) == 2) .or. &
+                            (eleidx(v2) == 6 .and. nnb(v2) == 3)) is_nazt = .true.
+                    end do
+                end if
+                if (is_nsp) then
+                    at = 42
+                else if (is_nazt) then
+                    at = 47
+                end if
+            end if
+            if (at == 0) at = 8
+
+        case (8)
+            if (nnb(u) == 3) then
+                at = 49
+            else if (nnb(u) == 2) then
+                if (tbo(u) == 3) then
+                    at = 51
+                else
+                    nH_O = 0
+                    do k = 1, nnb(u)
+                        if (eleidx(nb_atm(k, u)) == 1) nH_O = nH_O + 1
+                    end do
+                    if (nH_O == 2) then
+                        at = 70
+                    else
+                        at = 6
+                    end if
+                end if
+            else if (nnb(u) <= 1) then
+                nN_cns = 0; nO_cns = 0; nS_cns = 0
+                is_ox_h = .false.; is_carbox_o = .false.; is_carb_o = .false.
+                is_ox_c = .false.; is_nitroso_o = .false.; is_ox_n = .false.
+                is_nox_o = .false.; is_nitro_o = .false.; is_thiosulf_o = .false.
+                is_sulfate_o = .false.; is_sulfox_o = .false.; is_p_cl_o = .false.
+                if (nnb(u) == 1) then
+                    v = nb_atm(1, u); e = nb_bnd(1, u)
+                    if (eleidx(v) == 6 .or. eleidx(v) == 7 .or. eleidx(v) == 16) then
+                        do k2 = 1, nnb(v)
+                            v2 = nb_atm(k2, v)
+                            if (eleidx(v2) == 7 .and. nnb(v2) == 2) nN_cns = nN_cns + 1
+                            if (eleidx(v2) == 8 .and. nnb(v2) == 1) nO_cns = nO_cns + 1
+                            if (eleidx(v2) == 16 .and. nnb(v2) == 1) nS_cns = nS_cns + 1
+                        end do
+                    end if
+                    if (eleidx(v) == 1) is_ox_h = .true.
+                    if (eleidx(v) == 6) then
+                        is_carbox_o = (nO_cns == 2)
+                        is_carb_o = (bo_eff(e) == 2)
+                        is_ox_c = (bo_eff(e) == 1 .and. nO_cns == 1)
+                    end if
+                    if (eleidx(v) == 7) then
+                        is_nitroso_o = (bo_eff(e) == 2)
+                        if (bo_eff(e) == 1 .and. nO_cns == 1) then
+                            is_ox_n = (nnb(v) == 2 .or. tbo(v) == 3)
+                            is_nox_o = (tbo(v) == 4)
+                        end if
+                        is_nitro_o = (nO_cns >= 2)
+                    end if
+                    if (eleidx(v) == 16) then
+                        is_thiosulf_o = (nS_cns == 1)
+                        is_sulfate_o = (bo_eff(e) == 1 .or. (bo_eff(e) == 2 .and. (nO_cns + nN_cns) > 1))
+                        is_sulfox_o = (bo_eff(e) == 2 .and. (nO_cns + nN_cns) == 1)
+                    end if
+                    is_p_cl_o = (eleidx(v) == 15 .or. eleidx(v) == 17)
+                end if
+                if (is_ox_c .or. is_ox_n .or. is_ox_h) then
+                    at = 35
+                else if (is_carbox_o .or. is_nitro_o .or. is_nox_o .or. is_thiosulf_o .or. &
+                         is_sulfate_o .or. is_p_cl_o) then
+                    at = 32
+                else if (is_carb_o .or. is_nitroso_o .or. is_sulfox_o) then
+                    at = 7
+                end if
+            end if
+
+        case (9)
+            if (nnb(u) == 1) then
+                at = 11
+            else if (nnb(u) == 0) then
+                at = 89
+            end if
+        case (11)
+            if (nnb(u) == 0) at = 93
+        case (12)
+            if (nnb(u) == 0) at = 99
+        case (14)
+            at = 19
+        case (15)
+            if (nnb(u) == 4) then
+                at = 25
+            else if (nnb(u) == 3) then
+                at = 26
+            else if (nnb(u) == 2) then
+                at = 75
+            end if
+        case (16)
+            if (nnb(u) == 3 .or. nnb(u) == 4) then
+                nON_S = 0; nS_S = 0; is_cdbl_s = .false.
+                do k = 1, nnb(u)
+                    v = nb_atm(k, u); e = nb_bnd(k, u)
+                    if (eleidx(v) == 6 .and. bo_eff(e) == 2) is_cdbl_s = .true.
+                    if ((nnb(v) == 1 .and. eleidx(v) == 8) .or. &
+                        (nnb(v) == 2 .and. eleidx(v) == 7)) nON_S = nON_S + 1
+                    if (nnb(v) == 1 .and. eleidx(v) == 16) nS_S = nS_S + 1
+                end do
+                if ((nnb(u) == 3 .and. nON_S == 2 .and. is_cdbl_s) .or. nnb(u) == 4) then
+                    at = 18
+                else if ((nON_S > 0 .and. nS_S > 0) .or. (nON_S == 2 .and. (.not. is_cdbl_s))) then
+                    at = 73
+                else
+                    at = 17
+                end if
+            else if (nnb(u) == 2) then
+                is_odbl_s = .false.
+                do k = 1, nnb(u)
+                    v = nb_atm(k, u); e = nb_bnd(k, u)
+                    if (eleidx(v) == 8 .and. bo_eff(e) == 2) is_odbl_s = .true.
+                end do
+                if (is_odbl_s) then
+                    at = 74
+                else
+                    at = 15
+                end if
+            else if (nnb(u) == 1) then
+                nTermS_nbr = 0; is_cdbl_s = .false.
+                v = nb_atm(1, u); e = nb_bnd(1, u)
+                do k2 = 1, nnb(v)
+                    v2 = nb_atm(k2, v)
+                    if (eleidx(v2) == 16 .and. nnb(v2) == 1) nTermS_nbr = nTermS_nbr + 1
+                end do
+                if (eleidx(v) == 6 .and. bo_eff(e) == 2) is_cdbl_s = .true.
+                if (is_cdbl_s .and. nTermS_nbr /= 2) then
+                    at = 16
+                else
+                    at = 72
+                end if
+            end if
+
+        case (17)
+            if (nnb(u) == 4) then
+                nO_Cl = 0
+                do k = 1, nnb(u)
+                    if (eleidx(nb_atm(k, u)) == 8) nO_Cl = nO_Cl + 1
+                end do
+                if (nO_Cl == 4) at = 77
+            else if (nnb(u) == 1) then
+                at = 12
+            else if (nnb(u) == 0) then
+                at = 90
+            end if
+        case (19)
+            if (nnb(u) == 0) at = 94
+        case (20)
+            if (nnb(u) == 0) at = 96
+        case (26)
+            if (nnb(u) == 0) then
+                if (fchg(u) == 2) at = 87
+                if (fchg(u) == 3) at = 88
+            end if
+        case (29)
+            if (nnb(u) == 0) then
+                if (fchg(u) == 1) at = 97
+                if (fchg(u) == 2) at = 98
+            end if
+        case (30)
+            if (nnb(u) == 0) at = 95
+        case (35)
+            if (nnb(u) == 1) then
+                at = 13
+            else if (nnb(u) == 0) then
+                at = 91
+            end if
+        case (53)
+            if (nnb(u) == 1) at = 14
+        end select
+    end if
+
+    mmff_type(u) = at
+    if (at == 0) ierr = 1
+end do
+
+! Pass 2: Hydrogens
+do u = 1, natm
+    if (eleidx(u) /= 1) cycle
+    at = 0
+    if (nnb(u) >= 1) then
+        v = nb_atm(1, u)
+        select case (eleidx(v))
+        case (6, 14)
+            at = 5
+        case (7)
+            select case (mmff_type(v))
+            case (8, 39, 62, 67, 68)
+                at = 23
+            case (34, 54, 55, 56, 58, 81)
+                at = 36
+            case (9)
+                at = 27
+            case default
+                at = 28
+            end select
+        case (8)
+            select case (mmff_type(v))
+            case (49)
+                at = 50
+            case (51)
+                at = 52
+            case (70)
+                at = 31
+            case (6)
+                is_hocc = .false.; is_hoco = .false.; is_hop = .false.; is_hos = .false.
+                do k2 = 1, nnb(v)
+                    v2 = nb_atm(k2, v)
+                    if (eleidx(v2) == 6) then
+                        do k3 = 1, nnb(v2)
+                            v3 = nb_atm(k3, v2); e2 = nb_bnd(k3, v2)
+                            if (v3 == v) cycle
+                            if ((eleidx(v3) == 6 .or. eleidx(v3) == 7) .and. &
+                                (bo_eff(e2) == 2 .or. bo_eff(e2) == 4)) is_hocc = .true.
+                            if (eleidx(v3) == 8 .and. bo_eff(e2) == 2) is_hoco = .true.
+                        end do
+                    end if
+                    if (eleidx(v2) == 15) is_hop = .true.
+                    if (eleidx(v2) == 16) is_hos = .true.
+                end do
+                if (is_hoco .or. is_hop) then
+                    at = 24
+                else if (is_hocc) then
+                    at = 29
+                else if (is_hos) then
+                    at = 33
+                else
+                    at = 21
+                end if
+            case default
+                at = 21
+            end select
+        case (15, 16)
+            at = 71
+        end select
+    end if
+    mmff_type(u) = at
+    if (at == 0) ierr = 1
+end do
+end subroutine
+
+
+!!---- Compute MMFF94 shared formal charges and partial atomic charges
+!!     Exact Eq. 15 of Halgren, J. Comput. Chem. 17, 616-641 (1996).
+subroutine mmff94_compute_charges(natm,eleidx,nbond,b_i,b_j,bo_kek,fchg, &
+           maxnb,nnb,nb_atm,nb_bnd,nring,ring_len,ring_atms,maxrlen, &
+           atm_arom,bnd_arom,mmff_type,prop_tab,pbci_tab,fcadj_tab,bci_tab,bci_has, &
+           mmff_fchg,qarr,npbci_fb)
+implicit none
+integer,intent(in) :: natm,eleidx(natm),nbond,b_i(nbond),b_j(nbond)
+integer,intent(in) :: bo_kek(nbond),fchg(natm),maxnb
+integer,intent(in) :: nnb(natm),nb_atm(maxnb,natm),nb_bnd(maxnb,natm)
+integer,intent(in) :: nring,maxrlen,ring_len(nring),ring_atms(maxrlen,nring)
+logical,intent(in) :: atm_arom(natm),bnd_arom(nbond)
+integer,intent(in) :: mmff_type(natm),prop_tab(8,99)
+real*8,intent(in) :: pbci_tab(99),fcadj_tab(99),bci_tab(0:1,99,99)
+logical,intent(in) :: bci_has(0:1,99,99)
+real*8,intent(out) :: mmff_fchg(natm),qarr(natm)
+integer,intent(out) :: npbci_fb
+
+integer :: idx,i,j,k,k2,v,v2,e,at,nat2,bt,nSecN,nTermOS,nN5M,nconj,old_nconj
+real*8 :: fc,q0,M_crd,v_adj,sum_fc,sum_bci,nbr_fc
+logical :: conj_mark(natm),found_r
+
+mmff_fchg = 0.0D0
+qarr = 0.0D0
+npbci_fb = 0
+
+! Step 1: MMFF94 formal charges (including delocalized sharing)
+do idx = 1, natm
+    at = mmff_type(idx)
+    fc = 0.0D0
+    select case (at)
+    case (32, 72)
+        do k = 1, nnb(idx)
+            v = nb_atm(k, idx)
+            nat2 = mmff_type(v)
+            nSecN = 0; nTermOS = 0
+            do k2 = 1, nnb(v)
+                v2 = nb_atm(k2, v)
+                if (eleidx(v2) == 7 .and. nnb(v2) == 2 .and. (.not. atm_arom(v2))) nSecN = nSecN + 1
+                if ((eleidx(v2) == 8 .or. eleidx(v2) == 16) .and. nnb(v2) == 1) nTermOS = nTermOS + 1
+            end do
+            if (eleidx(v) == 16 .and. nTermOS == 2 .and. nSecN == 1) nSecN = 0
+            if (eleidx(v) == 6 .and. nTermOS > 0) then
+                if (nTermOS == 1) then
+                    fc = -1.0D0
+                else
+                    fc = -dble(nTermOS - 1) / dble(nTermOS)
+                end if
+                exit
+            else if (nat2 == 45 .and. nTermOS == 3) then
+                fc = -1.0D0 / 3.0D0
+                exit
+            else if (nat2 == 25 .and. nTermOS > 0) then
+                if (nTermOS == 1) then
+                    fc = 0.0D0
+                else
+                    fc = -dble(nTermOS - 1) / dble(nTermOS)
+                end if
+                exit
+            else if (nat2 == 18 .and. nTermOS > 0) then
+                if (nSecN + nTermOS == 2) then
+                    fc = 0.0D0
+                else
+                    fc = -dble(nSecN + nTermOS - 2) / dble(nTermOS)
+                end if
+                exit
+            else if (nat2 == 73 .and. nTermOS > 0) then
+                if (nTermOS == 1) then
+                    fc = 0.0D0
+                else
+                    fc = -dble(nTermOS - 1) / dble(nTermOS)
+                end if
+                exit
+            else if (nat2 == 77 .and. nTermOS > 0) then
+                fc = -1.0D0 / dble(nTermOS)
+                exit
+            end if
+        end do
+
+    case (76)
+        found_r = .false.
+        do i = 1, nring
+            do j = 1, ring_len(i)
+                if (ring_atms(j, i) == idx) then
+                    found_r = .true.; exit
+                end if
+            end do
+            if (found_r) then
+                nN5M = 0
+                do j = 1, ring_len(i)
+                    if (mmff_type(ring_atms(j, i)) == 76) nN5M = nN5M + 1
+                end do
+                if (nN5M > 0) fc = -1.0D0 / dble(nN5M)
+                exit
+            end if
+        end do
+
+    case (55, 56, 81)
+        fc = dble(fchg(idx))
+        nconj = 1; old_nconj = 0
+        conj_mark = .false.
+        conj_mark(idx) = .true.
+        do while (nconj > old_nconj)
+            old_nconj = nconj
+            do i = 1, natm
+                if (.not. conj_mark(i)) cycle
+                do k = 1, nnb(i)
+                    v = nb_atm(k, i)
+                    nat2 = mmff_type(v)
+                    if (nat2 /= 57 .and. nat2 /= 80) cycle
+                    do k2 = 1, nnb(v)
+                        v2 = nb_atm(k2, v)
+                        nat2 = mmff_type(v2)
+                        if (nat2 /= 55 .and. nat2 /= 56 .and. nat2 /= 81) cycle
+                        if (.not. conj_mark(v2)) then
+                            conj_mark(v2) = .true.
+                            fc = fc + dble(fchg(v2))
+                            nconj = nconj + 1
+                        end if
+                    end do
+                end do
+            end do
+        end do
+        if (nconj > 0) fc = fc / dble(nconj)
+
+    case (61)
+        do k = 1, nnb(idx)
+            v = nb_atm(k, idx)
+            if (mmff_type(v) == 42) fc = 1.0D0
+        end do
+
+    case (34, 49, 51, 54, 58, 92, 93, 94, 97)
+        fc = 1.0D0
+    case (87, 95, 96, 98, 99)
+        fc = 2.0D0
+    case (88)
+        fc = 3.0D0
+    case (35, 62, 89, 90, 91)
+        fc = -1.0D0
+    end select
+    mmff_fchg(idx) = fc
+end do
+
+! Step 2: MMFF94 partial atomic charges (Eq. 15, MMFF.V)
+do idx = 1, natm
+    at = mmff_type(idx)
+    if (at < 1 .or. at > 99) cycle
+    q0 = mmff_fchg(idx)
+    M_crd = dble(prop_tab(2, at))
+    v_adj = fcadj_tab(at)
+    sum_fc = 0.0D0
+    sum_bci = 0.0D0
+
+    if (abs(v_adj) < 1.0D-12) then
+        do k = 1, nnb(idx)
+            v = nb_atm(k, idx)
+            nbr_fc = mmff_fchg(v)
+            if (nbr_fc < 0.0D0 .and. nnb(v) > 0) then
+                q0 = q0 + nbr_fc / (2.0D0 * dble(nnb(v)))
+            end if
+        end do
+    end if
+    if (at == 62) then
+        do k = 1, nnb(idx)
+            v = nb_atm(k, idx)
+            nbr_fc = mmff_fchg(v)
+            if (nbr_fc > 0.0D0) q0 = q0 - nbr_fc / 2.0D0
+        end do
+    end if
+
+    do k = 1, nnb(idx)
+        v = nb_atm(k, idx)
+        e = nb_bnd(k, idx)
+        nat2 = mmff_type(v)
+        if (nat2 < 1 .or. nat2 > 99) cycle
+        ! MMFF bond type BT: 1 iff single (non-aromatic) bond & ((sbmb1&sbmb2) or (arom1&arom2))
+        if ((.not. bnd_arom(e)) .and. bo_kek(e) == 1 .and. &
+            ((prop_tab(8, at) /= 0 .and. prop_tab(8, nat2) /= 0) .or. &
+             (prop_tab(6, at) /= 0 .and. prop_tab(6, nat2) /= 0))) then
+            bt = 1
+        else
+            bt = 0
+        end if
+        if (bci_has(bt, at, nat2)) then
+            sum_bci = sum_bci + bci_tab(bt, at, nat2)
+        else
+            sum_bci = sum_bci + (pbci_tab(at) - pbci_tab(nat2))
+            if (idx < v) npbci_fb = npbci_fb + 1
+        end if
+        sum_fc = sum_fc + mmff_fchg(v)
+    end do
+
+    qarr(idx) = (1.0D0 - M_crd * v_adj) * q0 + v_adj * sum_fc + sum_bci
+end do
+end subroutine
+
+
+!!==============================================================================
+!! 3D Geometry-Only Chemical Perception for MMFF94 (and .mol/.mol2 export)
+!! Input:  atomic numbers eleidx(1:natm), 3D coordinates xyz_ang(3,1:natm),
+!!         overall net charge chgnet_int
+!! Output: covalent bond list (b_i, b_j), Kekule bond orders bo_kek (1/2/3),
+!!         formal atomic charges fchg(1:natm), and reliability warning flags.
+!! Pure external subroutines (Fortran 2008 compliant).
+!!==============================================================================
+
+!!---- Standard covalent radii (Angstrom): Cordero 2008 / Pyykko 2009 single,
+!!     plus Pyykko 2009 double (r2) and triple (r3) bond radii for main group.
+subroutine mmff94_covrad(z,r1,r2,r3)
+implicit none
+integer,intent(in) :: z
+real*8,intent(out) :: r1,r2,r3
+real*8,parameter :: r1_tab(103) = [ &
+  0.31D0,0.28D0,1.28D0,0.96D0,0.84D0,0.76D0,0.71D0,0.66D0,0.57D0,0.58D0, & ! 1-10
+  1.66D0,1.41D0,1.21D0,1.11D0,1.07D0,1.05D0,1.02D0,1.06D0,2.03D0,1.76D0, & ! 11-20
+  1.70D0,1.60D0,1.53D0,1.39D0,1.39D0,1.32D0,1.26D0,1.24D0,1.32D0,1.22D0, & ! 21-30
+  1.22D0,1.20D0,1.19D0,1.20D0,1.20D0,1.16D0,2.20D0,1.95D0,1.90D0,1.75D0, & ! 31-40
+  1.64D0,1.54D0,1.47D0,1.46D0,1.42D0,1.39D0,1.45D0,1.44D0,1.42D0,1.39D0, & ! 41-50
+  1.39D0,1.38D0,1.39D0,1.40D0,2.44D0,2.15D0,2.07D0,2.04D0,2.03D0,2.01D0, & ! 51-60
+  1.99D0,1.98D0,1.98D0,1.96D0,1.94D0,1.92D0,1.92D0,1.89D0,1.90D0,1.87D0, & ! 61-70
+  1.87D0,1.75D0,1.70D0,1.62D0,1.51D0,1.44D0,1.41D0,1.36D0,1.36D0,1.32D0, & ! 71-80
+  1.45D0,1.46D0,1.48D0,1.40D0,1.50D0,1.50D0,2.60D0,2.21D0,2.15D0,2.06D0, & ! 81-90
+  2.00D0,1.96D0,1.90D0,1.87D0,1.80D0,1.69D0,1.66D0,1.68D0,1.65D0,1.67D0, & ! 91-100
+  1.73D0,1.76D0,1.61D0 ]
+
+if (z >= 1 .and. z <= 103) then
+    r1 = r1_tab(z)
+else
+    r1 = 1.50D0
+end if
+r2 = r1 - 0.08D0
+r3 = r1 - 0.15D0
+select case (z)
+case (1);  r1 = 0.31D0; r2 = 0.31D0; r3 = 0.31D0
+case (5);  r1 = 0.84D0; r2 = 0.78D0; r3 = 0.73D0
+case (6);  r1 = 0.75D0; r2 = 0.67D0; r3 = 0.60D0
+case (7);  r1 = 0.71D0; r2 = 0.60D0; r3 = 0.54D0
+case (8);  r1 = 0.64D0; r2 = 0.57D0; r3 = 0.53D0
+case (9);  r1 = 0.60D0; r2 = 0.59D0; r3 = 0.53D0
+case (14); r1 = 1.14D0; r2 = 1.07D0; r3 = 1.02D0
+case (15); r1 = 1.09D0; r2 = 1.02D0; r3 = 0.94D0
+case (16); r1 = 1.04D0; r2 = 0.94D0; r3 = 0.95D0
+case (17); r1 = 1.01D0; r2 = 0.95D0; r3 = 0.93D0
+case (35); r1 = 1.18D0; r2 = 1.09D0; r3 = 1.05D0
+case (53); r1 = 1.37D0; r2 = 1.29D0; r3 = 1.25D0
+end select
+end subroutine
+
+
+!!---- Maximum covalent coordination number for organic/main-group elements
+integer function mmff94_max_coord(z)
+implicit none
+integer,intent(in) :: z
+select case (z)
+case (1);  mmff94_max_coord = 1
+case (6);  mmff94_max_coord = 4
+case (7);  mmff94_max_coord = 4
+case (8);  mmff94_max_coord = 3
+case (9);  mmff94_max_coord = 1
+case (14); mmff94_max_coord = 4
+case (15); mmff94_max_coord = 5
+case (16); mmff94_max_coord = 6
+case (17); mmff94_max_coord = 4
+case (35); mmff94_max_coord = 3
+case (53); mmff94_max_coord = 3
+case default; mmff94_max_coord = 8
+end select
+end function
+
+
+!!---- Check whether an element is an MMFF94 monoatomic metal ion
+logical function mmff94_is_metal_ion(z)
+implicit none
+integer,intent(in) :: z
+select case (z)
+case (3, 11, 12, 19, 20, 26, 29, 30)
+    mmff94_is_metal_ion = .true.
+case default
+    mmff94_is_metal_ion = .false.
+end select
+end function
+
+
+!!---- Compute exact Gram-matrix inverse and perpendicular cell heights for 1D/2D/3D PBC
+subroutine mmff94_pbc_metric(pbc_dim,cellv_ang,ginv,cell_h,ok)
+implicit none
+integer,intent(in) :: pbc_dim
+real*8,intent(in) :: cellv_ang(3,3)
+real*8,intent(out) :: ginv(3,3),cell_h(3)
+logical,intent(out) :: ok
+
+real*8 :: g(3,3),det,c11,c12,c13,c22,c23,c33
+integer :: p,q
+
+ginv = 0.0D0
+cell_h = 1.0D30
+ok = .false.
+if (pbc_dim < 1 .or. pbc_dim > 3) return
+
+g = 0.0D0
+do p = 1, pbc_dim
+    do q = 1, pbc_dim
+        g(p, q) = dot_product(cellv_ang(:, p), cellv_ang(:, q))
+    end do
+end do
+
+if (pbc_dim == 1) then
+    det = g(1, 1)
+    if (det <= 1.0D-10) return
+    ginv(1, 1) = 1.0D0 / det
+else if (pbc_dim == 2) then
+    det = g(1, 1)*g(2, 2) - g(1, 2)*g(2, 1)
+    if (det <= 1.0D-10) return
+    ginv(1, 1) =  g(2, 2) / det
+    ginv(2, 2) =  g(1, 1) / det
+    ginv(1, 2) = -g(1, 2) / det
+    ginv(2, 1) = -g(2, 1) / det
+else
+    c11 = g(2,2)*g(3,3) - g(2,3)*g(3,2)
+    c12 = g(2,3)*g(3,1) - g(2,1)*g(3,3)
+    c13 = g(2,1)*g(3,2) - g(2,2)*g(3,1)
+    c22 = g(1,1)*g(3,3) - g(1,3)*g(3,1)
+    c23 = g(1,2)*g(3,1) - g(1,1)*g(3,2)
+    c33 = g(1,1)*g(2,2) - g(1,2)*g(2,1)
+    det = g(1,1)*c11 + g(1,2)*c12 + g(1,3)*c13
+    if (det <= 1.0D-10) return
+    ginv(1,1) = c11 / det; ginv(1,2) = c12 / det; ginv(1,3) = c13 / det
+    ginv(2,1) = c12 / det; ginv(2,2) = c22 / det; ginv(2,3) = c23 / det
+    ginv(3,1) = c13 / det; ginv(3,2) = c23 / det; ginv(3,3) = c33 / det
+end if
+
+do p = 1, pbc_dim
+    if (ginv(p, p) <= 1.0D-12) return
+    cell_h(p) = 1.0D0 / sqrt(ginv(p, p))
+end do
+ok = .true.
+end subroutine
+
+
+!!---- Perceive 3D covalent connectivity with max-coordination pruning.
+!!     Supports 0D molecules, 1D/2D/3D PBC (exact Gram-matrix shift search, including
+!!     self-bonds and parallel periodic bonds), and cross-cell connectivity from input
+!!     .mol/.mol2 bond tables when cell vectors are unavailable.
+subroutine mmff94_perceive_conn_pbc(natm,eleidx,xyz_ang,skip_metal_bonds, &
+                                    pbc_dim,cellv_ang,ginv,cell_h, &
+                                    use_conn_in,conn_dim,conn_in,maxbond, &
+                                    nbond,b_i,b_j,b_shift,b_len,b_long,n_xcell_conn,ierr)
+implicit none
+integer,intent(in) :: natm,eleidx(natm),pbc_dim,conn_dim,maxbond
+real*8,intent(in) :: xyz_ang(3,natm),cellv_ang(3,3),ginv(3,3),cell_h(3)
+logical,intent(in) :: skip_metal_bonds,use_conn_in
+integer*2,intent(in) :: conn_in(conn_dim,conn_dim)
+integer,intent(out) :: nbond,b_i(maxbond),b_j(maxbond),b_shift(3,maxbond),n_xcell_conn,ierr
+real*8,intent(out) :: b_len(maxbond)
+logical,intent(out) :: b_long(maxbond)
+
+integer,external :: mmff94_max_coord
+logical,external :: mmff94_is_metal_ion
+
+integer :: i,j,k,u,v,p,q,worst_k,mc_u,mc_v,n_drop,cval
+integer :: s_rad(3),s0(3),s(3),ds1,ds2,ds3
+integer,allocatable :: deg(:)
+real*8 :: r1(natm),r2(natm),r3(natm),dr0(3),dvec(3),proj(3),f_p
+real*8 :: d2,d,rsum,rcut,ratio,worst_rat,d_est
+real*8,allocatable :: b_rat(:)
+logical,allocatable :: alive(:)
+logical :: any_over,already_bonded,canon_pos
+
+nbond = 0
+n_xcell_conn = 0
+ierr = 0
+do i = 1, natm
+    call mmff94_covrad(eleidx(i), r1(i), r2(i), r3(i))
+end do
+
+allocate(deg(natm), b_rat(maxbond), alive(maxbond))
+
+if (pbc_dim == 0) then
+    ! 0D isolated coordinates
+    do i = 1, natm - 1
+        if (skip_metal_bonds .and. mmff94_is_metal_ion(eleidx(i))) cycle
+        do j = i + 1, natm
+            if (skip_metal_bonds .and. mmff94_is_metal_ion(eleidx(j))) cycle
+            dr0(:) = xyz_ang(:, j) - xyz_ang(:, i)
+            d2 = dr0(1)*dr0(1) + dr0(2)*dr0(2) + dr0(3)*dr0(3)
+            if (d2 < 0.0625D0) then ! < 0.25 Angstrom overlap
+                ierr = 2
+                deallocate(deg, b_rat, alive)
+                return
+            end if
+            if (d2 > 16.0D0) cycle
+            d = sqrt(d2)
+            if (d < 0.40D0) cycle
+            rsum = r1(i) + r1(j)
+            if (eleidx(i) == 1 .and. eleidx(j) == 1) then
+                rcut = 0.90D0
+            else if (eleidx(i) == 1 .or. eleidx(j) == 1) then
+                rcut = min(1.25D0 * rsum, rsum + 0.32D0)
+            else
+                rcut = min(1.24D0 * rsum, rsum + 0.40D0)
+            end if
+            if (d <= rcut) then
+                if (nbond >= maxbond) then
+                    ierr = 3
+                    deallocate(deg, b_rat, alive)
+                    return
+                end if
+                nbond = nbond + 1
+                b_i(nbond) = i
+                b_j(nbond) = j
+                b_shift(:, nbond) = 0
+                b_len(nbond) = d
+                b_long(nbond) = .false.
+                b_rat(nbond) = d / rsum
+                alive(nbond) = .true.
+            end if
+        end do
+    end do
+
+    ! Supplement unambiguous cross-cell bonds from input .mol/.mol2 bond table when no cell info is present
+    if (use_conn_in .and. conn_dim >= natm) then
+        do i = 1, natm - 1
+            if (skip_metal_bonds .and. mmff94_is_metal_ion(eleidx(i))) cycle
+            do j = i + 1, natm
+                if (conn_in(i, j) <= 0_2) cycle
+                if (skip_metal_bonds .and. mmff94_is_metal_ion(eleidx(j))) cycle
+                already_bonded = .false.
+                do k = 1, nbond
+                    if (b_i(k) == i .and. b_j(k) == j) then
+                        already_bonded = .true.; exit
+                    end if
+                end do
+                if (already_bonded) cycle
+                dr0(:) = xyz_ang(:, j) - xyz_ang(:, i)
+                d = sqrt(dr0(1)*dr0(1) + dr0(2)*dr0(2) + dr0(3)*dr0(3))
+                rsum = r1(i) + r1(j)
+                if (eleidx(i) == 1 .and. eleidx(j) == 1) then
+                    rcut = 0.90D0
+                else if (eleidx(i) == 1 .or. eleidx(j) == 1) then
+                    rcut = min(1.25D0 * rsum, rsum + 0.32D0)
+                else
+                    rcut = min(1.24D0 * rsum, rsum + 0.40D0)
+                end if
+                if (d > rcut + 0.50D0) then
+                    if (nbond >= maxbond) then
+                        ierr = 3
+                        deallocate(deg, b_rat, alive)
+                        return
+                    end if
+                    cval = int(conn_in(i, j))
+                    if (cval == 2) then
+                        d_est = r2(i) + r2(j)
+                    else if (cval == 3) then
+                        d_est = r3(i) + r3(j)
+                    else if (cval == 4) then
+                        d_est = 0.5D0 * (r1(i) + r1(j) + r2(i) + r2(j))
+                    else
+                        d_est = rsum
+                    end if
+                    nbond = nbond + 1
+                    b_i(nbond) = i
+                    b_j(nbond) = j
+                    b_shift(:, nbond) = 0
+                    b_len(nbond) = d_est
+                    b_long(nbond) = .true.
+                    b_rat(nbond) = 0.90D0
+                    alive(nbond) = .true.
+                    n_xcell_conn = n_xcell_conn + 1
+                end if
+            end do
+        end do
+    end if
+else
+    ! 1D/2D/3D PBC exact lattice shift search (handles skewed cells & unwrapped coordinates)
+    s_rad = 0
+    do p = 1, pbc_dim
+        s_rad(p) = min(6, max(1, ceiling(4.2D0 / max(0.5D0, cell_h(p)))))
+    end do
+
+    do i = 1, natm
+        if (skip_metal_bonds .and. mmff94_is_metal_ion(eleidx(i))) cycle
+        do j = i, natm
+            if (skip_metal_bonds .and. mmff94_is_metal_ion(eleidx(j))) cycle
+            dr0(:) = xyz_ang(:, j) - xyz_ang(:, i)
+            s0 = 0
+            if (i /= j) then
+                do q = 1, pbc_dim
+                    proj(q) = dot_product(cellv_ang(:, q), dr0)
+                end do
+                do p = 1, pbc_dim
+                    f_p = 0.0D0
+                    do q = 1, pbc_dim
+                        f_p = f_p + ginv(p, q) * proj(q)
+                    end do
+                    s0(p) = -nint(f_p)
+                end do
+            end if
+
+            rsum = r1(i) + r1(j)
+            if (eleidx(i) == 1 .and. eleidx(j) == 1) then
+                rcut = 0.90D0
+            else if (eleidx(i) == 1 .or. eleidx(j) == 1) then
+                rcut = min(1.25D0 * rsum, rsum + 0.32D0)
+            else
+                rcut = min(1.24D0 * rsum, rsum + 0.40D0)
+            end if
+
+            do ds3 = -s_rad(3), s_rad(3)
+                s(3) = s0(3) + ds3
+                do ds2 = -s_rad(2), s_rad(2)
+                    s(2) = s0(2) + ds2
+                    do ds1 = -s_rad(1), s_rad(1)
+                        s(1) = s0(1) + ds1
+                        if (i == j) then
+                            ! Canonical half-space for self-image bonds (avoid (0,0,0) and -s duplicates)
+                            canon_pos = .false.
+                            if (s(1) > 0) then
+                                canon_pos = .true.
+                            else if (s(1) == 0 .and. s(2) > 0) then
+                                canon_pos = .true.
+                            else if (s(1) == 0 .and. s(2) == 0 .and. s(3) > 0) then
+                                canon_pos = .true.
+                            end if
+                            if (.not. canon_pos) cycle
+                        end if
+                        dvec(:) = dr0(:)
+                        do p = 1, pbc_dim
+                            if (s(p) /= 0) dvec(:) = dvec(:) + dble(s(p)) * cellv_ang(:, p)
+                        end do
+                        d2 = dvec(1)*dvec(1) + dvec(2)*dvec(2) + dvec(3)*dvec(3)
+                        if (d2 < 0.0625D0) then
+                            ierr = 2
+                            deallocate(deg, b_rat, alive)
+                            return
+                        end if
+                        if (d2 > 16.0D0) cycle
+                        d = sqrt(d2)
+                        if (d < 0.40D0) cycle
+                        if (d <= rcut) then
+                            if (nbond >= maxbond) then
+                                ierr = 3
+                                deallocate(deg, b_rat, alive)
+                                return
+                            end if
+                            nbond = nbond + 1
+                            b_i(nbond) = i
+                            b_j(nbond) = j
+                            b_shift(:, nbond) = s(:)
+                            b_len(nbond) = d
+                            b_long(nbond) = .false.
+                            b_rat(nbond) = d / rsum
+                            alive(nbond) = .true.
+                        end if
+                    end do
+                end do
+            end do
+        end do
+    end do
+end if
+
+deg = 0
+do k = 1, nbond
+    deg(b_i(k)) = deg(b_i(k)) + 1
+    deg(b_j(k)) = deg(b_j(k)) + 1
+end do
+
+do n_drop = 1, nbond
+    any_over = .false.
+    worst_k = 0
+    worst_rat = -1.0D0
+    do k = 1, nbond
+        if (.not. alive(k)) cycle
+        u = b_i(k); v = b_j(k)
+        if ((eleidx(u) == 1 .and. deg(u) > 1) .or. (eleidx(v) == 1 .and. deg(v) > 1)) then
+            any_over = .true.
+            if (b_rat(k) > worst_rat) then
+                worst_rat = b_rat(k); worst_k = k
+            end if
+        end if
+    end do
+    if (.not. any_over) then
+        do k = 1, nbond
+            if (.not. alive(k)) cycle
+            u = b_i(k); v = b_j(k)
+            mc_u = mmff94_max_coord(eleidx(u))
+            mc_v = mmff94_max_coord(eleidx(v))
+            if (deg(u) > mc_u .or. deg(v) > mc_v) then
+                any_over = .true.
+                ratio = b_rat(k)
+                if (deg(u) > mc_u .and. deg(v) > mc_v) ratio = ratio + 1.0D0
+                if (ratio > worst_rat) then
+                    worst_rat = ratio; worst_k = k
+                end if
+            end if
+        end do
+    end if
+    if (.not. any_over .or. worst_k == 0) exit
+    alive(worst_k) = .false.
+    deg(b_i(worst_k)) = deg(b_i(worst_k)) - 1
+    deg(b_j(worst_k)) = deg(b_j(worst_k)) - 1
+end do
+
+j = 0
+do k = 1, nbond
+    if (alive(k)) then
+        j = j + 1
+        b_i(j) = b_i(k)
+        b_j(j) = b_j(k)
+        b_shift(:, j) = b_shift(:, k)
+        b_len(j) = b_len(k)
+        b_long(j) = b_long(k)
+    end if
+end do
+nbond = j
+deallocate(deg, b_rat, alive)
+end subroutine
+
+
+!!---- Compute local 3D geometry descriptors for each atom (PBC & cross-cell aware)
+subroutine mmff94_local_geom(natm,xyz_ang,pbc_dim,cellv_ang,nbond,b_i,b_j,b_shift,b_long, &
+                             maxnb,nnb,nb_atm,nb_bnd,ang_deg,oop_dist)
+implicit none
+integer,intent(in) :: natm,pbc_dim,nbond,maxnb,nnb(natm),nb_atm(maxnb,natm),nb_bnd(maxnb,natm)
+integer,intent(in) :: b_i(max(1,nbond)),b_j(max(1,nbond)),b_shift(3,max(1,nbond))
+logical,intent(in) :: b_long(max(1,nbond))
+real*8,intent(in) :: xyz_ang(3,natm),cellv_ang(3,3)
+real*8,intent(out) :: ang_deg(natm),oop_dist(natm)
+
+integer :: i,k,e1,e2,e3,a1,a2,a3,n_short,sh_idx(3)
+real*8 :: v1(3),v2(3),v3(3),u1(3),u2(3),nrm(3),r1,r2,r3,cn,cs,s_ang,th
+real*8,parameter :: rad2deg = 57.29577951308232D0
+
+ang_deg = 0.0D0
+oop_dist = 0.0D0
+
+do i = 1, natm
+    if (nnb(i) == 2) then
+        e1 = nb_bnd(1, i); e2 = nb_bnd(2, i)
+        if (b_long(e1) .or. b_long(e2)) then
+            ang_deg(i) = 120.0D0
+            cycle
+        end if
+        a1 = nb_atm(1, i); a2 = nb_atm(2, i)
+        call mmff94_bond_vec(i, a1, e1, v1)
+        call mmff94_bond_vec(i, a2, e2, v2)
+        r1 = sqrt(sum(v1*v1)); r2 = sqrt(sum(v2*v2))
+        if (r1 > 1.0D-6 .and. r2 > 1.0D-6) then
+            cs = max(-1.0D0, min(1.0D0, dot_product(v1, v2) / (r1 * r2)))
+            ang_deg(i) = acos(cs) * rad2deg
+        end if
+    else if (nnb(i) == 3) then
+        n_short = 0
+        do k = 1, 3
+            if (.not. b_long(nb_bnd(k, i))) then
+                n_short = n_short + 1
+                sh_idx(n_short) = k
+            end if
+        end do
+        if (n_short == 3) then
+            e1 = nb_bnd(1, i); e2 = nb_bnd(2, i); e3 = nb_bnd(3, i)
+            a1 = nb_atm(1, i); a2 = nb_atm(2, i); a3 = nb_atm(3, i)
+            call mmff94_bond_vec(i, a1, e1, v1)
+            call mmff94_bond_vec(i, a2, e2, v2)
+            call mmff94_bond_vec(i, a3, e3, v3)
+            r1 = sqrt(sum(v1*v1)); r2 = sqrt(sum(v2*v2)); r3 = sqrt(sum(v3*v3))
+            s_ang = 0.0D0
+            if (r1 > 1.0D-6 .and. r2 > 1.0D-6) then
+                cs = max(-1.0D0, min(1.0D0, dot_product(v1, v2) / (r1 * r2)))
+                s_ang = s_ang + acos(cs) * rad2deg
+            end if
+            if (r2 > 1.0D-6 .and. r3 > 1.0D-6) then
+                cs = max(-1.0D0, min(1.0D0, dot_product(v2, v3) / (r2 * r3)))
+                s_ang = s_ang + acos(cs) * rad2deg
+            end if
+            if (r1 > 1.0D-6 .and. r3 > 1.0D-6) then
+                cs = max(-1.0D0, min(1.0D0, dot_product(v1, v3) / (r1 * r3)))
+                s_ang = s_ang + acos(cs) * rad2deg
+            end if
+            ang_deg(i) = s_ang
+            u1 = v2 - v1
+            u2 = v3 - v1
+            nrm(1) = u1(2)*u2(3) - u1(3)*u2(2)
+            nrm(2) = u1(3)*u2(1) - u1(1)*u2(3)
+            nrm(3) = u1(1)*u2(2) - u1(2)*u2(1)
+            cn = sqrt(sum(nrm*nrm))
+            if (cn > 1.0D-6) then
+                oop_dist(i) = abs(dot_product(-v1, nrm)) / cn
+            end if
+        else if (n_short == 2) then
+            e1 = nb_bnd(sh_idx(1), i); e2 = nb_bnd(sh_idx(2), i)
+            a1 = nb_atm(sh_idx(1), i); a2 = nb_atm(sh_idx(2), i)
+            call mmff94_bond_vec(i, a1, e1, v1)
+            call mmff94_bond_vec(i, a2, e2, v2)
+            r1 = sqrt(sum(v1*v1)); r2 = sqrt(sum(v2*v2))
+            if (r1 > 1.0D-6 .and. r2 > 1.0D-6) then
+                cs = max(-1.0D0, min(1.0D0, dot_product(v1, v2) / (r1 * r2)))
+                th = acos(cs) * rad2deg
+                if (th >= 114.0D0) then
+                    ang_deg(i) = 360.0D0
+                    oop_dist(i) = 0.0D0
+                else
+                    ang_deg(i) = 3.0D0 * th
+                    oop_dist(i) = 0.40D0
+                end if
+            else
+                ang_deg(i) = 355.0D0
+                oop_dist(i) = 0.05D0
+            end if
+        else
+            ang_deg(i) = 355.0D0
+            oop_dist(i) = 0.05D0
+        end if
+    end if
+end do
+contains
+    subroutine mmff94_bond_vec(u_in,v_in,e_in,vec_out)
+    integer,intent(in) :: u_in,v_in,e_in
+    real*8,intent(out) :: vec_out(3)
+    integer :: pp
+    vec_out(:) = xyz_ang(:, v_in) - xyz_ang(:, u_in)
+    if (pbc_dim > 0) then
+        if (b_i(e_in) == u_in) then
+            do pp = 1, pbc_dim
+                if (b_shift(pp, e_in) /= 0) vec_out(:) = vec_out(:) + dble(b_shift(pp, e_in)) * cellv_ang(:, pp)
+            end do
+        else
+            do pp = 1, pbc_dim
+                if (b_shift(pp, e_in) /= 0) vec_out(:) = vec_out(:) - dble(b_shift(pp, e_in)) * cellv_ang(:, pp)
+            end do
+        end if
+    end if
+    end subroutine
+end subroutine
+
+
+!!---- Enumerate allowed closed-shell atomic states (need = V - deg, q = fchg, cost)
+subroutine mmff94_atom_states(u,natm,eleidx,maxnb,nnb,nb_atm,nb_bnd,b_len, &
+                              ang_deg,oop_dist,in_ring56,maxst,nst,st_need,st_q,st_cost)
+implicit none
+integer,intent(in) :: u,natm,eleidx(natm),maxnb,nnb(natm),nb_atm(maxnb,natm),nb_bnd(maxnb,natm)
+real*8,intent(in) :: b_len(*),ang_deg(natm),oop_dist(natm)
+logical,intent(in) :: in_ring56(natm)
+integer,intent(in) :: maxst
+integer,intent(out) :: nst,st_need(maxst),st_q(maxst)
+real*8,intent(out) :: st_cost(maxst)
+
+integer :: z,d,k,k2,v,v2,nTermO,nTermOS,nN_nbr,nH_nbr,nUnsat,nTermO_on_S
+real*8 :: min_blen,d_no,c_np,c_om,c_nm
+logical :: adj_lin_n,adj_c1,adj_so2_2o,adj_so2_any,adj_p_cl,adj_s_34,adj_c_o2,adj_ring56_c
+
+z = eleidx(u)
+d = nnb(u)
+nst = 0
+
+nTermO = 0; nTermOS = 0; nN_nbr = 0; nH_nbr = 0; nTermO_on_S = 0
+min_blen = 9.9D0; d_no = 9.9D0
+adj_lin_n = .false.; adj_c1 = .false.; adj_so2_2o = .false.; adj_so2_any = .false.
+adj_p_cl = .false.; adj_s_34 = .false.; adj_c_o2 = .false.; adj_ring56_c = .false.
+
+do k = 1, d
+    v = nb_atm(k, u)
+    if (b_len(nb_bnd(k, u)) < min_blen) min_blen = b_len(nb_bnd(k, u))
+    if (eleidx(v) == 8 .and. nnb(v) == 1) then
+        nTermO = nTermO + 1
+        d_no = min(d_no, b_len(nb_bnd(k, u)))
+    end if
+    if ((eleidx(v) == 8 .or. eleidx(v) == 16) .and. nnb(v) == 1) nTermOS = nTermOS + 1
+    if (eleidx(v) == 7) nN_nbr = nN_nbr + 1
+    if (eleidx(v) == 1) nH_nbr = nH_nbr + 1
+    if (eleidx(v) == 7 .and. nnb(v) == 2 .and. ang_deg(v) > 150.0D0) adj_lin_n = .true.
+    if (eleidx(v) == 6 .and. nnb(v) == 1) adj_c1 = .true.
+    if (eleidx(v) == 15 .or. eleidx(v) == 17) adj_p_cl = .true.
+    if (eleidx(v) == 16 .and. nnb(v) >= 3) then
+        adj_s_34 = .true.
+        nUnsat = 0
+        do k2 = 1, nnb(v)
+            v2 = nb_atm(k2, v)
+            if (eleidx(v2) == 8 .and. nnb(v2) == 1) nUnsat = nUnsat + 1
+        end do
+        nTermO_on_S = max(nTermO_on_S, nUnsat)
+        if (nnb(v) == 4 .and. nUnsat >= 2) adj_so2_any = .true.
+        if (nnb(v) == 4 .and. nUnsat == 2) adj_so2_2o = .true.
+    end if
+    if (eleidx(v) == 6 .and. nnb(v) == 3) then
+        if (in_ring56(v)) adj_ring56_c = .true.
+        nUnsat = 0
+        do k2 = 1, nnb(v)
+            v2 = nb_atm(k2, v)
+            if ((eleidx(v2) == 8 .or. eleidx(v2) == 16) .and. nnb(v2) == 1) nUnsat = nUnsat + 1
+        end do
+        if (nUnsat >= 2) adj_c_o2 = .true.
+    end if
+end do
+
+select case (z)
+case (1) ! H
+    if (d == 1) then
+        nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+    else
+        nst = 2
+        st_need(1) = 0; st_q(1) = 1;  st_cost(1) = 0.0D0
+        st_need(2) = 0; st_q(2) = -1; st_cost(2) = 2.0D0
+    end if
+
+case (6) ! C
+    if (d == 4) then
+        nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+    else if (d == 3) then
+        nst = 1; st_need(1) = 1; st_q(1) = 0; st_cost(1) = 0.0D0
+        nst = nst + 1; st_need(nst) = 0; st_q(nst) = -1
+        if (oop_dist(u) > 0.25D0) then
+            st_cost(nst) = 4.2D0
+        else
+            st_cost(nst) = 6.5D0
+        end if
+        nst = nst + 1; st_need(nst) = 0; st_q(nst) = 1; st_cost(nst) = 9.0D0
+    else if (d == 2) then
+        nst = 2
+        st_need(1) = 2; st_q(1) = 0;  st_cost(1) = 0.0D0
+        st_need(2) = 1; st_q(2) = -1; st_cost(2) = 9.0D0
+    else if (d == 1) then
+        nst = 1; st_need(1) = 2; st_q(1) = -1; st_cost(1) = 0.5D0
+    else
+        nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 15.0D0
+    end if
+
+case (7) ! N
+    if (d == 4) then
+        nst = 1; st_need(1) = 0; st_q(1) = 1; st_cost(1) = 0.0D0
+    else if (d == 3) then
+        if (nTermO >= 2) then
+            ! Nitro or nitrate: MUST be N+ with 1 double bond (V=4, q=+1)
+            nst = 1; st_need(1) = 1; st_q(1) = 1; st_cost(1) = 0.0D0
+        else if (nTermO == 1 .and. (in_ring56(u) .or. (nH_nbr == 0 .and. d_no < 1.36D0 .and. ang_deg(u) > 348.0D0))) then
+            ! sp2 N-oxide (pyridine/azole N-oxide, nitrone): N+ with 1 double bond
+            nst = 2
+            st_need(1) = 1; st_q(1) = 1; st_cost(1) = 0.0D0
+            st_need(2) = 0; st_q(2) = 0; st_cost(2) = 3.5D0
+        else if (nTermO == 1) then
+            ! Hydroxamate / N-hydroxyamide anion (-NH-O-): neutral N is primary!
+            nst = 2
+            st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+            st_need(2) = 1; st_q(2) = 1; st_cost(2) = 2.0D0
+        else
+            ! Neutral trivalent N vs planar cationic sp2 N+
+            if (ang_deg(u) > 350.0D0 .and. oop_dist(u) < 0.20D0) then
+                if (in_ring56(u)) then
+                    c_np = 1.2D0
+                else if (adj_ring56_c) then
+                    c_np = 2.4D0
+                else
+                    c_np = 1.8D0
+                end if
+            else if (ang_deg(u) > 340.0D0) then
+                c_np = 4.0D0
+            else
+                c_np = 11.0D0
+            end if
+            nst = 2
+            st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+            st_need(2) = 1; st_q(2) = 1; st_cost(2) = c_np
+        end if
+    else if (d == 2) then
+        if (ang_deg(u) > 152.0D0) then
+            nst = 3
+            st_need(1) = 2; st_q(1) = 1;  st_cost(1) = 0.0D0
+            st_need(2) = 1; st_q(2) = 0;  st_cost(2) = 2.0D0
+            st_need(3) = 0; st_q(3) = -1; st_cost(3) = 6.0D0
+        else
+            if (adj_so2_any) then
+                ! Sulfonamide/sulfonylimine N(d=2): neutral =N- is primary (0.0);
+                ! deprotonated [N-] is 1.0 (strongly favored over SO2 O- at 2.2)
+                nst = 2
+                st_need(1) = 1; st_q(1) = 0;  st_cost(1) = 0.0D0
+                st_need(2) = 0; st_q(2) = -1; st_cost(2) = 1.0D0
+            else
+                if (in_ring56(u)) then
+                    c_nm = 1.8D0
+                else
+                    c_nm = 3.0D0
+                end if
+                nst = 3
+                st_need(1) = 1; st_q(1) = 0;  st_cost(1) = 0.0D0
+                st_need(2) = 0; st_q(2) = -1; st_cost(2) = c_nm
+                st_need(3) = 2; st_q(3) = 1;  st_cost(3) = 7.0D0
+            end if
+        end if
+    else if (d == 1) then
+        if (adj_lin_n) then
+            if (min_blen < 1.125D0) then
+                ! Short N#N triple bond (diazonium R-N+#N)
+                nst = 2
+                st_need(1) = 2; st_q(1) = 0;  st_cost(1) = 0.0D0
+                st_need(2) = 1; st_q(2) = -1; st_cost(2) = 1.2D0
+            else
+                ! Azide/diazo terminal N (=N+=N-)
+                nst = 2
+                st_need(1) = 1; st_q(1) = -1; st_cost(1) = 0.0D0
+                st_need(2) = 2; st_q(2) = 0;  st_cost(2) = 0.6D0
+            end if
+        else
+            nst = 2
+            st_need(1) = 2; st_q(1) = 0;  st_cost(1) = 0.0D0
+            st_need(2) = 1; st_q(2) = -1; st_cost(2) = 4.0D0
+        end if
+    else
+        nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 15.0D0
+    end if
+
+case (8) ! O
+    if (d == 3) then
+        nst = 1; st_need(1) = 0; st_q(1) = 1; st_cost(1) = 0.0D0
+    else if (d == 2) then
+        nst = 2
+        st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+        ! Lower cost for O=+ when C-O is very short (~1.29A, O-protonated amide)
+        if (min_blen < 1.31D0) then
+            st_need(2) = 1; st_q(2) = 1; st_cost(2) = 2.2D0
+        else
+            st_need(2) = 1; st_q(2) = 1; st_cost(2) = 5.5D0
+        end if
+    else if (d == 1) then
+        if (nH_nbr == 1) then
+            nst = 1; st_need(1) = 0; st_q(1) = -1; st_cost(1) = 0.0D0
+        else if (adj_c1) then
+            nst = 2
+            st_need(1) = 2; st_q(1) = 1;  st_cost(1) = 0.5D0
+            st_need(2) = 1; st_q(2) = 0;  st_cost(2) = 3.0D0
+        else
+            if (adj_so2_2o) then
+                ! Sulfone / sulfonamide SO2 oxygens strongly prefer S=O over S-O-
+                c_om = 2.4D0
+            else if (adj_c_o2 .or. adj_p_cl .or. adj_s_34 .or. nN_nbr == 1) then
+                c_om = 0.2D0
+            else if (min_blen > 1.31D0) then
+                c_om = 0.8D0
+            else
+                c_om = 2.6D0
+            end if
+            nst = 2
+            st_need(1) = 1; st_q(1) = 0;  st_cost(1) = 0.0D0
+            st_need(2) = 0; st_q(2) = -1; st_cost(2) = c_om
+        end if
+    else
+        nst = 1; st_need(1) = 0; st_q(1) = -2; st_cost(1) = 5.0D0
+    end if
+
+case (9) ! F
+    if (d == 1) then
+        nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+    else
+        nst = 1; st_need(1) = 0; st_q(1) = -1; st_cost(1) = 0.0D0
+    end if
+
+case (14) ! Si
+    nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+
+case (15) ! P
+    if (d == 4) then
+        if (nTermOS >= 1) then
+            nst = 2
+            st_need(1) = 1; st_q(1) = 0; st_cost(1) = 0.0D0
+            st_need(2) = 0; st_q(2) = 1; st_cost(2) = 3.0D0
+        else
+            nst = 2
+            st_need(1) = 0; st_q(1) = 1; st_cost(1) = 0.0D0
+            st_need(2) = 1; st_q(2) = 0; st_cost(2) = 0.5D0
+        end if
+    else if (d == 3) then
+        nst = 2
+        st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+        st_need(2) = 1; st_q(2) = 1; st_cost(2) = 6.0D0
+    else if (d == 2) then
+        nst = 1; st_need(1) = 1; st_q(1) = 0; st_cost(1) = 0.0D0
+    else
+        nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 10.0D0
+    end if
+
+case (16) ! S
+    if (d == 4) then
+        if (nTermOS >= 1 .or. nN_nbr >= 1) then
+            nst = 3
+            st_need(1) = 2; st_q(1) = 0; st_cost(1) = 0.0D0
+            st_need(2) = 1; st_q(2) = 1; st_cost(2) = 4.0D0
+            st_need(3) = 0; st_q(3) = 2; st_cost(3) = 8.0D0
+        else
+            nst = 2
+            st_need(1) = 2; st_q(1) = 0; st_cost(1) = 1.0D0
+            st_need(2) = 0; st_q(2) = 2; st_cost(2) = 4.0D0
+        end if
+    else if (d == 3) then
+        if (nTermOS == 2) then
+            nst = 2
+            st_need(1) = 1; st_q(1) = 0; st_cost(1) = 0.0D0
+            st_need(2) = 3; st_q(2) = 0; st_cost(2) = 0.4D0
+        else if (nTermOS == 1 .or. nN_nbr >= 1) then
+            nst = 2
+            st_need(1) = 1; st_q(1) = 0; st_cost(1) = 0.0D0
+            st_need(2) = 0; st_q(2) = 1; st_cost(2) = 3.5D0
+        else
+            nst = 2
+            st_need(1) = 0; st_q(1) = 1; st_cost(1) = 0.0D0
+            st_need(2) = 1; st_q(2) = 0; st_cost(2) = 2.0D0
+        end if
+    else if (d == 2) then
+        if (nTermO == 1) then
+            nst = 2
+            st_need(1) = 2; st_q(1) = 0; st_cost(1) = 0.2D0
+            st_need(2) = 0; st_q(2) = 0; st_cost(2) = 0.0D0
+        else
+            nst = 2
+            st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+            st_need(2) = 1; st_q(2) = 1; st_cost(2) = 5.5D0
+        end if
+    else if (d == 1) then
+        nst = 2
+        st_need(1) = 1; st_q(1) = 0;  st_cost(1) = 0.0D0
+        if (adj_c_o2 .or. adj_p_cl .or. adj_s_34) then
+            st_need(2) = 0; st_q(2) = -1; st_cost(2) = 0.3D0
+        else if (min_blen > 1.74D0) then
+            st_need(2) = 0; st_q(2) = -1; st_cost(2) = 0.8D0
+        else
+            st_need(2) = 0; st_q(2) = -1; st_cost(2) = 2.2D0
+        end if
+    else
+        nst = 1; st_need(1) = 0; st_q(1) = -2; st_cost(1) = 5.0D0
+    end if
+
+case (17) ! Cl
+    if (d == 4 .and. nTermO == 4) then
+        nst = 1; st_need(1) = 3; st_q(1) = 0; st_cost(1) = 0.0D0
+    else if (d == 3 .and. nTermO == 3) then
+        nst = 1; st_need(1) = 2; st_q(1) = 0; st_cost(1) = 0.0D0
+    else if (d == 1) then
+        nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+    else if (d == 0) then
+        nst = 1; st_need(1) = 0; st_q(1) = -1; st_cost(1) = 0.0D0
+    else
+        nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 10.0D0
+    end if
+
+case (35, 53) ! Br, I
+    if (d == 1) then
+        nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+    else if (d == 0) then
+        nst = 1; st_need(1) = 0; st_q(1) = -1; st_cost(1) = 0.0D0
+    else
+        nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 10.0D0
+    end if
+
+case (3, 11, 19) ! Li+, Na+, K+
+    nst = 1; st_need(1) = 0; st_q(1) = 1; st_cost(1) = 0.0D0
+case (12, 20, 30) ! Mg2+, Ca2+, Zn2+
+    nst = 1; st_need(1) = 0; st_q(1) = 2; st_cost(1) = 0.0D0
+case (29) ! Cu+ / Cu2+
+    nst = 2
+    st_need(1) = 0; st_q(1) = 1; st_cost(1) = 0.0D0
+    st_need(2) = 0; st_q(2) = 2; st_cost(2) = 0.1D0
+case (26) ! Fe2+ / Fe3+
+    nst = 2
+    st_need(1) = 0; st_q(1) = 2; st_cost(1) = 0.0D0
+    st_need(2) = 0; st_q(2) = 3; st_cost(2) = 0.1D0
+
+case default
+    nst = 1; st_need(1) = 0; st_q(1) = 0; st_cost(1) = 0.0D0
+end select
+end subroutine
+
+
+!!---- Count how many 5- or 6-membered rings inside an island are Huckel 6-pi
+!!     aromatic under a candidate (cur_q, sol_bo) assignment. Used to award
+!!     aromaticity stabilization when choosing among competing resonance forms.
+integer function mmff94_count_island_arom(nv,ne,loc_z,loc_deg_tot,loc_eu,loc_ev, &
+                 v_deg,v_adj_e,v_adj_u,cur_q,sol_bo,nr_loc,rlen_loc,ratms_loc)
+implicit none
+integer,intent(in) :: nv,ne,loc_z(nv),loc_deg_tot(nv),loc_eu(ne),loc_ev(ne)
+integer,intent(in) :: v_deg(nv),v_adj_e(12,nv),v_adj_u(12,nv)
+integer,intent(in) :: cur_q(nv),sol_bo(ne),nr_loc,rlen_loc(*),ratms_loc(6,*)
+
+integer :: ir,j,k,u,v,nxt,e,rlen,pi_e,tbo(nv),val_e,lp,norbs,npass
+logical :: has_mult(nv),is_sp2(nv),r_arom(max(1,nr_loc)),a_arom(nv)
+logical :: has_nos,exo_dbl,can_ar,in_r,is_conj
+
+mmff94_count_island_arom = 0
+if (nr_loc <= 0) return
+
+tbo = loc_deg_tot
+has_mult = .false.
+do e = 1, ne
+    if (sol_bo(e) > 1) then
+        tbo(loc_eu(e)) = tbo(loc_eu(e)) + (sol_bo(e) - 1)
+        tbo(loc_ev(e)) = tbo(loc_ev(e)) + (sol_bo(e) - 1)
+        has_mult(loc_eu(e)) = .true.
+        has_mult(loc_ev(e)) = .true.
+    end if
+end do
+
+is_sp2 = .false.
+do u = 1, nv
+    if (loc_z(u) == 6) then
+        val_e = 4
+    else if (loc_z(u) == 7) then
+        val_e = 5
+    else
+        is_sp2(u) = .true.; cycle
+    end if
+    lp = max(0, (val_e - cur_q(u) - tbo(u)) / 2)
+    norbs = loc_deg_tot(u) + lp
+    if (norbs == 3) then
+        is_sp2(u) = .true.
+    else if (norbs == 4 .and. loc_deg_tot(u) <= 3) then
+        is_conj = .false.
+        do k = 1, v_deg(u)
+            if (has_mult(v_adj_u(k, u))) then
+                is_conj = .true.; exit
+            end if
+        end do
+        is_sp2(u) = is_conj
+    end if
+end do
+
+r_arom = .false.; a_arom = .false.
+do npass = 1, 3
+    do ir = 1, nr_loc
+        if (r_arom(ir)) cycle
+        rlen = rlen_loc(ir)
+        can_ar = .true.; has_nos = .false.; exo_dbl = .false.; pi_e = 0
+        do j = 1, rlen
+            u = ratms_loc(j, ir)
+            if ((loc_z(u) == 6 .or. loc_z(u) == 7) .and. (.not. is_sp2(u))) then
+                can_ar = .false.; exit
+            end if
+            if (loc_z(u) == 7 .or. loc_z(u) == 8 .or. &
+                (loc_z(u) == 16 .and. loc_deg_tot(u) == 2)) has_nos = .true.
+            if (j == rlen) then
+                nxt = ratms_loc(1, ir)
+            else
+                nxt = ratms_loc(j + 1, ir)
+            end if
+            e = 0
+            do k = 1, v_deg(u)
+                if (v_adj_u(k, u) == nxt) then
+                    e = v_adj_e(k, u); exit
+                end if
+            end do
+            is_conj = .false.
+            if (e > 0) is_conj = (sol_bo(e) == 2)
+            if (is_conj) then
+                pi_e = pi_e + 2
+            else if (loc_z(u) == 6 .or. (loc_z(u) == 7 .and. tbo(u) == 4)) then
+                do k = 1, v_deg(u)
+                    v = v_adj_u(k, u); e = v_adj_e(k, u)
+                    if (sol_bo(e) /= 2) cycle
+                    in_r = .false.
+                    do nxt = 1, rlen
+                        if (ratms_loc(nxt, ir) == v) then
+                            in_r = .true.; exit
+                        end if
+                    end do
+                    if (in_r) cycle
+                    if (a_arom(v)) then
+                        pi_e = pi_e + 1
+                    else
+                        exo_dbl = .true.
+                    end if
+                end do
+            end if
+        end do
+        if (.not. can_ar) cycle
+        if (has_nos .and. (.not. exo_dbl) .and. mod(rlen, 2) == 1) pi_e = pi_e + 2
+        if (pi_e == 6) then
+            r_arom(ir) = .true.
+            do j = 1, rlen
+                a_arom(ratms_loc(j, ir)) = .true.
+            end do
+        end if
+    end do
+end do
+
+do ir = 1, nr_loc
+    if (r_arom(ir)) mmff94_count_island_arom = mmff94_count_island_arom + 1
+end do
+end function
+
+
+!!---- Solve a single unsaturated island for every reachable net island charge Q
+subroutine mmff94_solve_island(nv,ne,loc_z,loc_deg_tot,loc_eu,loc_ev,e_cost,loc_maxadd, &
+           nr_loc,rlen_loc,ratms_loc,maxst,nst,st_need,st_q,st_cost, &
+           qmin,qmax,has_sol,best_cost,best_fchg,best_bo,ambig_q)
+implicit none
+integer,intent(in) :: nv,ne,loc_z(nv),loc_deg_tot(nv),loc_eu(ne),loc_ev(ne)
+integer,intent(in) :: loc_maxadd(ne),nr_loc,rlen_loc(*),ratms_loc(6,*)
+integer,intent(in) :: maxst,nst(nv),st_need(maxst,nv),st_q(maxst,nv)
+real*8,intent(in) :: e_cost(3,ne),st_cost(maxst,nv)
+integer,intent(in) :: qmin,qmax
+logical,intent(out) :: has_sol(qmin:qmax),ambig_q(qmin:qmax)
+real*8,intent(out) :: best_cost(qmin:qmax)
+integer,intent(out) :: best_fchg(nv,qmin:qmax),best_bo(ne,qmin:qmax)
+
+integer :: v_deg(nv),v_adj_e(12,nv),v_adj_u(12,nv)
+integer :: i,e,u,v,min_q_rem(nv+1),max_q_rem(nv+1)
+integer :: cur_need(nv),cur_q(nv),nstates_tried,max_states_lim
+real*8 :: arom_max_bonus
+
+has_sol = .false.
+ambig_q = .false.
+best_cost = 1.0D30
+best_fchg = 0
+best_bo = 1
+
+v_deg = 0
+do e = 1, ne
+    u = loc_eu(e); v = loc_ev(e)
+    if (v_deg(u) < 12) then
+        v_deg(u) = v_deg(u) + 1; v_adj_e(v_deg(u), u) = e; v_adj_u(v_deg(u), u) = v
+    end if
+    if (v_deg(v) < 12) then
+        v_deg(v) = v_deg(v) + 1; v_adj_e(v_deg(v), v) = e; v_adj_u(v_deg(v), v) = u
+    end if
+end do
+
+if (nv > 22) then
+    call mmff94_solve_large_island(nv,ne,loc_z,loc_eu,loc_ev,e_cost,loc_maxadd, &
+         nr_loc,rlen_loc,ratms_loc,maxst,nst,st_need,st_q,st_cost,qmin,qmax, &
+         has_sol,best_cost,best_fchg,best_bo)
+    return
+end if
+
+min_q_rem(nv+1) = 0; max_q_rem(nv+1) = 0
+do i = nv, 1, -1
+    min_q_rem(i) = min_q_rem(i+1) + minval(st_q(1:nst(i), i))
+    max_q_rem(i) = max_q_rem(i+1) + maxval(st_q(1:nst(i), i))
+end do
+
+arom_max_bonus = 1.4D0 * dble(nr_loc)
+max_states_lim = 150000
+nstates_tried = 0
+call mmff94_dfs_states(1, nv, ne, loc_z, loc_deg_tot, loc_eu, loc_ev, &
+     v_deg, v_adj_e, v_adj_u, loc_maxadd, e_cost, nr_loc, rlen_loc, ratms_loc, &
+     arom_max_bonus, maxst, nst, st_need, st_q, st_cost, min_q_rem, max_q_rem, &
+     qmin, qmax, 0, 0, 0, 0.0D0, cur_need, cur_q, has_sol, best_cost, best_fchg, &
+     best_bo, ambig_q, nstates_tried, max_states_lim)
+end subroutine
+
+
+!!---- Recursive DFS over atom states with fast cost + rare-ion pruning and
+!!     Huckel aromaticity stabilization bonus.
+recursive subroutine mmff94_dfs_states(idx,nv,ne,loc_z,loc_deg_tot,loc_eu,loc_ev, &
+           v_deg,v_adj_e,v_adj_u,max_add,e_cost,nr_loc,rlen_loc,ratms_loc,arom_max_bonus, &
+           maxst,nst,st_need,st_q,st_cost,min_q_rem,max_q_rem, &
+           qmin,qmax,q_acc,need_acc,n_rare,scost_acc,cur_need,cur_q, &
+           has_sol,best_cost,best_fchg,best_bo,ambig_q,nstates_tried,max_states_lim)
+implicit none
+integer,intent(in) :: idx,nv,ne,loc_z(nv),loc_deg_tot(nv),loc_eu(ne),loc_ev(ne)
+integer,intent(in) :: v_deg(nv),v_adj_e(12,nv),v_adj_u(12,nv),max_add(ne)
+integer,intent(in) :: nr_loc,rlen_loc(*),ratms_loc(6,*)
+integer,intent(in) :: maxst,nst(nv),st_need(maxst,nv),st_q(maxst,nv)
+integer,intent(in) :: min_q_rem(nv+1),max_q_rem(nv+1),qmin,qmax
+integer,intent(in) :: q_acc,need_acc,n_rare,max_states_lim
+real*8,intent(in) :: e_cost(3,ne),st_cost(maxst,nv),arom_max_bonus,scost_acc
+integer,intent(inout) :: cur_need(nv),cur_q(nv),nstates_tried
+logical,intent(inout) :: has_sol(qmin:qmax),ambig_q(qmin:qmax)
+real*8,intent(inout) :: best_cost(qmin:qmax)
+integer,intent(inout) :: best_fchg(nv,qmin:qmax),best_bo(ne,qmin:qmax)
+
+integer,external :: mmff94_count_island_arom
+integer :: s,k,cap,e,sol_bo(ne),nd,q_new,nr_new,nar
+real*8 :: sc_new,bo_cost,tot_c,best_lim,q_lim
+logical :: found_bo,diff_fc
+
+if (nstates_tried >= max_states_lim) return
+
+if (idx > nv) then
+    if (q_acc < qmin .or. q_acc > qmax) return
+    if (mod(need_acc, 2) /= 0) return
+    do k = 1, nv
+        cap = 0
+        do s = 1, v_deg(k)
+            e = v_adj_e(s, k)
+            cap = cap + min(max_add(e), cur_need(v_adj_u(s, k)))
+        end do
+        if (cur_need(k) > cap) return
+    end do
+    if (has_sol(q_acc)) then
+        best_lim = best_cost(q_acc) + arom_max_bonus + 1.2D0
+        if (scost_acc > best_lim) return
+    else
+        best_lim = 1.0D29
+    end if
+    nstates_tried = nstates_tried + 1
+    call mmff94_match_bo(nv,ne,loc_eu,loc_ev,v_deg,v_adj_e,v_adj_u,max_add, &
+         e_cost,cur_need,best_lim - scost_acc,found_bo,bo_cost,sol_bo)
+    if (found_bo) then
+        nar = mmff94_count_island_arom(nv,ne,loc_z,loc_deg_tot,loc_eu,loc_ev, &
+              v_deg,v_adj_e,v_adj_u,cur_q,sol_bo,nr_loc,rlen_loc,ratms_loc)
+        tot_c = scost_acc + bo_cost - 1.4D0 * dble(nar)
+        if (.not. has_sol(q_acc)) then
+            has_sol(q_acc) = .true.
+            best_cost(q_acc) = tot_c
+            best_fchg(:, q_acc) = cur_q(:)
+            best_bo(:, q_acc) = sol_bo(:)
+        else
+            diff_fc = any(cur_q(:) /= best_fchg(:, q_acc))
+            if (tot_c < best_cost(q_acc) - 1.0D-6) then
+                if (diff_fc .and. (best_cost(q_acc) - tot_c) < 0.8D0) then
+                    if (.not. mmff94_equiv_fchg(nv,loc_z,cur_q,best_fchg(:,q_acc))) then
+                        ambig_q(q_acc) = .true.
+                    end if
+                else if (diff_fc .and. (best_cost(q_acc) - tot_c) >= 0.8D0) then
+                    ambig_q(q_acc) = .false.
+                end if
+                best_cost(q_acc) = tot_c
+                best_fchg(:, q_acc) = cur_q(:)
+                best_bo(:, q_acc) = sol_bo(:)
+            else if (diff_fc .and. (tot_c - best_cost(q_acc)) < 0.8D0) then
+                if (.not. mmff94_equiv_fchg(nv,loc_z,cur_q,best_fchg(:,q_acc))) then
+                    ambig_q(q_acc) = .true.
+                end if
+            end if
+        end if
+    end if
+    return
+end if
+
+! Prune by reachable charge range
+if (q_acc + min_q_rem(idx) > qmax .or. q_acc + max_q_rem(idx) < qmin) return
+! Prune excessive state cost early (prevents combinatorial blowup on large conjugated systems)
+if (scost_acc > 18.0D0) return
+if (qmin == qmax .and. has_sol(qmin)) then
+    if (scost_acc > best_cost(qmin) + arom_max_bonus + 1.2D0) return
+end if
+
+cap = 0
+do s = 1, v_deg(idx)
+    cap = cap + max_add(v_adj_e(s, idx))
+end do
+
+do s = 1, nst(idx)
+    nd = st_need(s, idx)
+    if (nd > cap) cycle
+    q_new = q_acc + st_q(s, idx)
+    if (q_new + min_q_rem(idx+1) > qmax .or. q_new + max_q_rem(idx+1) < qmin) cycle
+    nr_new = n_rare
+    if (st_cost(s, idx) >= 4.0D0) nr_new = nr_new + 1
+    if (nr_new > 2) cycle
+    sc_new = scost_acc + st_cost(s, idx)
+    if (sc_new > 18.0D0) cycle
+    cur_need(idx) = nd
+    cur_q(idx) = st_q(s, idx)
+    call mmff94_dfs_states(idx+1,nv,ne,loc_z,loc_deg_tot,loc_eu,loc_ev, &
+         v_deg,v_adj_e,v_adj_u,max_add,e_cost,nr_loc,rlen_loc,ratms_loc,arom_max_bonus, &
+         maxst,nst,st_need,st_q,st_cost,min_q_rem,max_q_rem, &
+         qmin,qmax,q_new,need_acc+nd,nr_new,sc_new,cur_need,cur_q, &
+         has_sol,best_cost,best_fchg,best_bo,ambig_q,nstates_tried,max_states_lim)
+end do
+contains
+    logical function mmff94_equiv_fchg(n,z,q1,q2)
+    integer,intent(in) :: n,z(n),q1(n),q2(n)
+    integer :: ii,el_diff
+    mmff94_equiv_fchg = .true.
+    el_diff = 0
+    do ii = 1, n
+        if (q1(ii) /= q2(ii)) then
+            if (el_diff == 0) then
+                el_diff = z(ii)
+            else if (z(ii) /= el_diff) then
+                mmff94_equiv_fchg = .false.
+                return
+            end if
+        end if
+    end do
+    end function
+end subroutine
+
+
+!!---- Exact branch-and-bound bond-order matcher for fixed cur_need(1:nv)
+subroutine mmff94_match_bo(nv,ne,loc_eu,loc_ev,v_deg,v_adj_e,v_adj_u,max_add, &
+                           e_cost,cur_need,cost_lim,found,best_c,best_bo)
+implicit none
+integer,intent(in) :: nv,ne,loc_eu(ne),loc_ev(ne)
+integer,intent(in) :: v_deg(nv),v_adj_e(12,nv),v_adj_u(12,nv),max_add(ne)
+real*8,intent(in) :: e_cost(3,ne),cost_lim
+integer,intent(in) :: cur_need(nv)
+logical,intent(out) :: found
+real*8,intent(out) :: best_c
+integer,intent(out) :: best_bo(ne)
+
+integer :: rem_need(nv),e_state(ne),nodes
+real*8 :: min_e_cost(ne),rem_lb
+
+found = .false.
+best_c = cost_lim
+best_bo = 1
+
+if (ne == 0) then
+    if (all(cur_need == 0)) then
+        found = .true.
+        best_c = 0.0D0
+    end if
+    return
+end if
+
+rem_need = cur_need
+e_state = -1
+rem_lb = 0.0D0
+do nodes = 1, ne
+    if (max_add(nodes) >= 2) then
+        min_e_cost(nodes) = min(e_cost(1,nodes), e_cost(2,nodes), e_cost(3,nodes))
+    else if (max_add(nodes) == 1) then
+        min_e_cost(nodes) = min(e_cost(1,nodes), e_cost(2,nodes))
+    else
+        min_e_cost(nodes) = e_cost(1,nodes)
+    end if
+    rem_lb = rem_lb + min_e_cost(nodes)
+end do
+nodes = 0
+call mmff94_bo_bt(nv,ne,loc_eu,loc_ev,v_deg,v_adj_e,v_adj_u,max_add, &
+     e_cost,min_e_cost,rem_need,e_state,0.0D0,rem_lb,found,best_c,best_bo,nodes)
+end subroutine
+
+
+recursive subroutine mmff94_bo_bt(nv,ne,loc_eu,loc_ev,v_deg,v_adj_e,v_adj_u,max_add, &
+           e_cost,min_e_cost,rem_need_in,e_state_in,cur_c,cur_lb,found,best_c,best_bo,nodes)
+implicit none
+integer,intent(in) :: nv,ne,loc_eu(ne),loc_ev(ne)
+integer,intent(in) :: v_deg(nv),v_adj_e(12,nv),v_adj_u(12,nv),max_add(ne)
+real*8,intent(in) :: e_cost(3,ne),min_e_cost(ne),cur_c,cur_lb
+integer,intent(in) :: rem_need_in(nv),e_state_in(ne)
+logical,intent(inout) :: found
+real*8,intent(inout) :: best_c
+integer,intent(inout) :: best_bo(ne),nodes
+
+integer :: rem_need(nv),e_state(ne)
+integer :: u,v,k,e,nfree,cap,last_e,add_val,best_u,best_slack,pick_e,max_try,try_a
+integer :: try_ord(3),ntry
+real*8 :: c_now,lb_now,c_try
+logical :: changed
+
+if (cur_c + cur_lb >= best_c - 1.0D-9) return
+nodes = nodes + 1
+if (nodes > 30000) return
+
+rem_need = rem_need_in
+e_state = e_state_in
+c_now = cur_c
+lb_now = cur_lb
+
+changed = .true.
+do while (changed)
+    changed = .false.
+    do u = 1, nv
+        if (rem_need(u) < 0) return
+        nfree = 0; cap = 0; last_e = 0
+        do k = 1, v_deg(u)
+            e = v_adj_e(k, u)
+            if (e_state(e) == -1) then
+                v = v_adj_u(k, u)
+                if (rem_need(u) == 0 .or. rem_need(v) == 0 .or. max_add(e) == 0) then
+                    e_state(e) = 0
+                    c_now = c_now + e_cost(1, e)
+                    lb_now = lb_now - min_e_cost(e)
+                    if (c_now + lb_now >= best_c - 1.0D-9) return
+                    changed = .true.
+                else
+                    nfree = nfree + 1
+                    last_e = e
+                    cap = cap + min(max_add(e), rem_need(v))
+                end if
+            end if
+        end do
+        if (rem_need(u) > cap) return
+        if (rem_need(u) > 0 .and. nfree == 1) then
+            add_val = rem_need(u)
+            if (add_val > max_add(last_e)) return
+            v = loc_eu(last_e) + loc_ev(last_e) - u
+            if (add_val > rem_need(v)) return
+            e_state(last_e) = add_val
+            rem_need(u) = 0
+            rem_need(v) = rem_need(v) - add_val
+            c_now = c_now + e_cost(add_val + 1, last_e)
+            lb_now = lb_now - min_e_cost(last_e)
+            if (c_now + lb_now >= best_c - 1.0D-9) return
+            changed = .true.
+        else if (rem_need(u) > 0 .and. rem_need(u) == cap) then
+            do k = 1, v_deg(u)
+                e = v_adj_e(k, u)
+                if (e_state(e) == -1) then
+                    v = v_adj_u(k, u)
+                    add_val = min(max_add(e), rem_need(v))
+                    if (add_val > rem_need(u)) return
+                    e_state(e) = add_val
+                    rem_need(u) = rem_need(u) - add_val
+                    rem_need(v) = rem_need(v) - add_val
+                    c_now = c_now + e_cost(add_val + 1, e)
+                    lb_now = lb_now - min_e_cost(e)
+                    if (c_now + lb_now >= best_c - 1.0D-9) return
+                    changed = .true.
+                end if
+            end do
+        end if
+    end do
+end do
+
+best_u = 0; best_slack = 999999; pick_e = 0
+do u = 1, nv
+    if (rem_need(u) == 0) cycle
+    cap = 0; last_e = 0
+    do k = 1, v_deg(u)
+        e = v_adj_e(k, u)
+        if (e_state(e) == -1) then
+            v = v_adj_u(k, u)
+            cap = cap + min(max_add(e), rem_need(v))
+            if (last_e == 0) last_e = e
+        end if
+    end do
+    if (cap - rem_need(u) < best_slack) then
+        best_slack = cap - rem_need(u)
+        best_u = u
+        pick_e = last_e
+    end if
+end do
+
+if (best_u == 0) then
+    do e = 1, ne
+        if (e_state(e) == -1) then
+            e_state(e) = 0
+            c_now = c_now + e_cost(1, e)
+            lb_now = lb_now - min_e_cost(e)
+        end if
+    end do
+    if (c_now < best_c) then
+        found = .true.
+        best_c = c_now
+        best_bo = e_state + 1
+    end if
+    return
+end if
+
+u = loc_eu(pick_e); v = loc_ev(pick_e)
+max_try = min(max_add(pick_e), rem_need(u), rem_need(v))
+if (max_try == 0) then
+    ntry = 1; try_ord(1) = 0
+else if (max_try == 1) then
+    ntry = 2
+    if (e_cost(2, pick_e) <= e_cost(1, pick_e)) then
+        try_ord(1) = 1; try_ord(2) = 0
+    else
+        try_ord(1) = 0; try_ord(2) = 1
+    end if
+else
+    ntry = 3
+    try_ord(1) = 2; try_ord(2) = 1; try_ord(3) = 0
+    if (e_cost(try_ord(2)+1,pick_e) < e_cost(try_ord(1)+1,pick_e)) then
+        k = try_ord(1); try_ord(1) = try_ord(2); try_ord(2) = k
+    end if
+    if (e_cost(try_ord(3)+1,pick_e) < e_cost(try_ord(2)+1,pick_e)) then
+        k = try_ord(2); try_ord(2) = try_ord(3); try_ord(3) = k
+    end if
+    if (e_cost(try_ord(2)+1,pick_e) < e_cost(try_ord(1)+1,pick_e)) then
+        k = try_ord(1); try_ord(1) = try_ord(2); try_ord(2) = k
+    end if
+end if
+
+do k = 1, ntry
+    try_a = try_ord(k)
+    e_state(pick_e) = try_a
+    rem_need(u) = rem_need(u) - try_a
+    rem_need(v) = rem_need(v) - try_a
+    c_try = c_now + e_cost(try_a + 1, pick_e)
+    call mmff94_bo_bt(nv,ne,loc_eu,loc_ev,v_deg,v_adj_e,v_adj_u,max_add, &
+         e_cost,min_e_cost,rem_need,e_state,c_try,lb_now-min_e_cost(pick_e), &
+         found,best_c,best_bo,nodes)
+    rem_need(u) = rem_need(u) + try_a
+    rem_need(v) = rem_need(v) + try_a
+    e_state(pick_e) = -1
+end do
+end subroutine
+
+
+!!---- Polynomial-time Edmonds Blossom matching solver for large conjugated
+!!     islands (nv > 22, e.g., C60, large PAHs, COFs, graphene supercells).
+!!     Sorts adjacency by geometric double-bond preference and checks low-cost
+!!     ionizable alternate states so charged large frameworks also solve cleanly.
+subroutine mmff94_solve_large_island(nv,ne,loc_z,loc_eu,loc_ev,e_cost,max_add, &
+           nr_loc,rlen_loc,ratms_loc,maxst,nst,st_need,st_q,st_cost,qmin,qmax, &
+           has_sol,best_cost,best_fchg,best_bo)
+implicit none
+integer,intent(in) :: nv,ne,loc_z(nv),loc_eu(ne),loc_ev(ne),max_add(ne),nr_loc,rlen_loc(*),ratms_loc(6,*),maxst
+integer,intent(in) :: nst(nv),st_need(maxst,nv),st_q(maxst,nv)
+real*8,intent(in) :: e_cost(3,ne),st_cost(maxst,nv)
+integer,intent(in) :: qmin,qmax
+logical,intent(out) :: has_sol(qmin:qmax)
+real*8,intent(out) :: best_cost(qmin:qmax)
+integer,intent(out) :: best_fchg(nv,qmin:qmax),best_bo(ne,qmin:qmax)
+
+integer :: i,j,k,a,b,e,u,v,n_alt,alt_v(12),alt_s(12),q_base
+integer,allocatable :: n_need(:),f_q(:),bo(:)
+real*8 :: base_c,alt_c(12),tmp_c
+logical :: ok_perf
+
+allocate(n_need(nv), f_q(nv), bo(max(1,ne)))
+
+! Base primary state
+q_base = 0
+base_c = 0.0D0
+do i = 1, nv
+    n_need(i) = st_need(1, i)
+    f_q(i) = st_q(1, i)
+    q_base = q_base + f_q(i)
+    base_c = base_c + st_cost(1, i)
+end do
+
+call run_blossom_candidate(q_base, base_c, ok_perf)
+
+! Collect up to 12 lowest-cost alternate states (e.g. carboxylate O-, iminium N+, etc.)
+n_alt = 0
+do i = 1, nv
+    do k = 2, nst(i)
+        if (st_cost(k, i) > 3.5D0) cycle
+        if (n_alt < 12) then
+            n_alt = n_alt + 1
+            alt_v(n_alt) = i; alt_s(n_alt) = k; alt_c(n_alt) = st_cost(k, i) - st_cost(1, i)
+        else
+            j = maxloc(alt_c(1:12), dim=1)
+            if (st_cost(k, i) - st_cost(1, i) < alt_c(j)) then
+                alt_v(j) = i; alt_s(j) = k; alt_c(j) = st_cost(k, i) - st_cost(1, i)
+            end if
+        end if
+    end do
+end do
+! Sort alternate candidates by incremental cost ascending
+do i = 2, n_alt
+    u = alt_v(i); v = alt_s(i); tmp_c = alt_c(i)
+    j = i - 1
+    do while (j >= 1)
+        if (alt_c(j) <= tmp_c) exit
+        alt_v(j+1) = alt_v(j); alt_s(j+1) = alt_s(j); alt_c(j+1) = alt_c(j)
+        j = j - 1
+    end do
+    alt_v(j+1) = u; alt_s(j+1) = v; alt_c(j+1) = tmp_c
+end do
+
+! Try 1-site charge/state perturbations when needed for qmin..qmax or imperfect base match
+if (n_alt > 0 .and. ((.not. ok_perf) .or. qmin < q_base .or. qmax > q_base)) then
+    do a = 1, n_alt
+        u = alt_v(a); k = alt_s(a)
+        n_need(u) = st_need(k, u)
+        f_q(u) = st_q(k, u)
+        call run_blossom_candidate(q_base + (st_q(k, u) - st_q(1, u)), base_c + alt_c(a), ok_perf)
+        n_need(u) = st_need(1, u)
+        f_q(u) = st_q(1, u)
+    end do
+    ! Try 2-site perturbations (up to top 8 sites) for +-2 or zwitterionic large sheets
+    do a = 1, min(n_alt, 8)
+        u = alt_v(a); i = alt_s(a)
+        do b = a + 1, min(n_alt, 8)
+            v = alt_v(b); j = alt_s(b)
+            if (u == v) cycle
+            n_need(u) = st_need(i, u); f_q(u) = st_q(i, u)
+            n_need(v) = st_need(j, v); f_q(v) = st_q(j, v)
+            call run_blossom_candidate(q_base + (st_q(i,u)-st_q(1,u)) + (st_q(j,v)-st_q(1,v)), &
+                                       base_c + alt_c(a) + alt_c(b), ok_perf)
+            n_need(u) = st_need(1, u); f_q(u) = st_q(1, u)
+            n_need(v) = st_need(1, v); f_q(v) = st_q(1, v)
+        end do
+    end do
+end if
+
+deallocate(n_need, f_q, bo)
+
+contains
+    subroutine run_blossom_candidate(q_cur, c_state, is_perfect)
+    integer,intent(in) :: q_cur
+    real*8,intent(in) :: c_state
+    logical,intent(out) :: is_perfect
+    integer :: ii,ee,uu,vv,aa,bb,ia,ib,nslots,nmatch,deg_s,jj,kk,tmp_id,ir,re(6),rv(6)
+    integer,allocatable :: s_of_v(:),slot_v(:),nadj_s(:),adj_s(:,:),match_s(:),deg_act(:)
+    real*8,allocatable :: adj_w(:,:)
+    logical,allocatable :: has_term_act(:)
+    real*8 :: w_e,tot_c,tmp_w,c_k1,c_k2
+    logical :: can_clar
+
+    is_perfect = .false.
+    if (q_cur < qmin .or. q_cur > qmax) return
+    if (has_sol(q_cur) .and. c_state >= best_cost(q_cur) - 1.0D-6) return
+
+    allocate(s_of_v(nv), slot_v(max(1, 4*nv)))
+    nslots = 0
+    s_of_v = 0
+    do ii = 1, nv
+        if (n_need(ii) > 0) then
+            s_of_v(ii) = nslots + 1
+            do aa = 1, n_need(ii)
+                nslots = nslots + 1
+                slot_v(nslots) = ii
+            end do
+        end if
+    end do
+
+    if (nslots == 0) then
+        tot_c = c_state
+        do ee = 1, ne
+            tot_c = tot_c + e_cost(1, ee)
+        end do
+        is_perfect = .true.
+        if ((.not. has_sol(q_cur)) .or. tot_c < best_cost(q_cur) - 1.0D-6) then
+            has_sol(q_cur) = .true.
+            best_cost(q_cur) = tot_c
+            best_fchg(:, q_cur) = f_q(:)
+            best_bo(:, q_cur) = 1
+        end if
+        deallocate(s_of_v, slot_v)
+        return
+    end if
+
+    allocate(nadj_s(nslots), adj_s(16, nslots), adj_w(16, nslots), match_s(nslots))
+    nadj_s = 0
+    do ee = 1, ne
+        if (max_add(ee) <= 0) cycle
+        uu = loc_eu(ee); vv = loc_ev(ee)
+        if (n_need(uu) == 0 .or. n_need(vv) == 0) cycle
+        w_e = e_cost(2, ee) - e_cost(1, ee)
+        do aa = 0, n_need(uu) - 1
+            ia = s_of_v(uu) + aa
+            do bb = 0, n_need(vv) - 1
+                ib = s_of_v(vv) + bb
+                if (nadj_s(ia) < 16 .and. nadj_s(ib) < 16) then
+                    nadj_s(ia) = nadj_s(ia) + 1
+                    adj_s(nadj_s(ia), ia) = ib
+                    adj_w(nadj_s(ia), ia) = w_e
+                    nadj_s(ib) = nadj_s(ib) + 1
+                    adj_s(nadj_s(ib), ib) = ia
+                    adj_w(nadj_s(ib), ib) = w_e
+                end if
+            end do
+        end do
+    end do
+
+    ! Sort each slot's neighbors by double-bond preference ascending
+    do ia = 1, nslots
+        deg_s = nadj_s(ia)
+        do jj = 2, deg_s
+            tmp_id = adj_s(jj, ia); tmp_w = adj_w(jj, ia)
+            kk = jj - 1
+            do while (kk >= 1)
+                if (adj_w(kk, ia) <= tmp_w) exit
+                adj_s(kk+1, ia) = adj_s(kk, ia)
+                adj_w(kk+1, ia) = adj_w(kk, ia)
+                kk = kk - 1
+            end do
+            adj_s(kk+1, ia) = tmp_id
+            adj_w(kk+1, ia) = tmp_w
+        end do
+    end do
+
+    ! Pre-seed Clar sextets on eligible 6-membered rings (no forced terminal double bonds)
+    ! so periodic aromatic sheets (e.g., graphene, CNTs) obtain aromatic Kekule matchings.
+    allocate(deg_act(nv), has_term_act(nv))
+    deg_act = 0
+    do ee = 1, ne
+        if (max_add(ee) <= 0) cycle
+        uu = loc_eu(ee); vv = loc_ev(ee)
+        if (n_need(uu) > 0 .and. n_need(vv) > 0) then
+            deg_act(uu) = deg_act(uu) + 1
+            deg_act(vv) = deg_act(vv) + 1
+        end if
+    end do
+    has_term_act = .false.
+    do ee = 1, ne
+        if (max_add(ee) <= 0) cycle
+        uu = loc_eu(ee); vv = loc_ev(ee)
+        if (n_need(uu) > 0 .and. n_need(vv) > 0) then
+            if (deg_act(vv) == 1) has_term_act(uu) = .true.
+            if (deg_act(uu) == 1) has_term_act(vv) = .true.
+        end if
+    end do
+
+    match_s = 0
+    do ir = 1, nr_loc
+        if (rlen_loc(ir) /= 6) cycle
+        can_clar = .true.
+        do jj = 1, 6
+            uu = ratms_loc(jj, ir)
+            rv(jj) = uu
+            if (n_need(uu) /= 1 .or. has_term_act(uu)) then
+                can_clar = .false.; exit
+            end if
+            if (match_s(s_of_v(uu)) /= 0) then
+                can_clar = .false.; exit
+            end if
+        end do
+        if (.not. can_clar) cycle
+        re = 0
+        do jj = 1, 6
+            uu = rv(jj)
+            vv = rv(mod(jj, 6) + 1)
+            do ee = 1, ne
+                if (max_add(ee) <= 0) cycle
+                if ((loc_eu(ee) == uu .and. loc_ev(ee) == vv) .or. &
+                    (loc_eu(ee) == vv .and. loc_ev(ee) == uu)) then
+                    re(jj) = ee; exit
+                end if
+            end do
+            if (re(jj) == 0) then
+                can_clar = .false.; exit
+            end if
+        end do
+        if (.not. can_clar) cycle
+        c_k1 = (e_cost(2,re(1))-e_cost(1,re(1))) + (e_cost(2,re(3))-e_cost(1,re(3))) + (e_cost(2,re(5))-e_cost(1,re(5)))
+        c_k2 = (e_cost(2,re(2))-e_cost(1,re(2))) + (e_cost(2,re(4))-e_cost(1,re(4))) + (e_cost(2,re(6))-e_cost(1,re(6)))
+        if (c_k1 <= c_k2) then
+            do jj = 1, 5, 2
+                ia = s_of_v(rv(jj)); ib = s_of_v(rv(jj+1))
+                match_s(ia) = ib; match_s(ib) = ia
+            end do
+        else
+            do jj = 2, 6, 2
+                ia = s_of_v(rv(jj)); ib = s_of_v(rv(mod(jj,6)+1))
+                match_s(ia) = ib; match_s(ib) = ia
+            end do
+        end if
+    end do
+    deallocate(deg_act, has_term_act)
+
+    call mmff94_blossom_match(nslots, 16, nadj_s, adj_s, match_s, nmatch)
+
+    bo = 1
+    do ia = 1, nslots
+        ib = match_s(ia)
+        if (ib > ia) then
+            uu = slot_v(ia); vv = slot_v(ib)
+            do ee = 1, ne
+                if ((loc_eu(ee) == uu .and. loc_ev(ee) == vv) .or. &
+                    (loc_eu(ee) == vv .and. loc_ev(ee) == uu)) then
+                    if (bo(ee) < 1 + max_add(ee)) bo(ee) = bo(ee) + 1
+                    exit
+                end if
+            end do
+        end if
+    end do
+
+    tot_c = c_state
+    do ee = 1, ne
+        tot_c = tot_c + e_cost(bo(ee), ee)
+    end do
+    if (nmatch * 2 < nslots) then
+        tot_c = tot_c + 20.0D0 * dble(nslots - 2 * nmatch)
+    else
+        is_perfect = .true.
+    end if
+
+    if ((.not. has_sol(q_cur)) .or. tot_c < best_cost(q_cur) - 1.0D-6) then
+        has_sol(q_cur) = .true.
+        best_cost(q_cur) = tot_c
+        best_fchg(:, q_cur) = f_q(:)
+        best_bo(:, q_cur) = bo(:)
+    end if
+
+    deallocate(s_of_v, slot_v, nadj_s, adj_s, adj_w, match_s)
+    end subroutine
+end subroutine
+
+
+!!---- Standard Edmonds' Blossom algorithm for maximum-cardinality matching
+!!     (preserves any valid initial matching passed in match_v)
+subroutine mmff94_blossom_match(n,maxdeg,nadj,adj,match_v,nmatch)
+implicit none
+integer,intent(in) :: n,maxdeg,nadj(n),adj(maxdeg,n)
+integer,intent(inout) :: match_v(n)
+integer,intent(out) :: nmatch
+
+integer,allocatable :: p(:),base(:),q(:),used(:),blossom(:),in_q(:)
+integer :: i,k,u,v,w,lca,head,tail,t,cur,nxt
+logical :: is_bloss
+
+allocate(p(n), base(n), q(n+2), used(n), blossom(n), in_q(n))
+
+do u = 1, n
+    if (match_v(u) /= 0) cycle
+    do k = 1, nadj(u)
+        v = adj(k, u)
+        if (match_v(v) == 0) then
+            match_v(u) = v; match_v(v) = u
+            exit
+        end if
+    end do
+end do
+
+do i = 1, n
+    if (match_v(i) /= 0) cycle
+    p = 0; in_q = 0
+    do u = 1, n
+        base(u) = u
+    end do
+    head = 1; tail = 1; q(1) = i; in_q(i) = 1
+    t = 0
+    bfs_loop: do while (head <= tail)
+        v = q(head); head = head + 1
+        do k = 1, nadj(v)
+            u = adj(k, v)
+            if (base(v) == base(u) .or. match_v(v) == u) cycle
+            is_bloss = (u == i)
+            if ((.not. is_bloss) .and. match_v(u) /= 0) then
+                if (p(match_v(u)) /= 0) is_bloss = .true.
+            end if
+            if (is_bloss) then
+                used = 0
+                cur = v
+                do while (.true.)
+                    cur = base(cur); used(cur) = 1
+                    if (match_v(cur) == 0) exit
+                    cur = p(match_v(cur))
+                end do
+                cur = u
+                do while (.true.)
+                    cur = base(cur)
+                    if (used(cur) == 1) then
+                        lca = cur; exit
+                    end if
+                    cur = p(match_v(cur))
+                end do
+                blossom = 0
+                call mark_path(v, lca, u)
+                call mark_path(u, lca, v)
+                do w = 1, n
+                    if (blossom(w) == 1) then
+                        base(w) = lca
+                        if (in_q(w) == 0) then
+                            in_q(w) = 1; tail = tail + 1; q(tail) = w
+                        end if
+                    end if
+                end do
+            else if (p(u) == 0) then
+                p(u) = v
+                if (match_v(u) == 0) then
+                    t = u
+                    exit bfs_loop
+                end if
+                w = match_v(u)
+                in_q(w) = 1; tail = tail + 1; q(tail) = w
+            end if
+        end do
+    end do bfs_loop
+
+    if (t /= 0) then
+        cur = t
+        do while (cur /= 0)
+            v = p(cur)
+            nxt = match_v(v)
+            match_v(cur) = v
+            match_v(v) = cur
+            cur = nxt
+        end do
+    end if
+end do
+
+nmatch = 0
+do i = 1, n
+    if (match_v(i) > i) nmatch = nmatch + 1
+end do
+deallocate(p, base, q, used, blossom, in_q)
+contains
+    subroutine mark_path(v_in,b_lca,child_in)
+    integer,intent(in) :: v_in,b_lca,child_in
+    integer :: vv,cc
+    vv = v_in; cc = child_in
+    do while (base(vv) /= b_lca)
+        blossom(base(vv)) = 1
+        blossom(base(match_v(vv))) = 1
+        p(vv) = cc
+        cc = match_v(vv)
+        vv = p(match_v(vv))
+    end do
+    end subroutine
+end subroutine
+
+
+!!---- Top-level 3D Bond-Order & Formal-Charge Perception driver (0D & PBC)
+subroutine mmff94_perceive_3d(natm,eleidx,xyz_ang,chgnet_int,pbc_dim,cellv_ang, &
+                              nbond,b_i,b_j,b_shift,b_len,b_long,bo_kek,fchg,warn_mask,q_nat)
+implicit none
+integer,intent(in) :: natm,eleidx(natm),chgnet_int,pbc_dim,nbond
+real*8,intent(in) :: xyz_ang(3,natm),cellv_ang(3,3)
+integer,intent(in) :: b_i(max(1,nbond)),b_j(max(1,nbond)),b_shift(3,max(1,nbond))
+real*8,intent(in) :: b_len(max(1,nbond))
+logical,intent(in) :: b_long(max(1,nbond))
+integer,intent(out) :: bo_kek(max(1,nbond)),fchg(natm),warn_mask,q_nat
+
+integer,parameter :: maxnb = 12, maxrlen = 32, maxst = 4
+integer :: maxring,nring,max_loc_r
+integer,allocatable :: nnb(:),nb_atm(:,:),nb_bnd(:,:)
+real*8,allocatable :: ang_deg(:),oop_dist(:)
+integer,allocatable :: ring_len(:),ring_atms(:,:)
+logical,allocatable :: in_ring56(:),is_nitro_n(:),bond_locked_single(:)
+integer,allocatable :: nst(:),st_need(:,:),st_q(:,:)
+real*8,allocatable :: st_cost(:,:)
+logical,allocatable :: is_fixed(:),is_active(:)
+integer,allocatable :: comp_id(:),q_bfs(:)
+integer :: ncomp,q_fixed
+integer :: i,j,k,u,v,e,c,head,tail,nTermO
+real*8 :: r1u,r2u,r3u,r1v,r2v,r3v,d1,d2,d3,sig,w_len
+real*8,allocatable :: e_cost(:,:)
+integer,allocatable :: b_maxadd(:)
+
+integer :: q_best_nat,q_pick,nv_c,ne_c,ic_lo,ic_hi,qq,qq2
+integer,allocatable :: glob2loc(:),loc_z(:),loc_deg_tot(:),loc_eu(:),loc_ev(:),loc_maxadd(:)
+integer,allocatable :: loc_nst(:),loc_st_need(:,:),loc_st_q(:,:)
+real*8,allocatable :: loc_st_cost(:,:),loc_ecost(:,:)
+logical,allocatable :: has_s(:),amb_s(:)
+real*8,allocatable :: bc_s(:)
+integer,allocatable :: bf_s(:,:),bbo_s(:,:)
+
+integer :: nr_loc
+integer,allocatable :: rlen_loc(:),ratms_loc(:,:)
+logical :: ring_in_isl
+
+integer :: dp_min,dp_max
+real*8,allocatable :: dp_cost(:),dp_new(:)
+logical,allocatable :: dp_ok(:),dp_new_ok(:),dp_amb(:),dp_new_amb(:)
+integer,allocatable :: dp_pick(:,:)
+integer,allocatable :: isl_nv(:),isl_ne(:),isl_qlo(:),isl_qhi(:)
+integer,allocatable :: isl_voff(:),isl_eoff(:),isl_vlist(:),isl_elist(:)
+integer :: tot_isl_v,tot_isl_e
+integer,allocatable :: c_qchoice(:)
+logical :: exact_ok
+real*8 :: best_nat_cost,c_cand
+
+warn_mask = 0
+q_nat = chgnet_int
+fchg = 0
+bo_kek = 1
+
+maxring = max(512, 8 * natm)
+allocate(nnb(natm), nb_atm(maxnb, natm), nb_bnd(maxnb, natm))
+allocate(ang_deg(natm), oop_dist(natm))
+allocate(ring_len(maxring), ring_atms(maxrlen, maxring))
+allocate(in_ring56(natm), is_nitro_n(natm), bond_locked_single(max(1, nbond)))
+allocate(nst(natm), st_need(maxst, natm), st_q(maxst, natm), st_cost(maxst, natm))
+allocate(is_fixed(natm), is_active(natm), comp_id(natm), q_bfs(natm))
+
+call mmff94_build_adj(natm,nbond,b_i,b_j,maxnb,nnb,nb_atm,nb_bnd)
+
+do i = 1, natm
+    select case (eleidx(i))
+    case (1, 6, 7, 8, 9, 14, 15, 16, 17, 35, 53)
+        continue
+    case (3, 11, 12, 19, 20, 26, 29, 30)
+        warn_mask = ior(warn_mask, 1)
+    case default
+        warn_mask = ior(warn_mask, 1)
+    end select
+    if ((eleidx(i) == 6 .or. eleidx(i) == 7 .or. eleidx(i) == 14 .or. eleidx(i) == 15) &
+        .and. nnb(i) == 0) warn_mask = ior(warn_mask, 2)
+    if (eleidx(i) == 6 .and. nnb(i) == 1) then
+        v = nb_atm(1, i)
+        if (eleidx(v) /= 7 .and. eleidx(v) /= 8) warn_mask = ior(warn_mask, 2)
+    end if
+end do
+
+! Step 2: Local 3D geometry (PBC-aware) & finite molecular rings
+call mmff94_local_geom(natm,xyz_ang,pbc_dim,cellv_ang,nbond,b_i,b_j,b_shift,b_long, &
+                       maxnb,nnb,nb_atm,nb_bnd,ang_deg,oop_dist)
+call mmff94_find_rings(natm,nbond,b_i,b_j,b_shift,b_long,maxnb,nnb,nb_atm,nb_bnd, &
+                       maxring,maxrlen,nring,ring_len,ring_atms)
+in_ring56 = .false.
+do i = 1, nring
+    if (ring_len(i) == 5 .or. ring_len(i) == 6) then
+        do j = 1, ring_len(i)
+            in_ring56(ring_atms(j, i)) = .true.
+        end do
+    end if
+end do
+
+! Detect nitro/nitrate N atoms (d=3, >=2 terminal O) and lock their single R-N bond
+! when d(R-N) > 1.36 A (prevents non-physical aci-nitro C=N+(O-)2 and decouples -NO2)
+is_nitro_n = .false.
+do i = 1, natm
+    if (eleidx(i) == 7 .and. nnb(i) == 3) then
+        nTermO = 0
+        do k = 1, 3
+            v = nb_atm(k, i)
+            if (eleidx(v) == 8 .and. nnb(v) == 1) nTermO = nTermO + 1
+        end do
+        if (nTermO >= 2) is_nitro_n(i) = .true.
+    end if
+end do
+
+! Step 3: Per-bond 3D geometric length costs and max extra bond order
+allocate(e_cost(3, max(1, nbond)), b_maxadd(max(1, nbond)))
+e_cost = 0.0D0
+b_maxadd = 1
+bond_locked_single = .false.
+sig = 0.12D0
+do e = 1, nbond
+    u = b_i(e); v = b_j(e)
+    call mmff94_covrad(eleidx(u), r1u, r2u, r3u)
+    call mmff94_covrad(eleidx(v), r1v, r2v, r3v)
+    d1 = r1u + r1v; d2 = r2u + r2v; d3 = r3u + r3v
+    e_cost(1, e) = ((b_len(e) - d1) / sig)**2
+    e_cost(2, e) = ((b_len(e) - d2) / sig)**2
+    e_cost(3, e) = ((b_len(e) - d3) / sig)**2
+    c_cand = min(e_cost(1, e), e_cost(2, e), e_cost(3, e))
+    if (b_long(e)) then
+        w_len = 0.15D0
+    else
+        w_len = 0.35D0
+    end if
+    e_cost(1:3, e) = w_len * (e_cost(1:3, e) - c_cand)
+
+    if ((eleidx(u) == 6 .or. eleidx(u) == 7 .or. eleidx(u) == 8) .and. &
+        (eleidx(v) == 6 .or. eleidx(v) == 7 .or. eleidx(v) == 8)) then
+        b_maxadd(e) = 2
+    else
+        b_maxadd(e) = 1
+    end if
+    ! Lock single R-NO2 bond when R is not terminal O and d(R-N) > 1.36 A
+    if (is_nitro_n(u) .and. (.not. (eleidx(v) == 8 .and. nnb(v) == 1)) .and. b_len(e) > 1.36D0) then
+        b_maxadd(e) = 0; bond_locked_single(e) = .true.
+    else if (is_nitro_n(v) .and. (.not. (eleidx(u) == 8 .and. nnb(u) == 1)) .and. b_len(e) > 1.36D0) then
+        b_maxadd(e) = 0; bond_locked_single(e) = .true.
+    end if
+    ! Also lock single C-S bond to 4-coord sulfone/sulfonamide/sulfonate when d(C-S) > 1.74 A
+    if ((eleidx(u) == 16 .and. nnb(u) == 4 .and. eleidx(v) == 6 .and. b_len(e) > 1.74D0) .or. &
+        (eleidx(v) == 16 .and. nnb(v) == 4 .and. eleidx(u) == 6 .and. b_len(e) > 1.74D0)) then
+        b_maxadd(e) = 0; bond_locked_single(e) = .true.
+    end if
+end do
+
+! Step 4: Enumerate allowed states per atom
+do i = 1, natm
+    call mmff94_atom_states(i,natm,eleidx,maxnb,nnb,nb_atm,nb_bnd,b_len, &
+         ang_deg,oop_dist,in_ring56,maxst,nst(i),st_need(:,i),st_q(:,i),st_cost(:,i))
+end do
+
+is_fixed = .false.
+q_fixed = 0
+do i = 1, natm
+    if (nst(i) == 1 .and. st_need(1, i) == 0) then
+        is_fixed(i) = .true.
+        fchg(i) = st_q(1, i)
+        q_fixed = q_fixed + fchg(i)
+    end if
+end do
+
+! Partition active atoms into connected islands ONLY across non-locked edges!
+is_active = (.not. is_fixed)
+comp_id = 0
+ncomp = 0
+do i = 1, natm
+    if (.not. is_active(i) .or. comp_id(i) /= 0) cycle
+    ncomp = ncomp + 1
+    head = 1; tail = 1; q_bfs(1) = i; comp_id(i) = ncomp
+    do while (head <= tail)
+        u = q_bfs(head); head = head + 1
+        do k = 1, nnb(u)
+            e = nb_bnd(k, u)
+            if (bond_locked_single(e)) cycle
+            v = nb_atm(k, u)
+            if (is_active(v) .and. comp_id(v) == 0) then
+                comp_id(v) = ncomp
+                tail = tail + 1
+                q_bfs(tail) = v
+            end if
+        end do
+    end do
+end do
+
+if (ncomp == 0) then
+    q_nat = q_fixed
+    if (q_nat /= chgnet_int) warn_mask = ior(warn_mask, 4)
+    deallocate(nnb,nb_atm,nb_bnd,ang_deg,oop_dist,ring_len,ring_atms)
+    deallocate(in_ring56,is_nitro_n,bond_locked_single,nst,st_need,st_q,st_cost)
+    deallocate(is_fixed,is_active,comp_id,q_bfs,e_cost,b_maxadd)
+    return
+end if
+
+max_loc_r = max(64, nring)
+allocate(rlen_loc(max_loc_r), ratms_loc(6, max_loc_r))
+allocate(isl_nv(ncomp), isl_ne(ncomp), isl_qlo(ncomp), isl_qhi(ncomp))
+allocate(isl_voff(ncomp+1), isl_eoff(ncomp+1))
+allocate(glob2loc(natm))
+
+isl_nv = 0; isl_ne = 0
+do i = 1, natm
+    if (comp_id(i) > 0) isl_nv(comp_id(i)) = isl_nv(comp_id(i)) + 1
+end do
+do e = 1, nbond
+    if (bond_locked_single(e)) cycle
+    c = comp_id(b_i(e))
+    if (c > 0 .and. comp_id(b_j(e)) == c) isl_ne(c) = isl_ne(c) + 1
+end do
+
+isl_voff(1) = 1; isl_eoff(1) = 1
+do c = 1, ncomp
+    isl_voff(c+1) = isl_voff(c) + isl_nv(c)
+    isl_eoff(c+1) = isl_eoff(c) + isl_ne(c)
+end do
+tot_isl_v = isl_voff(ncomp+1) - 1
+tot_isl_e = isl_eoff(ncomp+1) - 1
+allocate(isl_vlist(max(1,tot_isl_v)), isl_elist(max(1,tot_isl_e)))
+isl_nv = 0; isl_ne = 0
+do i = 1, natm
+    c = comp_id(i)
+    if (c > 0) then
+        isl_vlist(isl_voff(c) + isl_nv(c)) = i
+        isl_nv(c) = isl_nv(c) + 1
+    end if
+end do
+do e = 1, nbond
+    if (bond_locked_single(e)) cycle
+    c = comp_id(b_i(e))
+    if (c > 0 .and. comp_id(b_j(e)) == c) then
+        isl_elist(isl_eoff(c) + isl_ne(c)) = e
+        isl_ne(c) = isl_ne(c) + 1
+    end if
+end do
+
+! Global DP range (dynamically includes q_fixed and chgnet_int even for charged supercells)
+dp_min = q_fixed; dp_max = q_fixed
+do c = 1, ncomp
+    ic_lo = 0; ic_hi = 0
+    do k = 0, isl_nv(c) - 1
+        i = isl_vlist(isl_voff(c) + k)
+        ic_lo = ic_lo + minval(st_q(1:nst(i), i))
+        ic_hi = ic_hi + maxval(st_q(1:nst(i), i))
+    end do
+    ic_lo = max(ic_lo, -max(6, min(isl_nv(c), 24)))
+    ic_hi = min(ic_hi,  max(6, min(isl_nv(c), 24)))
+    isl_qlo(c) = ic_lo; isl_qhi(c) = ic_hi
+    dp_min = min(dp_min, dp_min + ic_lo)
+    dp_max = max(dp_max, dp_max + ic_hi)
+end do
+dp_min = max(dp_min, min(-32, chgnet_int - 8, q_fixed - 8))
+dp_max = min(dp_max, max( 32, chgnet_int + 8, q_fixed + 8))
+if (q_fixed < dp_min) dp_min = q_fixed
+if (q_fixed > dp_max) dp_max = q_fixed
+
+allocate(dp_cost(dp_min:dp_max), dp_new(dp_min:dp_max))
+allocate(dp_ok(dp_min:dp_max), dp_new_ok(dp_min:dp_max))
+allocate(dp_amb(dp_min:dp_max), dp_new_amb(dp_min:dp_max))
+allocate(dp_pick(ncomp, dp_min:dp_max))
+dp_cost = 1.0D30; dp_ok = .false.; dp_amb = .false.; dp_pick = 0
+dp_cost(q_fixed) = 0.0D0
+dp_ok(q_fixed) = .true.
+
+allocate(c_qchoice(ncomp))
+do c = 1, ncomp
+    nv_c = isl_nv(c); ne_c = isl_ne(c)
+    ic_lo = isl_qlo(c); ic_hi = isl_qhi(c)
+    allocate(loc_z(nv_c), loc_deg_tot(nv_c), loc_eu(max(1,ne_c)), loc_ev(max(1,ne_c)), loc_maxadd(max(1,ne_c)))
+    allocate(loc_nst(nv_c), loc_st_need(maxst,nv_c), loc_st_q(maxst,nv_c), loc_st_cost(maxst,nv_c))
+    allocate(loc_ecost(3, max(1,ne_c)))
+    allocate(has_s(ic_lo:ic_hi), amb_s(ic_lo:ic_hi), bc_s(ic_lo:ic_hi))
+    allocate(bf_s(nv_c, ic_lo:ic_hi), bbo_s(max(1,ne_c), ic_lo:ic_hi))
+
+    glob2loc = 0
+    do k = 1, nv_c
+        i = isl_vlist(isl_voff(c) + k - 1)
+        glob2loc(i) = k
+        loc_z(k) = eleidx(i)
+        loc_deg_tot(k) = nnb(i)
+        loc_nst(k) = nst(i)
+        loc_st_need(:, k) = st_need(:, i)
+        loc_st_q(:, k) = st_q(:, i)
+        loc_st_cost(:, k) = st_cost(:, i)
+    end do
+    do k = 1, ne_c
+        e = isl_elist(isl_eoff(c) + k - 1)
+        loc_eu(k) = glob2loc(b_i(e))
+        loc_ev(k) = glob2loc(b_j(e))
+        loc_ecost(:, k) = e_cost(:, e)
+        loc_maxadd(k) = b_maxadd(e)
+    end do
+
+    ! Collect 5- and 6-membered rings completely contained in this island
+    nr_loc = 0
+    do i = 1, nring
+        if (ring_len(i) /= 5 .and. ring_len(i) /= 6) cycle
+        ring_in_isl = .true.
+        do j = 1, ring_len(i)
+            if (glob2loc(ring_atms(j, i)) == 0) then
+                ring_in_isl = .false.; exit
+            end if
+        end do
+        if (ring_in_isl .and. nr_loc < max_loc_r) then
+            nr_loc = nr_loc + 1
+            rlen_loc(nr_loc) = ring_len(i)
+            do j = 1, ring_len(i)
+                ratms_loc(j, nr_loc) = glob2loc(ring_atms(j, i))
+            end do
+        end if
+    end do
+
+    call mmff94_solve_island(nv_c,ne_c,loc_z,loc_deg_tot,loc_eu,loc_ev,loc_ecost,loc_maxadd, &
+         nr_loc,rlen_loc,ratms_loc,maxst,loc_nst,loc_st_need,loc_st_q,loc_st_cost, &
+         ic_lo,ic_hi,has_s,bc_s,bf_s,bbo_s,amb_s)
+
+    if (.not. any(has_s)) then
+        warn_mask = ior(warn_mask, 8)
+        qq = sum(loc_st_q(1, 1:nv_c))
+        qq = max(ic_lo, min(ic_hi, qq))
+        has_s(qq) = .true.
+        bc_s(qq) = 50.0D0
+        bf_s(:, qq) = loc_st_q(1, 1:nv_c)
+        bbo_s(:, qq) = 1
+    end if
+
+    dp_new = 1.0D30; dp_new_ok = .false.; dp_new_amb = .false.
+    do qq = dp_min, dp_max
+        if (.not. dp_ok(qq)) cycle
+        do qq2 = ic_lo, ic_hi
+            if (.not. has_s(qq2)) cycle
+            if (qq + qq2 < dp_min .or. qq + qq2 > dp_max) cycle
+            c_cand = dp_cost(qq) + bc_s(qq2)
+            if (.not. dp_new_ok(qq+qq2)) then
+                dp_new_ok(qq+qq2) = .true.
+                dp_new(qq+qq2) = c_cand
+                dp_pick(c, qq+qq2) = qq2
+                dp_new_amb(qq+qq2) = dp_amb(qq) .or. amb_s(qq2)
+            else if (c_cand < dp_new(qq+qq2) - 1.0D-6) then
+                if (dp_new(qq+qq2) - c_cand < 0.8D0) then
+                    dp_new_amb(qq+qq2) = .true.
+                else
+                    dp_new_amb(qq+qq2) = dp_amb(qq) .or. amb_s(qq2)
+                end if
+                dp_new(qq+qq2) = c_cand
+                dp_pick(c, qq+qq2) = qq2
+            else if (c_cand - dp_new(qq+qq2) < 0.8D0) then
+                dp_new_amb(qq+qq2) = .true.
+            end if
+        end do
+    end do
+    dp_cost = dp_new; dp_ok = dp_new_ok; dp_amb = dp_new_amb
+
+    deallocate(loc_z,loc_deg_tot,loc_eu,loc_ev,loc_maxadd)
+    deallocate(loc_nst,loc_st_need,loc_st_q,loc_st_cost,loc_ecost)
+    deallocate(has_s,amb_s,bc_s,bf_s,bbo_s)
+end do
+
+best_nat_cost = 1.0D30
+q_best_nat = chgnet_int
+do qq = dp_min, dp_max
+    if (dp_ok(qq) .and. dp_cost(qq) < best_nat_cost) then
+        best_nat_cost = dp_cost(qq)
+        q_best_nat = qq
+    end if
+end do
+q_nat = q_best_nat
+
+exact_ok = .false.
+if (chgnet_int >= dp_min .and. chgnet_int <= dp_max) then
+    if (dp_ok(chgnet_int)) exact_ok = .true.
+end if
+
+if (exact_ok) then
+    q_pick = chgnet_int
+    if (q_best_nat /= chgnet_int .and. (dp_cost(chgnet_int) - best_nat_cost) > 3.5D0) then
+        warn_mask = ior(warn_mask, 4)
+    end if
+    if (dp_amb(q_pick)) warn_mask = ior(warn_mask, 16)
+else
+    warn_mask = ior(warn_mask, 8)
+    q_pick = q_best_nat
+    c_cand = 1.0D30
+    do qq = dp_min, dp_max
+        if (dp_ok(qq)) then
+            if (abs(qq - chgnet_int) < nint(c_cand) .or. &
+                (abs(qq - chgnet_int) == nint(c_cand) .and. dp_cost(qq) < dp_cost(q_pick))) then
+                c_cand = dble(abs(qq - chgnet_int))
+                q_pick = qq
+            end if
+        end if
+    end do
+end if
+
+qq = q_pick
+do c = ncomp, 1, -1
+    c_qchoice(c) = dp_pick(c, qq)
+    qq = qq - c_qchoice(c)
+end do
+
+! Pass 2: Recover exact (fchg, bo_kek) for each island
+do c = 1, ncomp
+    nv_c = isl_nv(c); ne_c = isl_ne(c)
+    qq2 = c_qchoice(c)
+    allocate(loc_z(nv_c), loc_deg_tot(nv_c), loc_eu(max(1,ne_c)), loc_ev(max(1,ne_c)), loc_maxadd(max(1,ne_c)))
+    allocate(loc_nst(nv_c), loc_st_need(maxst,nv_c), loc_st_q(maxst,nv_c), loc_st_cost(maxst,nv_c))
+    allocate(loc_ecost(3, max(1,ne_c)))
+    allocate(has_s(qq2:qq2), amb_s(qq2:qq2), bc_s(qq2:qq2))
+    allocate(bf_s(nv_c, qq2:qq2), bbo_s(max(1,ne_c), qq2:qq2))
+
+    glob2loc = 0
+    do k = 1, nv_c
+        i = isl_vlist(isl_voff(c) + k - 1)
+        glob2loc(i) = k
+        loc_z(k) = eleidx(i)
+        loc_deg_tot(k) = nnb(i)
+        loc_nst(k) = nst(i)
+        loc_st_need(:, k) = st_need(:, i)
+        loc_st_q(:, k) = st_q(:, i)
+        loc_st_cost(:, k) = st_cost(:, i)
+    end do
+    do k = 1, ne_c
+        e = isl_elist(isl_eoff(c) + k - 1)
+        loc_eu(k) = glob2loc(b_i(e))
+        loc_ev(k) = glob2loc(b_j(e))
+        loc_ecost(:, k) = e_cost(:, e)
+        loc_maxadd(k) = b_maxadd(e)
+    end do
+
+    nr_loc = 0
+    do i = 1, nring
+        if (ring_len(i) /= 5 .and. ring_len(i) /= 6) cycle
+        ring_in_isl = .true.
+        do j = 1, ring_len(i)
+            if (glob2loc(ring_atms(j, i)) == 0) then
+                ring_in_isl = .false.; exit
+            end if
+        end do
+        if (ring_in_isl .and. nr_loc < max_loc_r) then
+            nr_loc = nr_loc + 1
+            rlen_loc(nr_loc) = ring_len(i)
+            do j = 1, ring_len(i)
+                ratms_loc(j, nr_loc) = glob2loc(ring_atms(j, i))
+            end do
+        end if
+    end do
+
+    call mmff94_solve_island(nv_c,ne_c,loc_z,loc_deg_tot,loc_eu,loc_ev,loc_ecost,loc_maxadd, &
+         nr_loc,rlen_loc,ratms_loc,maxst,loc_nst,loc_st_need,loc_st_q,loc_st_cost, &
+         qq2,qq2,has_s,bc_s,bf_s,bbo_s,amb_s)
+
+    if (has_s(qq2)) then
+        do k = 1, nv_c
+            fchg(isl_vlist(isl_voff(c) + k - 1)) = bf_s(k, qq2)
+        end do
+        do k = 1, ne_c
+            bo_kek(isl_elist(isl_eoff(c) + k - 1)) = bbo_s(k, qq2)
+        end do
+    else
+        do k = 1, nv_c
+            fchg(isl_vlist(isl_voff(c) + k - 1)) = loc_st_q(1, k)
+        end do
+    end if
+
+    deallocate(loc_z,loc_deg_tot,loc_eu,loc_ev,loc_maxadd)
+    deallocate(loc_nst,loc_st_need,loc_st_q,loc_st_cost,loc_ecost)
+    deallocate(has_s,amb_s,bc_s,bf_s,bbo_s)
+end do
+
+deallocate(nnb,nb_atm,nb_bnd,ang_deg,oop_dist,ring_len,ring_atms,rlen_loc,ratms_loc)
+deallocate(in_ring56,is_nitro_n,bond_locked_single,nst,st_need,st_q,st_cost)
+deallocate(is_fixed,is_active,comp_id,q_bfs)
+deallocate(e_cost,b_maxadd,isl_nv,isl_ne,isl_qlo,isl_qhi,isl_voff,isl_eoff,isl_vlist,isl_elist)
+deallocate(glob2loc,dp_cost,dp_new,dp_ok,dp_new_ok,dp_amb,dp_new_amb,dp_pick,c_qchoice)
+end subroutine
