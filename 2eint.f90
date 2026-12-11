@@ -30,7 +30,7 @@ public :: eri_shell_t, eri_pair_t, eri_env_t, eri_work_t
 public :: eri_init, eri_free, eri_work_init, eri_work_free
 public :: eri_boys_eval, eri_boys_eval_rs, eri_rys_roots_weights
 public :: eri_shell_quartet, eri_general_cart_L
-public :: eri_build_JK, eri_build_JK_uhf, eri_build_incore
+public :: eri_build_JK, eri_build_JK_uhf, eri_build_K_batch, eri_build_incore
 public :: eri_calc_mo_quartet, eri_calc_mo_JK_pairs
 public :: eri_calc_1e_STV, eri_calc_HF_energy
 
@@ -1002,17 +1002,19 @@ subroutine eri_free(env)
     env%max_nprim    = 0
 end subroutine eri_free
 
-subroutine eri_init(env, pair_tol_in, ierr)
+subroutine eri_init(env, pair_tol_in, ierr, show_prog_in)
     type(eri_env_t), intent(inout) :: env
     real(dp), intent(in), optional :: pair_tol_in
     integer, intent(out), optional :: ierr
+    logical, intent(in), optional :: show_prog_in
 
     real(dp) :: conv5d6d(6, 5), conv7f10f(10, 7), conv9g15g(15, 9), conv11h21h(21, 11)
     real(dp) :: pair_tol, comp_scale(MAX_CART), c_ref, c_max
     real(dp) :: AB(3), AB2, mu, p, Kab, ovl_est, pre_base, qval, qmax_pair
     integer :: ish, jsh, ic_car, ic_act, ncar, nbas_sh, L, K, ip, jp, ib, iprog
     integer :: p_max, lx, ly, lz, cidx, m, npp, npair, n_keep, i, j, err_loc
-    integer :: max_L_obs, max_np_obs, icen, ityp
+    integer :: max_L_obs, max_np_obs, icen, ityp, done_cnt, last_pct, pct
+    logical :: show_prog
     integer, allocatable :: canon_of(:), tmp_idx(:)
     logical, allocatable :: visited(:)
     type(eri_prim_pair_t), allocatable :: pp_tmp(:)
@@ -1024,6 +1026,8 @@ subroutine eri_init(env, pair_tol_in, ierr)
     err_loc = 0
     pair_tol = 1.0e-14_dp
     if (present(pair_tol_in)) pair_tol = pair_tol_in
+    show_prog = .false.
+    if (present(show_prog_in)) show_prog = show_prog_in
 
     call ensure_math_init(0)
 
@@ -1316,8 +1320,11 @@ subroutine eri_init(env, pair_tol_in, ierr)
     env%initialized = .true.
 
     ! Compute exact Cauchy-Schwarz diagonal bounds Q_{ij} = sqrt(max |(ij|ij)|)
-    !$OMP PARALLEL PRIVATE(i, ish, jsh, ncar, q_buf, work_loc, qmax_pair, qval) &
-    !$OMP SHARED(env) NUM_THREADS(nthreads)
+    done_cnt = 0
+    last_pct = 0
+    if (show_prog) call showprog(0, 100)
+    !$OMP PARALLEL PRIVATE(i, j, ish, jsh, ncar, q_buf, work_loc, qmax_pair, qval, pct) &
+    !$OMP SHARED(env, show_prog, done_cnt, last_pct) NUM_THREADS(nthreads)
     call eri_work_init(work_loc, env%max_L)
     allocate(q_buf((MAX_CART * MAX_CART)**2))
     !$OMP DO SCHEDULE(dynamic)
@@ -1335,11 +1342,22 @@ subroutine eri_init(env, pair_tol_in, ierr)
         env%pairs(i)%Q_val = qval
         env%Q_mat(ish, jsh) = qval
         env%Q_mat(jsh, ish) = qval
+        if (show_prog) then
+            !$OMP CRITICAL (eri_init_prog)
+            done_cnt = done_cnt + 1
+            pct = int((100_i8 * int(done_cnt, i8)) / int(max(1, env%npair), i8))
+            if (pct > last_pct) then
+                last_pct = pct
+                call showprog(pct, 100)
+            end if
+            !$OMP END CRITICAL (eri_init_prog)
+        end if
     end do
     !$OMP END DO
     deallocate(q_buf)
     call eri_work_free(work_loc)
     !$OMP END PARALLEL
+    if (show_prog .and. last_pct < 100) call showprog(100, 100)
 
     ! Sort surviving pairs in descending order of Q_val for early Schwarz cutoff
     if (env%npair > 1) then
@@ -2821,6 +2839,187 @@ subroutine eri_build_JK(env, P, J_mat, K_mat, do_J, do_K, thresh_in, omega_in, r
     end if
     deallocate(Pmax_sh)
 end subroutine eri_build_JK
+
+!-------------------------------------------------------------------------------
+! Batched direct exchange builder for nmat antisymmetric matrices (P^T = -P)
+! Computes K_arr(mu,la,m) = sum_{nu,si} (mu nu|la si) P_arr(nu,si,m) in a single
+! AO shell-quartet pass for all m = 1..nmat. Supports RS_FULL, RS_LR, and RS_SR.
+! Uses cache-contiguous (nmat, nbas, nbas) layout and optional showprog progress.
+!-------------------------------------------------------------------------------
+subroutine eri_build_K_batch(env, nmat, P_arr, K_arr, thresh_in, omega_in, rs_mode_in, show_prog_in)
+    type(eri_env_t), intent(in) :: env
+    integer, intent(in) :: nmat
+    real(dp), intent(in) :: P_arr(env%nbasis, env%nbasis, nmat)
+    real(dp), intent(out) :: K_arr(env%nbasis, env%nbasis, nmat)
+    real(dp), intent(in), optional :: thresh_in, omega_in
+    integer, intent(in), optional :: rs_mode_in
+    logical, intent(in), optional :: show_prog_in
+
+    logical :: show_prog
+    real(dp) :: thresh, omega, Pmax_glob, Qab, Qcd, Qmax_all, dmax, w_q, val, pval, q_cut
+    integer :: rs_mode, ipair, jpair, ish, jsh, ksh, lsh, m
+    integer :: i0, j0, k0, l0, nba, nbb, nbc, nbd, ia, ib, ic, id, idx
+    integer :: mu, nu, la, si, nbas, last_pct
+    integer(i8) :: total_work, done_work
+    integer(i8), allocatable :: n_est(:)
+    real(dp), allocatable :: Pmax_sh(:,:), P_blk(:,:,:), K_blk(:,:,:), K_loc(:,:,:), q_buf(:)
+    type(eri_work_t) :: work_loc
+
+    thresh    = 1.0e-12_dp; if (present(thresh_in)) thresh = thresh_in
+    omega     = 0.0_dp;     if (present(omega_in)) omega = omega_in
+    rs_mode   = RS_FULL;    if (present(rs_mode_in)) rs_mode = rs_mode_in
+    show_prog = .false.;    if (present(show_prog_in)) show_prog = show_prog_in
+
+    nbas = env%nbasis
+    K_arr = 0.0_dp
+    if (.not. env%initialized .or. env%npair == 0 .or. nmat <= 0) then
+        if (show_prog) call showprog(100, 100)
+        return
+    end if
+
+    allocate(Pmax_sh(env%nshell, env%nshell), P_blk(nmat, nbas, nbas), K_blk(nmat, nbas, nbas))
+    K_blk = 0.0_dp
+    do nu = 1, nbas
+        do mu = 1, nbas
+            do m = 1, nmat
+                P_blk(m, mu, nu) = P_arr(mu, nu, m)
+            end do
+        end do
+    end do
+
+    Pmax_sh = 0.0_dp
+    Pmax_glob = 0.0_dp
+    do ish = 1, env%nshell
+        i0 = env%shells(ish)%bas_start; nba = env%shells(ish)%nbas
+        do jsh = 1, env%nshell
+            j0 = env%shells(jsh)%bas_start; nbb = env%shells(jsh)%nbas
+            pval = maxval(abs(P_blk(1:nmat, i0:i0+nba-1, j0:j0+nbb-1)))
+            Pmax_sh(ish, jsh) = pval
+            if (pval > Pmax_glob) Pmax_glob = pval
+        end do
+    end do
+    if (Pmax_glob == 0.0_dp) then
+        deallocate(Pmax_sh, P_blk, K_blk)
+        if (show_prog) call showprog(100, 100)
+        return
+    end if
+    Qmax_all = env%pairs(1)%Q_val
+
+    if (show_prog) then
+        allocate(n_est(env%npair))
+        q_cut = (thresh * 0.1_dp) / Pmax_glob
+        call estimate_pair_work(env, q_cut, n_est, total_work)
+        done_work = 0_i8
+        last_pct = 0
+        call showprog(0, 100)
+    else
+        allocate(n_est(1))
+        n_est = 0_i8
+        total_work = 0_i8
+        done_work = 0_i8
+        last_pct = 0
+    end if
+
+    !$OMP PARALLEL PRIVATE(ipair, jpair, ish, jsh, ksh, lsh, Qab, Qcd, dmax, &
+    !$OMP i0, j0, k0, l0, nba, nbb, nbc, nbd, w_q, ia, ib, ic, id, idx, mu, nu, la, si, &
+    !$OMP m, val, K_loc, q_buf, work_loc) &
+    !$OMP SHARED(env, nmat, P_blk, K_blk, Pmax_sh, Pmax_glob, Qmax_all, thresh, omega, rs_mode, nbas, &
+    !$OMP show_prog, n_est, total_work, done_work, last_pct) NUM_THREADS(nthreads)
+    call eri_work_init(work_loc, env%max_L)
+    allocate(q_buf((MAX_CART * MAX_CART)**2))
+    allocate(K_loc(nmat, nbas, nbas))
+    K_loc = 0.0_dp
+
+    !$OMP DO SCHEDULE(dynamic, 4)
+    do ipair = 1, env%npair
+        ish = env%pairs(ipair)%ish
+        jsh = env%pairs(ipair)%jsh
+        Qab = env%pairs(ipair)%Q_val
+        if (Qab * Qmax_all * Pmax_glob < thresh * 0.1_dp) then
+            if (show_prog) then
+                !$OMP CRITICAL (eri_kbatch_prog)
+                call update_pair_progress(n_est(ipair), total_work, done_work, last_pct)
+                !$OMP END CRITICAL (eri_kbatch_prog)
+            end if
+            cycle
+        end if
+
+        i0  = env%shells(ish)%bas_start
+        j0  = env%shells(jsh)%bas_start
+        nba = env%shells(ish)%nbas
+        nbb = env%shells(jsh)%nbas
+
+        do jpair = 1, ipair
+            Qcd = env%pairs(jpair)%Q_val
+            if (Qab * Qcd * Pmax_glob < thresh * 0.1_dp) exit
+
+            ksh = env%pairs(jpair)%ish
+            lsh = env%pairs(jpair)%jsh
+            dmax = max(Pmax_sh(ish, ksh), Pmax_sh(ish, lsh), Pmax_sh(jsh, ksh), Pmax_sh(jsh, lsh))
+            if (Qab * Qcd * dmax < thresh) cycle
+
+            call eri_shell_quartet_pair(env, env%pairs(ipair), env%pairs(jpair), q_buf, work_loc, omega, rs_mode)
+
+            k0  = env%shells(ksh)%bas_start
+            l0  = env%shells(lsh)%bas_start
+            nbc = env%shells(ksh)%nbas
+            nbd = env%shells(lsh)%nbas
+
+            w_q = 1.0_dp
+            if (ish == jsh) w_q = w_q * 0.5_dp
+            if (ksh == lsh) w_q = w_q * 0.5_dp
+            if (ipair == jpair) w_q = w_q * 0.5_dp
+
+            idx = 0
+            do id = 1, nbd
+                si = l0 + id - 1
+                do ic = 1, nbc
+                    la = k0 + ic - 1
+                    do ib = 1, nbb
+                        nu = j0 + ib - 1
+                        do ia = 1, nba
+                            idx = idx + 1
+                            val = w_q * q_buf(idx)
+                            if (abs(val) * dmax < thresh * 0.05_dp) cycle
+                            mu = i0 + ia - 1
+                            do m = 1, nmat
+                                K_loc(m, mu, la) = K_loc(m, mu, la) + val * P_blk(m, nu, si)
+                                K_loc(m, nu, la) = K_loc(m, nu, la) + val * P_blk(m, mu, si)
+                                K_loc(m, mu, si) = K_loc(m, mu, si) + val * P_blk(m, nu, la)
+                                K_loc(m, nu, si) = K_loc(m, nu, si) + val * P_blk(m, mu, la)
+                            end do
+                        end do
+                    end do
+                end do
+            end do
+        end do
+
+        if (show_prog) then
+            !$OMP CRITICAL (eri_kbatch_prog)
+            call update_pair_progress(n_est(ipair), total_work, done_work, last_pct)
+            !$OMP END CRITICAL (eri_kbatch_prog)
+        end if
+    end do
+    !$OMP END DO
+
+    !$OMP CRITICAL (eri_kbatch_accum)
+    K_blk = K_blk + K_loc
+    !$OMP END CRITICAL (eri_kbatch_accum)
+
+    deallocate(K_loc, q_buf)
+    call eri_work_free(work_loc)
+    !$OMP END PARALLEL
+
+    if (show_prog .and. last_pct < 100) call showprog(100, 100)
+    do la = 1, nbas
+        do mu = 1, nbas
+            do m = 1, nmat
+                K_arr(mu, la, m) = K_blk(m, mu, la) - K_blk(m, la, mu)
+            end do
+        end do
+    end do
+    deallocate(Pmax_sh, P_blk, K_blk, n_est)
+end subroutine eri_build_K_batch
 
 subroutine eri_build_JK_uhf(env, Ptot_in, Pa_in, Pb_in, J_mat, Ka_mat, Kb_mat, thresh_in, omega_in, rs_mode_in, show_prog_in)
     type(eri_env_t), intent(in) :: env

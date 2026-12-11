@@ -5980,12 +5980,14 @@ if (ifiletype==4) then
     write(*,*) " 0 Do not write charges (0.0000, NO_CHARGES)"
     write(*,*) " 1 Write atomic charges from loaded .chg/.pqr file [Default]"
     write(*,*) " 2 Calculate and write MMFF94 atomic charges"
+    write(*,*) " 3 Calculate and write AM1-BCC atomic charges"
+    write(*,*) " 4 Calculate and write ABCG2 atomic charges"
     read(*,"(a)") cchg
     if (trim(adjustl(cchg))=="") then
         ichgmode=1
     else
         read(cchg,*,iostat=ierr_r) isel_q
-        if (ierr_r==0.and.(isel_q==0.or.isel_q==1.or.isel_q==2)) then
+        if (ierr_r==0.and.(isel_q>=0.and.isel_q<=4)) then
             ichgmode=isel_q
         else
             ichgmode=1
@@ -5995,6 +5997,8 @@ else
     write(*,*) "Select atomic charges to write into .mol2 file:"
     write(*,*) " 0 Do not write charges (0.0000, NO_CHARGES)"
     write(*,*) " 1 Calculate and write MMFF94 atomic charges [Default]"
+    write(*,*) " 2 Calculate and write AM1-BCC atomic charges"
+    write(*,*) " 3 Calculate and write ABCG2 atomic charges"
     read(*,"(a)") cchg
     if (trim(adjustl(cchg))=="") then
         ichgmode=2
@@ -6002,6 +6006,10 @@ else
         read(cchg,*,iostat=ierr_r) isel_q
         if (ierr_r==0.and.isel_q==0) then
             ichgmode=0
+        else if (ierr_r==0.and.isel_q==2) then
+            ichgmode=3
+        else if (ierr_r==0.and.isel_q==3) then
+            ichgmode=4
         else
             ichgmode=2
         end if
@@ -6013,10 +6021,12 @@ end subroutine
 
 
 !!---------- Output current structure with perceived Sybyl types, bond orders,
-!!           and optional MMFF94/loaded partial charges to TRIPOS .mol2 file.
+!!           and optional MMFF94/AM1-BCC/ABCG2/loaded partial charges to TRIPOS .mol2 file.
 !! ichgmode = 0: NO_CHARGES (0.0000)
 !!          = 1: USER_CHARGES from a(:)%charge (.chg/.pqr)
 !!          = 2: USER_CHARGES from calculated MMFF94 partial charges
+!!          = 3: USER_CHARGES from calculated AM1-BCC partial charges
+!!          = 4: USER_CHARGES from calculated ABCG2 partial charges
 subroutine outmol2(outmol2name,ifileid,chgnet_in,ichgmode)
 use defvar
 implicit none
@@ -6038,6 +6048,16 @@ character(len=80) :: moltitle
 character(len=16) :: chgheader,moltype
 character(len=10) :: atm_lab,res_lab
 real*8 :: asize,bsize,csize,alpha,beta,gamma
+! AM1-BCC / ABCG2 work arrays (used only when ichgmode == 3 or 4)
+integer :: ibcc_ver,mult_bcc,mult_def,nbond_bcc,niter_bcc,warn_bcc,q_nat_bcc,n_miss_bcc,ierr_bcc
+integer :: fchg_bcc(ncenter),bcc_tid(ncenter),equiv_bcc(ncenter)
+real*8 :: q_am1(ncenter),q_shift_bcc(ncenter),q_raw_bcc(ncenter),q_bcc(ncenter)
+real*8 :: e_el_bcc,e_cr_bcc,e_tot_bcc
+logical :: scf_conv_bcc
+character(len=2) :: bcc_tname(0:62)
+character(len=10) :: bcc_mname
+integer,allocatable :: bi_bcc(:),bj_bcc(:),bo_bcc(:),bt_bcc(:)
+real*8,allocatable :: bval_bcc(:)
 
 do i=1,ncenter
     eleidx(i)=a(i)%index
@@ -6116,6 +6136,62 @@ else if (ichgmode==2) then
         write(*,"(a)") " Warning: One or more atoms could not be MMFF94-typed; writing 0.0000 charges (NO_CHARGES)."
         qout=0.0D0
         chgheader="NO_CHARGES"
+    end if
+else if (ichgmode==3 .or. ichgmode==4) then
+    if (ichgmode==4) then
+        ibcc_ver=2
+        bcc_mname="ABCG2"
+    else
+        ibcc_ver=1
+        bcc_mname="AM1-BCC"
+    end if
+    if (ifPBC/=0) then
+        write(*,"(a)") " Warning: "//trim(bcc_mname)//" does not support periodic systems; writing 0.0000 charges (NO_CHARGES)."
+        qout=0.0D0
+        chgheader="NO_CHARGES"
+    else
+        call am1bcc_default_mult(ncenter,eleidx,chgnet_in,mult_def)
+        if (loadmulti>0 .and. mod(loadmulti-mult_def,2)==0) then
+            mult_bcc=loadmulti
+        else
+            mult_bcc=mult_def
+        end if
+        allocate(bi_bcc(maxbond),bj_bcc(maxbond),bo_bcc(maxbond),bt_bcc(maxbond),bval_bcc(maxbond))
+        write(*,"(a)") " Running AM1 SCF and computing "//trim(bcc_mname)//" charges..."
+        if (use_conn_in) then
+            conn_dim=ncenter
+            call calcAM1BCC_engine(ibcc_ver,ncenter,eleidx,xyz_bohr,chgnet_in,mult_bcc,.true.,.false., &
+                 .true.,conn_dim,connmat,maxbond, &
+                 nbond_bcc,bi_bcc,bj_bcc,bo_bcc,fchg_bcc,bcc_tid,bcc_tname,bt_bcc,bval_bcc, &
+                 q_am1,q_shift_bcc,q_raw_bcc,q_bcc,equiv_bcc, &
+                 e_el_bcc,e_cr_bcc,e_tot_bcc,niter_bcc,scf_conv_bcc,warn_bcc,q_nat_bcc,n_miss_bcc,ierr_bcc)
+        else
+            conn_dim=1
+            call calcAM1BCC_engine(ibcc_ver,ncenter,eleidx,xyz_bohr,chgnet_in,mult_bcc,.true.,.false., &
+                 .false.,conn_dim,dummy_conn,maxbond, &
+                 nbond_bcc,bi_bcc,bj_bcc,bo_bcc,fchg_bcc,bcc_tid,bcc_tname,bt_bcc,bval_bcc, &
+                 q_am1,q_shift_bcc,q_raw_bcc,q_bcc,equiv_bcc, &
+                 e_el_bcc,e_cr_bcc,e_tot_bcc,niter_bcc,scf_conv_bcc,warn_bcc,q_nat_bcc,n_miss_bcc,ierr_bcc)
+        end if
+        if (ierr_bcc==0) then
+            qout(:)=q_bcc(:)
+            chgheader="USER_CHARGES"
+            call am1bcc_print_warnings_ver(ibcc_ver,ncenter,mult_bcc,chgnet_in,q_nat_bcc,warn_bcc,scf_conv_bcc,n_miss_bcc)
+            write(*,"(a)") " Note: Topological equivalence has been applied to the "//trim(bcc_mname)//" charges"
+        else
+            if (ierr_bcc==1) then
+                write(*,"(a)") " Warning: System contains element(s) unsupported by AM1; writing 0.0000 charges (NO_CHARGES)."
+            else if (ierr_bcc==2) then
+                write(*,"(a)") " Warning: Invalid electron count or charge/multiplicity for "//trim(bcc_mname)//"; writing 0.0000 charges (NO_CHARGES)."
+            else if (ierr_bcc==6) then
+                write(*,"(a)") " Warning: Insufficient memory for AM1 SCF calculation; writing 0.0000 charges (NO_CHARGES)."
+            else
+                write(*,"(a)") " Warning: "//trim(bcc_mname)//" calculation failed; writing 0.0000 charges (NO_CHARGES)."
+            end if
+            qout=0.0D0
+            chgheader="NO_CHARGES"
+        end if
+        deallocate(bi_bcc,bj_bcc,bo_bcc,bt_bcc,bval_bcc)
     end if
 else
     if (btest(warn_mask,1).or.btest(warn_mask,2).or.btest(warn_mask,3).or.btest(warn_mask,4)) then

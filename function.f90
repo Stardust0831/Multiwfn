@@ -2113,6 +2113,9 @@ else if (ifunc==2) then
 else if (ifunc==4) then
 	call calchessmat_orb(itype,iorbsel,x,y,z,value,grad,hess)
 	return
+else if ((ifunc==9.or.ifunc==10).and.ELFLOL_type==0.and.(ifunc==10.or.iKEDsel==0)) then !Original ELF/LOL
+	call calchessmat_ELF_LOL(itype,x,y,z,value,grad,hess,selELFLOL)
+	return
 else if (ifunc==11) then !Local information entropy
     call calchessmat_Shannon(1,x,y,z,value,grad,hess)
 	return
@@ -2148,21 +2151,17 @@ end if
 !For other functions aside from above ones, analytic Hessian or even gradient has not been realized
 if (ifunc==3) then
 	call calchessmat_lapl(1,x,y,z,value,grad,hess)
-else if (ifunc==9.or.ifunc==10) then
-	if (ELFLOL_type==0) then !Analytic gradient for original ELF/LOL
-		call calchessmat_ELF_LOL(1,x,y,z,value,grad,hess,selELFLOL)
-	else !Numerical gradient for other definitions of ELF/LOL
-		value=ELF_LOL(x,y,z,selELFLOL)
-		xadd=ELF_LOL(x+diff,y,z,selELFLOL)
-		xmin=ELF_LOL(x-diff,y,z,selELFLOL)
-		yadd=ELF_LOL(x,y+diff,z,selELFLOL)
-		ymin=ELF_LOL(x,y-diff,z,selELFLOL)
-		zadd=ELF_LOL(x,y,z+diff,selELFLOL)
-		zmin=ELF_LOL(x,y,z-diff,selELFLOL)
-		grad(1)=(xadd-xmin)/denom
-		grad(2)=(yadd-ymin)/denom
-		grad(3)=(zadd-zmin)/denom
-	end if
+else if (ifunc==9.or.ifunc==10) then !Numerical gradient for other definitions of ELF/LOL
+	value=ELF_LOL(x,y,z,selELFLOL)
+	xadd=ELF_LOL(x+diff,y,z,selELFLOL)
+	xmin=ELF_LOL(x-diff,y,z,selELFLOL)
+	yadd=ELF_LOL(x,y+diff,z,selELFLOL)
+	ymin=ELF_LOL(x,y-diff,z,selELFLOL)
+	zadd=ELF_LOL(x,y,z+diff,selELFLOL)
+	zmin=ELF_LOL(x,y,z-diff,selELFLOL)
+	grad(1)=(xadd-xmin)/denom
+	grad(2)=(yadd-ymin)/denom
+	grad(3)=(zadd-zmin)/denom
 else !User general interface to calculate value for all other functions
 	value=calcfuncall(ifunc,x,y,z)
 	xadd=calcfuncall(ifunc,x+diff,y,z)
@@ -2195,44 +2194,25 @@ if (itype==2) then
 		hess(3,2)=hess(2,3)
 		hess(3,1)=hess(1,3)
 		return !Do not do below procedures to generate pure numerical Hessian
-	else if (ifunc==9.or.ifunc==10) then !ELF, LOL
-		if (ELFLOL_type==0) then !Use semi-analytic for Hessian of original ELF/LOL
-			call calchessmat_ELF_LOL(1,x+diff,y,z,tmpval,gradaddx,hess,selELFLOL)
-			call calchessmat_ELF_LOL(1,x-diff,y,z,tmpval,gradminx,hess,selELFLOL)
-			call calchessmat_ELF_LOL(1,x,y+diff,z,tmpval,gradaddy,hess,selELFLOL)
-			call calchessmat_ELF_LOL(1,x,y-diff,z,tmpval,gradminy,hess,selELFLOL)
-			call calchessmat_ELF_LOL(1,x,y,z+diff,tmpval,gradaddz,hess,selELFLOL)
-			call calchessmat_ELF_LOL(1,x,y,z-diff,tmpval,gradminz,hess,selELFLOL)
-			hess(1,1)=(gradaddx(1)-gradminx(1))/denom
-			hess(2,2)=(gradaddy(2)-gradminy(2))/denom
-			hess(3,3)=(gradaddz(3)-gradminz(3))/denom
-			hess(1,2)=(gradaddy(1)-gradminy(1))/denom
-			hess(2,3)=(gradaddz(2)-gradminz(2))/denom
-			hess(1,3)=(gradaddz(1)-gradminz(1))/denom
-			hess(2,1)=hess(1,2)
-			hess(3,2)=hess(2,3)
-			hess(3,1)=hess(1,3)
-			return
-		else !For other definitions of ELF/LOL, use pure numerical Hessian
-			xaddxadd=ELF_LOL(x+2D0*diff,y,z,selELFLOL)
-			xminxmin=ELF_LOL(x-2D0*diff,y,z,selELFLOL)
-			yaddyadd=ELF_LOL(x,y+2D0*diff,z,selELFLOL)
-			yminymin=ELF_LOL(x,y-2D0*diff,z,selELFLOL)
-			zaddzadd=ELF_LOL(x,y,z+2D0*diff,selELFLOL)
-			zminzmin=ELF_LOL(x,y,z-2D0*diff,selELFLOL)
-			xaddyadd=ELF_LOL(x+diff,y+diff,z,selELFLOL)
-			xminyadd=ELF_LOL(x-diff,y+diff,z,selELFLOL)
-			xaddymin=ELF_LOL(x+diff,y-diff,z,selELFLOL)
-			xminymin=ELF_LOL(x-diff,y-diff,z,selELFLOL)
-			yaddzadd=ELF_LOL(x,y+diff,z+diff,selELFLOL)
-			yminzadd=ELF_LOL(x,y-diff,z+diff,selELFLOL)
-			yaddzmin=ELF_LOL(x,y+diff,z-diff,selELFLOL)
-			yminzmin=ELF_LOL(x,y-diff,z-diff,selELFLOL)
-			xaddzadd=ELF_LOL(x+diff,y,z+diff,selELFLOL)
-			xminzadd=ELF_LOL(x-diff,y,z+diff,selELFLOL)
-			xaddzmin=ELF_LOL(x+diff,y,z-diff,selELFLOL)
-			xminzmin=ELF_LOL(x-diff,y,z-diff,selELFLOL)
-		end if
+	else if (ifunc==9.or.ifunc==10) then !For other definitions of ELF/LOL, use pure numerical Hessian
+		xaddxadd=ELF_LOL(x+2D0*diff,y,z,selELFLOL)
+		xminxmin=ELF_LOL(x-2D0*diff,y,z,selELFLOL)
+		yaddyadd=ELF_LOL(x,y+2D0*diff,z,selELFLOL)
+		yminymin=ELF_LOL(x,y-2D0*diff,z,selELFLOL)
+		zaddzadd=ELF_LOL(x,y,z+2D0*diff,selELFLOL)
+		zminzmin=ELF_LOL(x,y,z-2D0*diff,selELFLOL)
+		xaddyadd=ELF_LOL(x+diff,y+diff,z,selELFLOL)
+		xminyadd=ELF_LOL(x-diff,y+diff,z,selELFLOL)
+		xaddymin=ELF_LOL(x+diff,y-diff,z,selELFLOL)
+		xminymin=ELF_LOL(x-diff,y-diff,z,selELFLOL)
+		yaddzadd=ELF_LOL(x,y+diff,z+diff,selELFLOL)
+		yminzadd=ELF_LOL(x,y-diff,z+diff,selELFLOL)
+		yaddzmin=ELF_LOL(x,y+diff,z-diff,selELFLOL)
+		yminzmin=ELF_LOL(x,y-diff,z-diff,selELFLOL)
+		xaddzadd=ELF_LOL(x+diff,y,z+diff,selELFLOL)
+		xminzadd=ELF_LOL(x-diff,y,z+diff,selELFLOL)
+		xaddzmin=ELF_LOL(x+diff,y,z-diff,selELFLOL)
+		xminzmin=ELF_LOL(x-diff,y,z-diff,selELFLOL)
 	else !User general interface to calculate for all other functions
 		xaddxadd=calcfuncall(ifunc,x+2D0*diff,y,z)
 		xminxmin=calcfuncall(ifunc,x-2D0*diff,y,z)
@@ -3242,171 +3222,413 @@ end function
 
 
 
-!!------ Calculate ELF/LOL, its gradient and Hessian matrix (not supported yet)
+!!------ Calculate ELF/LOL, its gradient and Hessian matrix
 !funsel="ELF" or "LOL"
 !itype=1 Only calculate value and gradient, not Hessian
-!itype=2 Calculate value, gradient and Hessian (Not available)
+!itype=2 Calculate value, gradient and Hessian
 subroutine calchessmat_ELF_LOL(itype,x,y,z,value,grad,hess,funsel)
 use util
-integer itype
+integer itype,i,ia,ib,ic,ik
 real*8 x,y,z,value,grad(3),hess(3,3),MOoccnow
 real*8 wfnval(nmo),wfnderv(3,nmo),wfnhess(3,3,nmo),wfntens3(3,3,3,nmo)
-real*8 rho,gradrho(3),hessrho(3,3),Dh,gradDh(3),hessDh(3,3),Ts,gradTs(3),hessTs(3,3),Wei,gradWei(3),hessWei(3,3)
-real*8 rhoa,rhob,gradrhoa(3),gradrhob(3),hessrhoa(3,3),hessrhob(3,3),Dha,Dhb,gradDha(3),gradDhb(3),Weia,Weib,gradWeia(3),gradWeib(3)
-real*8 :: Fc=2.871234000D0 !Fermi constant = (3/10)*(3*Pi^2)**(2/3) = 2.871234, 1/2.871234=0.34828
-real*8 :: Fc_pol=4.557799872D0 !Fermi constant for spin polarized = (3/10)*(6*Pi^2)**(2/3) = 4.5578, 1/4.5578=0.2194
-real*8 :: corrELF=1D-5
+real*8 rho,gradrho(3),hessrho(3,3),tens3rho(3,3,3)
+real*8 Dh,gradDh(3),hessDh(3,3),Ts,gradTs(3),hessTs(3,3),Wei,gradWei(3),hessWei(3,3)
+real*8 rhoa,rhob,gradrhoa(3),gradrhob(3),hessrhoa(3,3),hessrhob(3,3),tens3rhoa(3,3,3),tens3rhob(3,3,3)
+real*8 Dha,Dhb,gradDha(3),gradDhb(3),hessDha(3,3),hessDhb(3,3)
+real*8 Weia,Weib,gradWeia(3),gradWeib(3),hessWeia(3,3),hessWeib(3,3)
+real*8 D,gradD(3),hessD(3,3),chi,gradchi(3),hesschi(3,3)
+real*8 r,gradr(3),hessr(3,3),df,d2f,corrELF
+real*8 rho13,rho23,invrho,invrho2,svec(3),svec2(3),tmpval
+real*8,parameter :: Fc=2.871234000D0 !Fermi constant = (3/10)*(3*Pi^2)**(2/3) = 2.871234, 1/2.871234=0.34828
+real*8,parameter :: Fc_pol=4.557799872D0 !Fermi constant for spin polarized = (3/10)*(6*Pi^2)**(2/3) = 4.5578, 1/4.5578=0.2194
+real*8,parameter :: rhocut=1D-50
 character funsel*3
+
+value=0D0
+grad=0D0
+if (itype==2) hess=0D0
+corrELF=0D0
+if (ELF_addminimal==1) corrELF=1D-5
 
 if (itype==1) call orbderv(4,1,nmo,x,y,z,wfnval,wfnderv,wfnhess) !Get Hessian of GTF, needn't 3-order tensor
 if (itype==2) call orbderv(5,1,nmo,x,y,z,wfnval,wfnderv,wfnhess,wfntens3)
+
+!Calculate positive-definite kinetic energy density Ts and its derivatives (common to spin-unpolarized and spin-polarized cases)
+Ts=0D0
+gradTs=0D0
+if (itype==2) hessTs=0D0
+do i=1,nmo
+	if (MOocc(i)==0D0) cycle
+	Ts=Ts+MOocc(i)*(wfnderv(1,i)**2+wfnderv(2,i)**2+wfnderv(3,i)**2)
+	do ia=1,3
+		gradTs(ia)=gradTs(ia)+MOocc(i)*(wfnderv(1,i)*wfnhess(ia,1,i)+wfnderv(2,i)*wfnhess(ia,2,i)+wfnderv(3,i)*wfnhess(ia,3,i))
+	end do
+	if (itype==2) then
+		do ia=1,3
+			do ib=ia,3
+				hessTs(ia,ib)=hessTs(ia,ib)+MOocc(i)*( &
+					wfnhess(ia,1,i)*wfnhess(ib,1,i)+wfnhess(ia,2,i)*wfnhess(ib,2,i)+wfnhess(ia,3,i)*wfnhess(ib,3,i) + &
+					wfnderv(1,i)*wfntens3(ia,ib,1,i)+wfnderv(2,i)*wfntens3(ia,ib,2,i)+wfnderv(3,i)*wfntens3(ia,ib,3,i) )
+			end do
+		end do
+	end if
+end do
+Ts=Ts/2D0
+if (itype==2) then
+	hessTs(2,1)=hessTs(1,2)
+	hessTs(3,1)=hessTs(1,3)
+	hessTs(3,2)=hessTs(2,3)
+end if
+
+Dh=0D0
+gradDh=0D0
+hessDh=0D0
+Wei=0D0
+gradWei=0D0
+hessWei=0D0
 
 !Spin-unpolarized case
 if (wfntype==0.or.wfntype==3) then
 	rho=0D0
 	gradrho=0D0
-	Ts=0D0
-	gradTs=0D0
+	if (funsel=="ELF".or.itype==2) hessrho=0D0
+	if (funsel=="ELF".and.itype==2) tens3rho=0D0
 	do i=1,nmo
+		if (MOocc(i)==0D0) cycle
 		rho=rho+MOocc(i)*wfnval(i)**2
 		gradrho(:)=gradrho(:)+MOocc(i)*wfnval(i)*wfnderv(:,i)
-		Ts=Ts+MOocc(i)*(sum(wfnderv(:,i)**2))
+		if (funsel=="ELF".or.itype==2) then
+			do ia=1,3
+				do ib=ia,3
+					hessrho(ia,ib)=hessrho(ia,ib)+MOocc(i)*(wfnderv(ia,i)*wfnderv(ib,i)+wfnval(i)*wfnhess(ia,ib,i))
+				end do
+			end do
+		end if
+		if (funsel=="ELF".and.itype==2) then
+			do ia=1,3
+				do ib=ia,3
+					do ic=ib,3
+						tens3rho(ia,ib,ic)=tens3rho(ia,ib,ic)+MOocc(i)*( &
+							wfnderv(ia,i)*wfnhess(ib,ic,i)+wfnderv(ib,i)*wfnhess(ia,ic,i)+ &
+							wfnderv(ic,i)*wfnhess(ia,ib,i)+wfnval(i)*wfntens3(ia,ib,ic,i) )
+					end do
+				end do
+			end do
+		end if
 	end do
-	gradrho=2*gradrho
-	Ts=Ts/2D0
-	Dh=Fc*rho**(5D0/3D0)
-	gradDh(:)=5D0/3D0*Fc*rho**(2D0/3D0)*gradrho(:)
-	do i=1,nmo
-		gradTs(1)=gradTs(1)+MOocc(i)*(wfnderv(1,i)*wfnhess(1,1,i)+wfnderv(2,i)*wfnhess(1,2,i)+wfnderv(3,i)*wfnhess(1,3,i))
-		gradTs(2)=gradTs(2)+MOocc(i)*(wfnderv(2,i)*wfnhess(2,2,i)+wfnderv(1,i)*wfnhess(2,1,i)+wfnderv(3,i)*wfnhess(2,3,i))
-		gradTs(3)=gradTs(3)+MOocc(i)*(wfnderv(3,i)*wfnhess(3,3,i)+wfnderv(1,i)*wfnhess(3,1,i)+wfnderv(2,i)*wfnhess(3,2,i))
-	end do
-	if (funsel=="ELF") then
-		!Calculate Hessian for rho
-		hessrho(1,1)=2*sum( MOocc(1:nmo)*( wfnderv(1,1:nmo)**2 + wfnval(1:nmo)*wfnhess(1,1,1:nmo) ) )
-		hessrho(2,2)=2*sum( MOocc(1:nmo)*( wfnderv(2,1:nmo)**2 + wfnval(1:nmo)*wfnhess(2,2,1:nmo) ) )
-		hessrho(3,3)=2*sum( MOocc(1:nmo)*( wfnderv(3,1:nmo)**2 + wfnval(1:nmo)*wfnhess(3,3,1:nmo) ) )
-		hessrho(1,2)=2*sum( MOocc(1:nmo)*( wfnderv(1,1:nmo)*wfnderv(2,1:nmo)+wfnhess(1,2,1:nmo)*wfnval(1:nmo) ) )
-		hessrho(2,3)=2*sum( MOocc(1:nmo)*( wfnderv(2,1:nmo)*wfnderv(3,1:nmo)+wfnhess(2,3,1:nmo)*wfnval(1:nmo) ) )
-		hessrho(1,3)=2*sum( MOocc(1:nmo)*( wfnderv(1,1:nmo)*wfnderv(3,1:nmo)+wfnhess(1,3,1:nmo)*wfnval(1:nmo) ) )
+	gradrho=2D0*gradrho
+	if (funsel=="ELF".or.itype==2) then
+		hessrho=2D0*hessrho
 		hessrho(2,1)=hessrho(1,2)
 		hessrho(3,1)=hessrho(1,3)
 		hessrho(3,2)=hessrho(2,3)
-		!Calculate Weizsacker functional and its derivatives
-		Wei=sum(gradrho(:)**2)/8D0/rho
-		D=Ts-Wei+corrELF
-		chi=D/Dh
-		value=1D0/(1D0+chi**2)
-		gradWei(1)= 0.25D0/rho*( gradrho(1)*hessrho(1,1)+gradrho(2)*hessrho(1,2)+gradrho(3)*hessrho(1,3) ) - wei/rho*gradrho(1)
-		gradWei(2)= 0.25D0/rho*( gradrho(2)*hessrho(2,2)+gradrho(1)*hessrho(2,1)+gradrho(3)*hessrho(2,3) ) - wei/rho*gradrho(2)
-		gradWei(3)= 0.25D0/rho*( gradrho(3)*hessrho(3,3)+gradrho(2)*hessrho(3,2)+gradrho(1)*hessrho(3,1) ) - wei/rho*gradrho(3)
-		chidx=(gradTs(1)-gradWei(1))/Dh - gradDh(1)/Dh**2 *D
-		chidy=(gradTs(2)-gradWei(2))/Dh - gradDh(2)/Dh**2 *D
-		chidz=(gradTs(3)-gradWei(3))/Dh - gradDh(3)/Dh**2 *D
-		grad(1)=-2D0*chi/(1+chi**2)**2 * chidx
-		grad(2)=-2D0*chi/(1+chi**2)**2 * chidy
-		grad(3)=-2D0*chi/(1+chi**2)**2 * chidz
-	else if (funsel=="LOL") then
-		value=1D0/(1D0+Ts/Dh)
-		tmp=-1D0/Dh/(1D0+Ts/Dh)**2
-		grad(1)=tmp*(gradTs(1)-Ts/Dh*gradDh(1))
-		grad(2)=tmp*(gradTs(2)-Ts/Dh*gradDh(2))
-		grad(3)=tmp*(gradTs(3)-Ts/Dh*gradDh(3))
 	end if
+	if (funsel=="ELF".and.itype==2) then
+		do ia=1,3
+			do ib=ia,3
+				do ic=ib,3
+					tmpval=2D0*tens3rho(ia,ib,ic)
+					tens3rho(ia,ib,ic)=tmpval
+					tens3rho(ia,ic,ib)=tmpval
+					tens3rho(ib,ia,ic)=tmpval
+					tens3rho(ib,ic,ia)=tmpval
+					tens3rho(ic,ia,ib)=tmpval
+					tens3rho(ic,ib,ia)=tmpval
+				end do
+			end do
+		end do
+	end if
+	if (rho<=rhocut) return
+
+	!Calculate Thomas-Fermi kinetic energy density Dh and its derivatives
+	rho13=rho**(1D0/3D0)
+	rho23=rho13*rho13
+	Dh=Fc*rho*rho23
+	gradDh(:)=(5D0/3D0)*Fc*rho23*gradrho(:)
+	if (itype==2) then
+		do ia=1,3
+			do ib=ia,3
+				hessDh(ia,ib)=(5D0/3D0)*Fc*( (2D0/3D0)/rho13*gradrho(ia)*gradrho(ib) + rho23*hessrho(ia,ib) )
+			end do
+		end do
+		hessDh(2,1)=hessDh(1,2)
+		hessDh(3,1)=hessDh(1,3)
+		hessDh(3,2)=hessDh(2,3)
+	end if
+
+	!Calculate Weizsacker functional and its derivatives
+	if (funsel=="ELF") then
+		invrho=1D0/rho
+		invrho2=invrho*invrho
+		Wei=sum(gradrho(:)**2)*0.125D0*invrho
+		do ia=1,3
+			svec(ia)=gradrho(1)*hessrho(1,ia)+gradrho(2)*hessrho(2,ia)+gradrho(3)*hessrho(3,ia)
+			gradWei(ia)=0.25D0*invrho*svec(ia) - Wei*invrho*gradrho(ia)
+		end do
+		if (itype==2) then
+			do ia=1,3
+				do ib=ia,3
+					tmpval=0D0
+					do ik=1,3
+						tmpval=tmpval + hessrho(ik,ia)*hessrho(ik,ib) + gradrho(ik)*tens3rho(ik,ia,ib)
+					end do
+					hessWei(ia,ib)=0.25D0*invrho*tmpval - 0.25D0*invrho2*(gradrho(ia)*svec(ib)+gradrho(ib)*svec(ia)) &
+						+ 2D0*Wei*invrho2*gradrho(ia)*gradrho(ib) - Wei*invrho*hessrho(ia,ib)
+				end do
+			end do
+			hessWei(2,1)=hessWei(1,2)
+			hessWei(3,1)=hessWei(1,3)
+			hessWei(3,2)=hessWei(2,3)
+		end if
+	end if
+
 !Spin-polarized case
 else if (wfntype==1.or.wfntype==2.or.wfntype==4) then
 	rhoa=0D0
 	rhob=0D0
 	gradrhoa=0D0
 	gradrhob=0D0
-	Ts=0D0
-	gradTs=0D0
+	if (funsel=="ELF".or.itype==2) then
+		hessrhoa=0D0
+		hessrhob=0D0
+	end if
+	if (funsel=="ELF".and.itype==2) then
+		tens3rhoa=0D0
+		tens3rhob=0D0
+	end if
 	do i=1,nmo
+		if (MOocc(i)==0D0) cycle
 		MOoccnow=MOocc(i)
-		if (MOtype(i)==0) MOoccnow=MOocc(i)/2D0
+		if (MOtype(i)==0) MOoccnow=MOocc(i)/2D0 !Doubly occupied, present when wfntype==2 (ROHF), alpha and beta get half part
 		if (MOtype(i)==1.or.MOtype(i)==0) then
 			rhoa=rhoa+MOoccnow*wfnval(i)**2
 			gradrhoa(:)=gradrhoa(:)+MOoccnow*wfnval(i)*wfnderv(:,i)
+			if (funsel=="ELF".or.itype==2) then
+				do ia=1,3
+					do ib=ia,3
+						hessrhoa(ia,ib)=hessrhoa(ia,ib)+MOoccnow*(wfnderv(ia,i)*wfnderv(ib,i)+wfnval(i)*wfnhess(ia,ib,i))
+					end do
+				end do
+			end if
+			if (funsel=="ELF".and.itype==2) then
+				do ia=1,3
+					do ib=ia,3
+						do ic=ib,3
+							tens3rhoa(ia,ib,ic)=tens3rhoa(ia,ib,ic)+MOoccnow*( &
+								wfnderv(ia,i)*wfnhess(ib,ic,i)+wfnderv(ib,i)*wfnhess(ia,ic,i)+ &
+								wfnderv(ic,i)*wfnhess(ia,ib,i)+wfnval(i)*wfntens3(ia,ib,ic,i) )
+						end do
+					end do
+				end do
+			end if
 		end if
 		if (MOtype(i)==2.or.MOtype(i)==0) then
 			rhob=rhob+MOoccnow*wfnval(i)**2
-			gradrhob(:)=gradrhob(:)+MOoccnow*wfnval(i)*wfnderv(:,i)			
+			gradrhob(:)=gradrhob(:)+MOoccnow*wfnval(i)*wfnderv(:,i)
+			if (funsel=="ELF".or.itype==2) then
+				do ia=1,3
+					do ib=ia,3
+						hessrhob(ia,ib)=hessrhob(ia,ib)+MOoccnow*(wfnderv(ia,i)*wfnderv(ib,i)+wfnval(i)*wfnhess(ia,ib,i))
+					end do
+				end do
+			end if
+			if (funsel=="ELF".and.itype==2) then
+				do ia=1,3
+					do ib=ia,3
+						do ic=ib,3
+							tens3rhob(ia,ib,ic)=tens3rhob(ia,ib,ic)+MOoccnow*( &
+								wfnderv(ia,i)*wfnhess(ib,ic,i)+wfnderv(ib,i)*wfnhess(ia,ic,i)+ &
+								wfnderv(ic,i)*wfnhess(ia,ib,i)+wfnval(i)*wfntens3(ia,ib,ic,i) )
+						end do
+					end do
+				end do
+			end if
 		end if
-		Ts=Ts+MOocc(i)*(sum(wfnderv(:,i)**2))
 	end do
-	gradrhoa=2*gradrhoa
-	gradrhob=2*gradrhob
-	Ts=Ts/2D0
-	Dha=Fc_pol*rhoa**(5D0/3D0)
-	Dhb=Fc_pol*rhob**(5D0/3D0)
-	Dh=Dha+Dhb
-	gradDha(:)=5D0/3D0*Fc_pol*rhoa**(2D0/3D0)*gradrhoa(:)
-	gradDhb(:)=5D0/3D0*Fc_pol*rhob**(2D0/3D0)*gradrhob(:)
-	gradDh=gradDha+gradDhb
-	do i=1,nmo
-		gradTs(1)=gradTs(1)+MOocc(i)*(wfnderv(1,i)*wfnhess(1,1,i)+wfnderv(2,i)*wfnhess(1,2,i)+wfnderv(3,i)*wfnhess(1,3,i))
-		gradTs(2)=gradTs(2)+MOocc(i)*(wfnderv(2,i)*wfnhess(2,2,i)+wfnderv(1,i)*wfnhess(2,1,i)+wfnderv(3,i)*wfnhess(2,3,i))
-		gradTs(3)=gradTs(3)+MOocc(i)*(wfnderv(3,i)*wfnhess(3,3,i)+wfnderv(1,i)*wfnhess(3,1,i)+wfnderv(2,i)*wfnhess(3,2,i))
-	end do
-	
-	if (funsel=="ELF") then
-! 		Calculate Hessian for rho
-		hessrhoa=0D0
-		hessrhob=0D0
-		do i=1,nmo
-			MOoccnow=MOocc(i)
-			if (MOtype(i)==0) MOoccnow=MOocc(i)/2D0 !double occupied, present when wfntype==2 (ROHF), alpha and beta get half part
-			if (MOtype(i)==1.or.MOtype(i)==0) then
-				hessrhoa(1,1)=hessrhoa(1,1)+MOoccnow*( wfnderv(1,i)**2 + wfnval(i)*wfnhess(1,1,i) )
-				hessrhoa(2,2)=hessrhoa(2,2)+MOoccnow*( wfnderv(2,i)**2 + wfnval(i)*wfnhess(2,2,i) )
-				hessrhoa(3,3)=hessrhoa(3,3)+MOoccnow*( wfnderv(3,i)**2 + wfnval(i)*wfnhess(3,3,i) )
-				hessrhoa(1,2)=hessrhoa(1,2)+MOoccnow*( wfnderv(1,i)*wfnderv(2,i)+wfnhess(1,2,i)*wfnval(i) )
-				hessrhoa(2,3)=hessrhoa(2,3)+MOoccnow*( wfnderv(2,i)*wfnderv(3,i)+wfnhess(2,3,i)*wfnval(i) )
-				hessrhoa(1,3)=hessrhoa(1,3)+MOoccnow*( wfnderv(1,i)*wfnderv(3,i)+wfnhess(1,3,i)*wfnval(i) )
-			end if
-			if (MOtype(i)==2.or.MOtype(i)==0) then
-				hessrhob(1,1)=hessrhob(1,1)+MOoccnow*( wfnderv(1,i)**2 + wfnval(i)*wfnhess(1,1,i) )
-				hessrhob(2,2)=hessrhob(2,2)+MOoccnow*( wfnderv(2,i)**2 + wfnval(i)*wfnhess(2,2,i) )
-				hessrhob(3,3)=hessrhob(3,3)+MOoccnow*( wfnderv(3,i)**2 + wfnval(i)*wfnhess(3,3,i) )
-				hessrhob(1,2)=hessrhob(1,2)+MOoccnow*( wfnderv(1,i)*wfnderv(2,i)+wfnhess(1,2,i)*wfnval(i) )
-				hessrhob(2,3)=hessrhob(2,3)+MOoccnow*( wfnderv(2,i)*wfnderv(3,i)+wfnhess(2,3,i)*wfnval(i) )
-				hessrhob(1,3)=hessrhob(1,3)+MOoccnow*( wfnderv(1,i)*wfnderv(3,i)+wfnhess(1,3,i)*wfnval(i) )
-			end if
-		end do
-		hessrhoa=hessrhoa*2
-		hessrhob=hessrhob*2
+	gradrhoa=2D0*gradrhoa
+	gradrhob=2D0*gradrhob
+	if (funsel=="ELF".or.itype==2) then
+		hessrhoa=2D0*hessrhoa
+		hessrhob=2D0*hessrhob
 		hessrhoa(2,1)=hessrhoa(1,2)
 		hessrhoa(3,1)=hessrhoa(1,3)
 		hessrhoa(3,2)=hessrhoa(2,3)
 		hessrhob(2,1)=hessrhob(1,2)
 		hessrhob(3,1)=hessrhob(1,3)
 		hessrhob(3,2)=hessrhob(2,3)
-! 		!Calculate Weizsacker functional and its derivatives
-		Weia=sum(gradrhoa(:)**2)/8D0/rhoa
-		Weib=sum(gradrhob(:)**2)/8D0/rhob
+	end if
+	if (funsel=="ELF".and.itype==2) then
+		do ia=1,3
+			do ib=ia,3
+				do ic=ib,3
+					tmpval=2D0*tens3rhoa(ia,ib,ic)
+					tens3rhoa(ia,ib,ic)=tmpval
+					tens3rhoa(ia,ic,ib)=tmpval
+					tens3rhoa(ib,ia,ic)=tmpval
+					tens3rhoa(ib,ic,ia)=tmpval
+					tens3rhoa(ic,ia,ib)=tmpval
+					tens3rhoa(ic,ib,ia)=tmpval
+					tmpval=2D0*tens3rhob(ia,ib,ic)
+					tens3rhob(ia,ib,ic)=tmpval
+					tens3rhob(ia,ic,ib)=tmpval
+					tens3rhob(ib,ia,ic)=tmpval
+					tens3rhob(ib,ic,ia)=tmpval
+					tens3rhob(ic,ia,ib)=tmpval
+					tens3rhob(ic,ib,ia)=tmpval
+				end do
+			end do
+		end do
+	end if
+
+	!Alpha spin contribution to Dh and Weizsacker functional
+	Dha=0D0
+	gradDha=0D0
+	hessDha=0D0
+	Weia=0D0
+	gradWeia=0D0
+	hessWeia=0D0
+	if (rhoa>rhocut) then
+		rho13=rhoa**(1D0/3D0)
+		rho23=rho13*rho13
+		Dha=Fc_pol*rhoa*rho23
+		gradDha(:)=(5D0/3D0)*Fc_pol*rho23*gradrhoa(:)
+		if (itype==2) then
+			do ia=1,3
+				do ib=ia,3
+					hessDha(ia,ib)=(5D0/3D0)*Fc_pol*( (2D0/3D0)/rho13*gradrhoa(ia)*gradrhoa(ib) + rho23*hessrhoa(ia,ib) )
+				end do
+			end do
+			hessDha(2,1)=hessDha(1,2)
+			hessDha(3,1)=hessDha(1,3)
+			hessDha(3,2)=hessDha(2,3)
+		end if
+		if (funsel=="ELF") then
+			invrho=1D0/rhoa
+			invrho2=invrho*invrho
+			Weia=sum(gradrhoa(:)**2)*0.125D0*invrho
+			do ia=1,3
+				svec(ia)=gradrhoa(1)*hessrhoa(1,ia)+gradrhoa(2)*hessrhoa(2,ia)+gradrhoa(3)*hessrhoa(3,ia)
+				gradWeia(ia)=0.25D0*invrho*svec(ia) - Weia*invrho*gradrhoa(ia)
+			end do
+			if (itype==2) then
+				do ia=1,3
+					do ib=ia,3
+						tmpval=0D0
+						do ik=1,3
+							tmpval=tmpval + hessrhoa(ik,ia)*hessrhoa(ik,ib) + gradrhoa(ik)*tens3rhoa(ik,ia,ib)
+						end do
+						hessWeia(ia,ib)=0.25D0*invrho*tmpval - 0.25D0*invrho2*(gradrhoa(ia)*svec(ib)+gradrhoa(ib)*svec(ia)) &
+							+ 2D0*Weia*invrho2*gradrhoa(ia)*gradrhoa(ib) - Weia*invrho*hessrhoa(ia,ib)
+					end do
+				end do
+				hessWeia(2,1)=hessWeia(1,2)
+				hessWeia(3,1)=hessWeia(1,3)
+				hessWeia(3,2)=hessWeia(2,3)
+			end if
+		end if
+	end if
+
+	!Beta spin contribution to Dh and Weizsacker functional
+	Dhb=0D0
+	gradDhb=0D0
+	hessDhb=0D0
+	Weib=0D0
+	gradWeib=0D0
+	hessWeib=0D0
+	if (rhob>rhocut) then
+		rho13=rhob**(1D0/3D0)
+		rho23=rho13*rho13
+		Dhb=Fc_pol*rhob*rho23
+		gradDhb(:)=(5D0/3D0)*Fc_pol*rho23*gradrhob(:)
+		if (itype==2) then
+			do ia=1,3
+				do ib=ia,3
+					hessDhb(ia,ib)=(5D0/3D0)*Fc_pol*( (2D0/3D0)/rho13*gradrhob(ia)*gradrhob(ib) + rho23*hessrhob(ia,ib) )
+				end do
+			end do
+			hessDhb(2,1)=hessDhb(1,2)
+			hessDhb(3,1)=hessDhb(1,3)
+			hessDhb(3,2)=hessDhb(2,3)
+		end if
+		if (funsel=="ELF") then
+			invrho=1D0/rhob
+			invrho2=invrho*invrho
+			Weib=sum(gradrhob(:)**2)*0.125D0*invrho
+			do ia=1,3
+				svec2(ia)=gradrhob(1)*hessrhob(1,ia)+gradrhob(2)*hessrhob(2,ia)+gradrhob(3)*hessrhob(3,ia)
+				gradWeib(ia)=0.25D0*invrho*svec2(ia) - Weib*invrho*gradrhob(ia)
+			end do
+			if (itype==2) then
+				do ia=1,3
+					do ib=ia,3
+						tmpval=0D0
+						do ik=1,3
+							tmpval=tmpval + hessrhob(ik,ia)*hessrhob(ik,ib) + gradrhob(ik)*tens3rhob(ik,ia,ib)
+						end do
+						hessWeib(ia,ib)=0.25D0*invrho*tmpval - 0.25D0*invrho2*(gradrhob(ia)*svec2(ib)+gradrhob(ib)*svec2(ia)) &
+							+ 2D0*Weib*invrho2*gradrhob(ia)*gradrhob(ib) - Weib*invrho*hessrhob(ia,ib)
+					end do
+				end do
+				hessWeib(2,1)=hessWeib(1,2)
+				hessWeib(3,1)=hessWeib(1,3)
+				hessWeib(3,2)=hessWeib(2,3)
+			end if
+		end if
+	end if
+
+	Dh=Dha+Dhb
+	gradDh=gradDha+gradDhb
+	if (itype==2) hessDh=hessDha+hessDhb
+	if (funsel=="ELF") then
 		Wei=Weia+Weib
-		D=Ts-Wei+corrELF
-		chi=D/Dh
-		value=1D0/(1D0+chi**2)
-		gradWeia(1)= 0.25D0/rhoa*( gradrhoa(1)*hessrhoa(1,1)+gradrhoa(2)*hessrhoa(1,2)+gradrhoa(3)*hessrhoa(1,3) ) - weia/rhoa*gradrhoa(1)
-		gradWeia(2)= 0.25D0/rhoa*( gradrhoa(2)*hessrhoa(2,2)+gradrhoa(1)*hessrhoa(2,1)+gradrhoa(3)*hessrhoa(2,3) ) - weia/rhoa*gradrhoa(2)
-		gradWeia(3)= 0.25D0/rhoa*( gradrhoa(3)*hessrhoa(3,3)+gradrhoa(2)*hessrhoa(3,2)+gradrhoa(1)*hessrhoa(3,1) ) - weia/rhoa*gradrhoa(3)
-		gradWeib(1)= 0.25D0/rhob*( gradrhob(1)*hessrhob(1,1)+gradrhob(2)*hessrhob(1,2)+gradrhob(3)*hessrhob(1,3) ) - weib/rhob*gradrhob(1)
-		gradWeib(2)= 0.25D0/rhob*( gradrhob(2)*hessrhob(2,2)+gradrhob(1)*hessrhob(2,1)+gradrhob(3)*hessrhob(2,3) ) - weib/rhob*gradrhob(2)
-		gradWeib(3)= 0.25D0/rhob*( gradrhob(3)*hessrhob(3,3)+gradrhob(2)*hessrhob(3,2)+gradrhob(1)*hessrhob(3,1) ) - weib/rhob*gradrhob(3)
 		gradWei=gradWeia+gradWeib
-		chidx=(gradTs(1)-gradWei(1))/Dh - gradDh(1)/Dh**2 *D
-		chidy=(gradTs(2)-gradWei(2))/Dh - gradDh(2)/Dh**2 *D
-		chidz=(gradTs(3)-gradWei(3))/Dh - gradDh(3)/Dh**2 *D
-		grad(1)=-2D0*chi/(1+chi**2)**2 * chidx
-		grad(2)=-2D0*chi/(1+chi**2)**2 * chidy
-		grad(3)=-2D0*chi/(1+chi**2)**2 * chidz
-	else if (funsel=="LOL") then
-		value=1D0/(1D0+Ts/Dh)
-		tmp=-1D0/Dh/(1D0+Ts/Dh)**2
-		grad(1)=tmp*(gradTs(1)-Ts/Dh*gradDh(1))
-		grad(2)=tmp*(gradTs(2)-Ts/Dh*gradDh(2))
-		grad(3)=tmp*(gradTs(3)-Ts/Dh*gradDh(3))
+		if (itype==2) hessWei=hessWeia+hessWeib
+	end if
+end if
+
+if (Dh<=1D-100) return
+
+!Assemble final value, gradient and Hessian for ELF or LOL
+if (funsel=="ELF") then
+	D=Ts-Wei+corrELF
+	gradD=gradTs-gradWei
+	chi=D/Dh
+	if (abs(chi)>1D100) return
+	value=1D0/(1D0+chi*chi)
+	gradchi=(gradD - chi*gradDh)/Dh
+	df=-2D0*chi*value*value
+	grad=df*gradchi
+	if (itype==2) then
+		hessD=hessTs-hessWei
+		d2f=(6D0-8D0*value)*value*value
+		do ia=1,3
+			do ib=ia,3
+				hesschi(ia,ib)=(hessD(ia,ib) - chi*hessDh(ia,ib) - gradchi(ia)*gradDh(ib) - gradchi(ib)*gradDh(ia))/Dh
+				hess(ia,ib)=d2f*gradchi(ia)*gradchi(ib) + df*hesschi(ia,ib)
+			end do
+		end do
+		hess(2,1)=hess(1,2)
+		hess(3,1)=hess(1,3)
+		hess(3,2)=hess(2,3)
+	end if
+else if (funsel=="LOL") then
+	r=Ts/Dh
+	if (abs(r)>1D100) return
+	value=1D0/(1D0+r)
+	gradr=(gradTs - r*gradDh)/Dh
+	df=-value*value
+	grad=df*gradr
+	if (itype==2) then
+		d2f=2D0*value*value*value
+		do ia=1,3
+			do ib=ia,3
+				hessr(ia,ib)=(hessTs(ia,ib) - r*hessDh(ia,ib) - gradr(ia)*gradDh(ib) - gradr(ib)*gradDh(ia))/Dh
+				hess(ia,ib)=d2f*gradr(ia)*gradr(ib) + df*hessr(ia,ib)
+			end do
+		end do
+		hess(2,1)=hess(1,2)
+		hess(3,1)=hess(1,3)
+		hess(3,2)=hess(2,3)
 	end if
 end if
 end subroutine

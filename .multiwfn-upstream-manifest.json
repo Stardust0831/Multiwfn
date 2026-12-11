@@ -1,6 +1,6 @@
 {
-  "archive_name": "Multiwfn_2026.12.8_src_Linux.zip",
-  "archive_url": "http://sobereva.com/multiwfn/misc/Multiwfn_2026.12.8_src_Linux.zip",
+  "archive_name": "Multiwfn_2026.12.11_src_Linux.zip",
+  "archive_url": "http://sobereva.com/multiwfn/misc/Multiwfn_2026.12.11_src_Linux.zip",
   "files": [
     "0123dim.f90",
     "2eint.f90",
@@ -21,6 +21,7 @@
     "NAONBO.f90",
     "O1.f90",
     "PBC.f90",
+    "SCF.f90",
     "atmraddens.f90",
     "basin.f90",
     "bondorder.f90",
@@ -78,5 +79,5 @@
     "util.f90",
     "visweak.f90"
   ],
-  "sha256": "da23af6f69b20a246f2979d3c1c28e94eddbebced5585a642230d64019cefbb5"
+  "sha256": "474d4d8b883b7c6bb401e092d21f4f73145318d5766f708ec4644cbb3a469b20"
 }

@@ -4,6 +4,7 @@
 !QEq !Calculate Charge Equilibration (QEq) and EQEq charges, including interface and shared PBC/solver helpers
 !EEQBC !Calculate EEQBC charges, including interface (calcEEQBC_core, genEEQBCparm, eeqbc_rvdw)
 !MMFF94 !Calculate MMFF94 atomic charges from elements, 3D coordinates, and net charge (calcMMFF94_core, mmff94_to_sybyl, mmff94_perceive_3d, mmff94_core, mmff94_load_params)
+!AM1BCC !ABCG2 !Calculate AM1-BCC and ABCG2 (AmberTools 26) atomic charges using native AM1 NDDO SCF (SCF.f90) (AM1BCC, ABCG2, am1bcc_ui, calcAM1BCC_core, calcAM1BCC_engine, am1bcc_load_params_ver, am1bcc_set_aromaticity, am1bcc_assign_bond_types, am1bcc_assign_atom_types_ver, am1bcc_find_equiv_groups)
 
 
 !!----------------------------------------
@@ -9042,4 +9043,2155 @@ deallocate(in_ring56,is_nitro_n,bond_locked_single,nst,st_need,st_q,st_cost)
 deallocate(is_fixed,is_active,comp_id,q_bfs)
 deallocate(e_cost,b_maxadd,isl_nv,isl_ne,isl_qlo,isl_qhi,isl_voff,isl_eoff,isl_vlist,isl_elist)
 deallocate(glob2loc,dp_cost,dp_new,dp_ok,dp_new_ok,dp_amb,dp_new_amb,dp_pick,c_qchoice)
+end subroutine
+
+
+!!==============================================================================
+!! Native AM1-BCC and ABCG2 Atomic Charges (0D isolated molecules & ions)
+!!
+!! Uses the native AM1 NDDO SCF engine in SCF.f90 (am1_scf_core) to compute
+!! single-point AM1 NDDO Mulliken/Coulson charges at the input geometry,
+!! reuses Multiwfn's 3D topology/Kekule/ring perception engine, applies either
+!! the classic Jakalian et al. (2002) AM1-BCC rules/table (BCCPARM.DAT) or the
+!! full AmberTools 26 ABCG2 rules/table (ATOMTYPE_ABCG2.DEF, BCCPARM_ABCG2.DAT;
+!! He et al., J. Chem. Phys., 153, 114502, 2020), and optionally averages
+!! topologically equivalent atoms.
+!!
+!! Pure computational cores (calcAM1BCC_core, calcAM1BCC_engine, and helpers)
+!! are Fortran 2008 compliant and shared by menu option 29 (AM1BCC), menu
+!! option 30 (ABCG2), and TRIPOS .mol2 export (outmol2).
+!!==============================================================================
+
+
+!!---- Interactive Multiwfn interface for menu option 29: AM1-BCC atomic charge.
+subroutine AM1BCC
+implicit none
+call am1bcc_ui(1)
+end subroutine
+
+
+!!---- Interactive Multiwfn interface for menu option 30: ABCG2 atomic charge.
+subroutine ABCG2
+implicit none
+call am1bcc_ui(2)
+end subroutine
+
+
+!!---- Shared interactive Multiwfn interface for AM1-BCC (ibcc_ver=1, option 29)
+!!     and ABCG2 / AM1-BCC-GAFF2 (ibcc_ver=2, option 30).
+subroutine am1bcc_ui(ibcc_ver)
+use defvar
+use util
+implicit none
+integer,intent(in) :: ibcc_ver
+
+integer,allocatable :: eleidx(:), fchg_int(:), bcc_tid(:), equiv_grp(:)
+real*8,allocatable :: xyz_bohr(:,:), q_am1(:), q_bcc_shift(:)
+real*8,allocatable :: q_bcc_raw(:), q_bcc(:)
+real*8 :: dipvec(3)
+integer :: maxbond, nbond, chgnet_int, mult_int, mult_def, q_nat, warn_mask
+integer :: n_missing_bcc, niter_scf, ierr, isel, iatm, k, ieqv, idetail, conn_dim
+integer :: ng_max, g, nmem
+integer,allocatable :: b_i(:), b_j(:), bo_kek(:), bcc_btype(:)
+real*8,allocatable :: bcc_bval(:)
+logical :: use_conn_in, scf_conv, mult_user
+integer*2 :: dummy_conn(1, 1)
+real*8 :: tmpchg, dipnorm, e_elec, e_core, e_tot
+character(len=2) :: bcc_tname(0:62)
+character(len=12) :: bt_str
+character(len=10) :: mname
+character(len=28) :: str_etot
+
+if (ibcc_ver == 2) then
+    mname = "ABCG2"
+else
+    mname = "AM1-BCC"
+end if
+
+if (ifPBC /= 0) then
+    write(*,"(a)") " Error: "//trim(mname)//" currently does not support periodic systems!"
+    write(*,*) "Press ENTER button to return"
+    read(*,*)
+    return
+end if
+
+write(*,*)
+if (ibcc_ver == 2) then
+    write(*,"(a)") " Citation of ABCG2 method: X. He, V. H. Man, W. Yang, T.-S. Lee, J. Wang, &
+    &J. Chem. Phys., 153, 114502 (2020) (AmberTools 26 parameter set)"
+else
+    write(*,"(a)") " Citation of AM1-BCC method: A. Jakalian, B. L. Bush, D. B. Jack, C. I. Bayly, &
+    &J. Comput. Chem., 21, 132-146 (2000); A. Jakalian, D. B. Jack, C. I. Bayly, &
+    &J. Comput. Chem., 23, 1623-1641 (2002)"
+end if
+write(*,"(a)") " Supported BCC elements: H, C, N, O, F, Si, P, S, Cl, Br, I (extended AM1 s/sp &
+&elements are also supported in SCF with BCC=0 for unparameterized bonds)."
+write(*,"(a)") " Note: Single-point AM1 NDDO SCF is performed directly at the loaded geometry &
+&(no geometry optimization is performed)."
+
+! Determine default net charge from loaded file information if available
+if (loadcharge /= -99) then
+    chgnet_int = loadcharge
+else if (nelec > 0.0D0) then
+    tmpchg = sum(a(:)%charge) - nelec
+    chgnet_int = nint(tmpchg)
+else
+    chgnet_int = 0
+end if
+
+allocate(eleidx(ncenter), fchg_int(ncenter), bcc_tid(ncenter), equiv_grp(ncenter))
+allocate(xyz_bohr(3, ncenter), q_am1(ncenter), q_bcc_shift(ncenter), q_bcc_raw(ncenter), q_bcc(ncenter))
+do iatm = 1, ncenter
+    eleidx(iatm) = a(iatm)%index
+    xyz_bohr(1, iatm) = a(iatm)%x
+    xyz_bohr(2, iatm) = a(iatm)%y
+    xyz_bohr(3, iatm) = a(iatm)%z
+end do
+dummy_conn = 0_2
+
+! Determine default spin multiplicity from loadmulti (if parity-consistent) or valence parity
+call am1bcc_default_mult(ncenter, eleidx, chgnet_int, mult_def)
+if (loadmulti > 0 .and. mod(loadmulti - mult_def, 2) == 0) then
+    mult_int = loadmulti
+else
+    mult_int = mult_def
+end if
+mult_user = .false.
+ieqv = 1
+idetail = 0
+
+AM1BCCcyc: do while (.true.)
+    write(*,*)
+    call menutitle(trim(mname)//" atomic charges", 10, 1)
+    write(*,*) "-1 Return"
+    write(*,"(a)") "  0 Start "//trim(mname)//" charge calculation"
+    write(*,"(a,i5)") "  1 Set net charge of system, current:", chgnet_int
+    write(*,"(a,i5)") "  2 Set spin multiplicity (2S+1), current:", mult_int
+    if (ieqv == 1) then
+        write(*,*) " 3 Toggle topological charge equivalencing, current: Yes"
+    else
+        write(*,*) " 3 Toggle topological charge equivalencing, current: No"
+    end if
+    if (idetail == 0) then
+        write(*,*) " 4 Toggle printing SCF log and BCC atom/bond details, current: No"
+    else
+        write(*,*) " 4 Toggle printing SCF log and BCC atom/bond details, current: Yes"
+    end if
+    read(*,*) isel
+
+    if (isel == -1) then
+        exit AM1BCCcyc
+    else if (isel == 1) then
+        write(*,*) "Input integer net charge of the system, e.g. 0, -1, or 1"
+        read(*,*) chgnet_int
+        call am1bcc_default_mult(ncenter, eleidx, chgnet_int, mult_def)
+        if (.not. mult_user .or. mod(mult_int - mult_def, 2) /= 0) then
+            mult_int = mult_def
+        end if
+    else if (isel == 2) then
+        write(*,*) "Input integer spin multiplicity (2S+1), e.g. 1 (singlet), 2 (doublet), 3 (triplet)"
+        read(*,*) mult_int
+        if (mult_int < 1) mult_int = 1
+        mult_user = .true.
+    else if (isel == 3) then
+        ieqv = 1 - ieqv
+    else if (isel == 4) then
+        idetail = 1 - idetail
+    else if (isel == 0) then
+        maxbond = max(64, 8 * ncenter)
+        allocate(b_i(maxbond), b_j(maxbond), bo_kek(maxbond), bcc_btype(maxbond), bcc_bval(maxbond))
+
+        use_conn_in = (allocated(connmat) .and. (ifiletype == 11 .or. ifiletype == 13))
+
+        write(*,"(a)") " Running AM1 SCF and computing "//trim(mname)//" charges..."
+        if (use_conn_in) then
+            conn_dim = ncenter
+            call calcAM1BCC_engine(ibcc_ver, ncenter, eleidx, xyz_bohr, chgnet_int, mult_int, (ieqv == 1), (idetail == 1), &
+                 .true., conn_dim, connmat, maxbond, &
+                 nbond, b_i, b_j, bo_kek, fchg_int, bcc_tid, bcc_tname, bcc_btype, bcc_bval, &
+                 q_am1, q_bcc_shift, q_bcc_raw, q_bcc, equiv_grp, &
+                 e_elec, e_core, e_tot, niter_scf, scf_conv, warn_mask, q_nat, n_missing_bcc, ierr)
+        else
+            conn_dim = 1
+            call calcAM1BCC_engine(ibcc_ver, ncenter, eleidx, xyz_bohr, chgnet_int, mult_int, (ieqv == 1), (idetail == 1), &
+                 .false., conn_dim, dummy_conn, maxbond, &
+                 nbond, b_i, b_j, bo_kek, fchg_int, bcc_tid, bcc_tname, bcc_btype, bcc_bval, &
+                 q_am1, q_bcc_shift, q_bcc_raw, q_bcc, equiv_grp, &
+                 e_elec, e_core, e_tot, niter_scf, scf_conv, warn_mask, q_nat, n_missing_bcc, ierr)
+        end if
+
+        if (ierr == 1) then
+            write(*,*) "Error: System contains element(s) not supported by the native AM1 NDDO parameterization!"
+            deallocate(b_i, b_j, bo_kek, bcc_btype, bcc_bval)
+            cycle AM1BCCcyc
+        else if (ierr == 2) then
+            write(*,*) "Error: Invalid total electron count or inconsistent net charge / spin multiplicity!"
+            deallocate(b_i, b_j, bo_kek, bcc_btype, bcc_bval)
+            cycle AM1BCCcyc
+        else if (ierr == 3) then
+            write(*,*) "Error: Overlapping atoms detected (interatomic distance < 0.25 Angstrom)!"
+            deallocate(b_i, b_j, bo_kek, bcc_btype, bcc_bval)
+            cycle AM1BCCcyc
+        else if (ierr == 4) then
+            write(*,*) "Error: Perceived number of bonds exceeded internal buffer!"
+            deallocate(b_i, b_j, bo_kek, bcc_btype, bcc_bval)
+            cycle AM1BCCcyc
+        else if (ierr == 5) then
+            write(*,*) "Error: Fock matrix diagonalization failed during AM1 SCF!"
+            deallocate(b_i, b_j, bo_kek, bcc_btype, bcc_bval)
+            cycle AM1BCCcyc
+        else if (ierr == 6) then
+            write(*,*) "Error: Insufficient memory to perform AM1 SCF for this system size!"
+            deallocate(b_i, b_j, bo_kek, bcc_btype, bcc_bval)
+            cycle AM1BCCcyc
+        end if
+
+        call am1bcc_print_warnings_ver(ibcc_ver, ncenter, mult_int, chgnet_int, q_nat, warn_mask, scf_conv, n_missing_bcc)
+
+        if (idetail == 1 .and. nbond > 0) then
+            write(*,"(/,' Perceived ',a,' bonds (total: ',i0,'):')") trim(mname), nbond
+            write(*,"(a7,a15,3x,a15,3x,a12,a11)") "Bond", "Atom I (type)", "Atom J (type)", "BCC_bt      ", "BCC(I->J)"
+            do k = 1, nbond
+                select case (bcc_btype(k))
+                case (1); bt_str = "01 (single) "
+                case (2); bt_str = "02 (double) "
+                case (3); bt_str = "03 (triple) "
+                case (6); bt_str = "06 (dative) "
+                case (7); bt_str = "07 (ar-sgl) "
+                case (8); bt_str = "08 (ar-dbl) "
+                case (9); bt_str = "09 (deloc)  "
+                case default; bt_str = "?? (other)  "
+                end select
+                write(*,"(i6,':',i6,'(',a2,',t=',a2,') - ',i6,'(',a2,',t=',a2,')   ',a12,f11.4)") &
+                      k, b_i(k), ind2name(eleidx(b_i(k))), bcc_tname(bcc_tid(b_i(k))), &
+                      b_j(k), ind2name(eleidx(b_j(k))), bcc_tname(bcc_tid(b_j(k))), bt_str, bcc_bval(k)
+            end do
+            if (ieqv == 1) then
+                ng_max = maxval(equiv_grp)
+                write(*,"(/,' Non-trivial topological equivalence groups (averaged):')")
+                do g = 1, ng_max
+                    nmem = count(equiv_grp == g)
+                    if (nmem > 1) then
+                        write(*,"(a,i4,a)", advance="no") "   Group ", g, ":"
+                        do iatm = 1, ncenter
+                            if (equiv_grp(iatm) == g) then
+                                write(*,"(1x,i0,'(',a,')')", advance="no") iatm, trim(ind2name(eleidx(iatm)))
+                            end if
+                        end do
+                        write(*,*)
+                    end if
+                end do
+            end if
+        end if
+
+        write(*,*)
+        if (ncenter > 1) then
+            write(str_etot, "(f24.6)") e_tot
+            if (scf_conv) then
+                write(*,"(' AM1 SCF converged in ',i0,' cycles. Total AM1 energy = ',a,' eV')") niter_scf, trim(adjustl(str_etot))
+            else
+                write(*,"(' AM1 SCF stopped at ',i0,' cycles (unconverged). Total AM1 energy = ',a,' eV')") &
+                      niter_scf, trim(adjustl(str_etot))
+            end if
+            write(*,*)
+        end if
+        if (ieqv == 1) then
+            write(*,"(a,/)") " Note: Topological equivalence has been applied to the "//trim(mname)//" charges"
+        end if
+        write(*,"(a10,a10,a15,a13,a12)") "Atom", "BCC type", "AM1 Mulliken", "BCC shift", trim(mname)
+        do iatm = 1, ncenter
+            write(*,"(i6,'(',a2,')',a10,f15.6,f13.6,f13.6)") &
+                  iatm, ind2name(eleidx(iatm)), bcc_tname(bcc_tid(iatm)), q_am1(iatm), q_bcc_shift(iatm), q_bcc(iatm)
+        end do
+        write(*,"(/,' Sum of atomic charges:',f14.8)") sum(q_bcc(:))
+        if (chgnet_int == 0 .and. abs(sum(q_bcc(:))) < 1.0D-3) then
+            dipvec(1) = sum(q_bcc(:) * xyz_bohr(1, :))
+            dipvec(2) = sum(q_bcc(:) * xyz_bohr(2, :))
+            dipvec(3) = sum(q_bcc(:) * xyz_bohr(3, :))
+            dipnorm = sqrt(sum(dipvec(:)**2)) * au2debye
+            write(*,"(' Dipole moment (X/Y/Z):',3f9.4,'  Total:',f8.4,' Debye')") &
+                  dipvec(:) * au2debye, dipnorm
+        end if
+        if (allocated(frag1)) then
+            write(*,"(' Fragment charge:',f14.8)") sum(q_bcc(frag1))
+        end if
+        call outatmchg(10, q_bcc(:))
+        deallocate(b_i, b_j, bo_kek, bcc_btype, bcc_bval)
+    end if
+end do AM1BCCcyc
+deallocate(eleidx, fchg_int, bcc_tid, equiv_grp, xyz_bohr, q_am1, q_bcc_shift, q_bcc_raw, q_bcc)
+end subroutine
+
+
+!!---- Compute parity-consistent default spin multiplicity (1 for even valence
+!!     electron count, 2 for odd) from atomic numbers and integer net charge.
+subroutine am1bcc_default_mult(natm, eleidx, chgnet_int, mult_def)
+implicit none
+integer,intent(in) :: natm, eleidx(natm), chgnet_int
+integer,intent(out) :: mult_def
+integer :: i, z, nval
+
+nval = -chgnet_int
+do i = 1, natm
+    z = eleidx(i)
+    if (z <= 2) then
+        nval = nval + z
+    else if (z <= 10) then
+        nval = nval + (z - 2)
+    else if (z <= 18) then
+        nval = nval + (z - 10)
+    else if (z <= 20) then
+        nval = nval + (z - 18)
+    else if (z >= 30 .and. z <= 36) then
+        nval = nval + (z - 28)
+    else if (z == 37 .or. z == 38) then
+        nval = nval + (z - 36)
+    else if (z >= 49 .and. z <= 54) then
+        nval = nval + (z - 46)
+    else if (z == 55 .or. z == 56) then
+        nval = nval + (z - 54)
+    else if (z >= 80 .and. z <= 83) then
+        nval = nval + (z - 78)
+    else
+        nval = nval + z
+    end if
+end do
+if (mod(abs(nval), 2) == 0) then
+    mult_def = 1
+else
+    mult_def = 2
+end if
+end subroutine
+
+
+!!---- Backward-compatible wrapper printing classic AM1-BCC warnings (used by outmol2).
+subroutine am1bcc_print_warnings(natm, mult_int, chgnet_int, q_nat, warn_mask, scf_conv, n_missing_bcc)
+implicit none
+integer,intent(in) :: natm, mult_int, chgnet_int, q_nat, warn_mask, n_missing_bcc
+logical,intent(in) :: scf_conv
+call am1bcc_print_warnings_ver(1, natm, mult_int, chgnet_int, q_nat, warn_mask, scf_conv, n_missing_bcc)
+end subroutine
+
+
+!!---- Print human-readable AM1-BCC (ibcc_ver=1) or ABCG2 (ibcc_ver=2)
+!!     perception, SCF, and parameter warnings.
+subroutine am1bcc_print_warnings_ver(ibcc_ver, natm, mult_int, chgnet_int, q_nat, warn_mask, scf_conv, n_missing_bcc)
+implicit none
+integer,intent(in) :: ibcc_ver, natm, mult_int, chgnet_int, q_nat, warn_mask, n_missing_bcc
+logical,intent(in) :: scf_conv
+character(len=10) :: mname
+
+if (scf_conv .and. mult_int == 1 .and. n_missing_bcc == 0 .and. warn_mask == 0) return
+if (ibcc_ver == 2) then
+    mname = "ABCG2"
+else
+    mname = "AM1-BCC"
+end if
+
+write(*,*)
+if (.not. scf_conv) then
+    write(*,"(a)") " WARNING: AM1 NDDO SCF did not reach full convergence; best-iteration density was used. &
+    &Calculated "//trim(mname)//" charges may be inaccurate!"
+end if
+if (mult_int > 1) then
+    write(*,"(a,i0,a)") " WARNING: Open-shell UHF calculation (multiplicity = ", mult_int, &
+    "). Standard "//trim(mname)//" BCC parameters were parameterized for closed-shell molecules."
+end if
+if (n_missing_bcc > 0) then
+    write(*,"(a,i0,a)") " WARNING: ", n_missing_bcc, " bond(s) lacked a published "//trim(mname)//" correction parameter &
+    &(e.g., non-BCC element or unusual bond type); BCC=0.0 was applied to those bond(s)."
+end if
+if (btest(warn_mask, 0) .and. natm > 1) then
+    write(*,"(a)") " WARNING: Non-organic or metal atom(s) detected. Standard "//trim(mname)//" parameters cover &
+    &covalently bonded H, C, N, O, F, Si, P, S, Cl, Br, I."
+end if
+if (btest(warn_mask, 1)) then
+    write(*,"(a)") " WARNING: Abnormal atomic coordination detected (possible missing hydrogens or distorted &
+    &geometry). "//trim(mname)//" requires all hydrogens to be explicitly present."
+end if
+if (btest(warn_mask, 2)) then
+    write(*,"(a,i0,a,i0,a)") " WARNING: Specified net charge (", chgnet_int, &
+    ") differs from natural closed-shell valence (", q_nat, &
+    "). Verify net charge and protonation state."
+end if
+if (btest(warn_mask, 3)) then
+    write(*,"(a,i0,a)") " WARNING: Could not find an exact closed-shell Lewis assignment matching net charge (", &
+    chgnet_int, "). Fallback bond orders were used for BCC typing."
+end if
+if (btest(warn_mask, 4)) then
+    write(*,"(a)") " WARNING: Competing near-equivalent resonance/formal-charge assignments were detected."
+end if
+end subroutine
+
+
+!!---- Pure external computational core for classic AM1-BCC atomic charges (0D).
+!!     Backward-compatible entry point used by TRIPOS .mol2 export (outmol2);
+!!     delegates to calcAM1BCC_engine(ibcc_ver=1) and maps dense type IDs to
+!!     integer Jakalian (2002) BCC atom types (11..91, 0 for non-BCC elements).
+subroutine calcAM1BCC_core(natm, eleidx, xyz_bohr, chgnet_int, mult_int, do_equiv, verbose, &
+                           use_conn_in, conn_dim, conn_in, maxbond, &
+                           nbond, b_i, b_j, bo_kek, fchg_int, bcc_atype, bcc_btype, bcc_bval, &
+                           q_am1, q_bcc_shift, q_bcc_raw, q_bcc, equiv_grp, &
+                           e_elec, e_core, e_tot, niter_scf, scf_conv, warn_mask, q_nat, n_missing_bcc, ierr)
+implicit none
+integer,intent(in) :: natm, eleidx(natm), chgnet_int, mult_int, conn_dim, maxbond
+real*8,intent(in) :: xyz_bohr(3, natm)
+logical,intent(in) :: do_equiv, verbose, use_conn_in
+integer*2,intent(in) :: conn_in(conn_dim, conn_dim)
+integer,intent(out) :: nbond, b_i(maxbond), b_j(maxbond), bo_kek(maxbond)
+integer,intent(out) :: fchg_int(natm), bcc_atype(natm), bcc_btype(maxbond), equiv_grp(natm)
+real*8,intent(out) :: bcc_bval(maxbond), q_am1(natm), q_bcc_shift(natm), q_bcc_raw(natm), q_bcc(natm)
+real*8,intent(out) :: e_elec, e_core, e_tot
+integer,intent(out) :: niter_scf, warn_mask, q_nat, n_missing_bcc, ierr
+logical,intent(out) :: scf_conv
+
+integer :: i, iost
+integer,allocatable :: bcc_tid(:)
+character(len=2) :: bcc_tname(0:62)
+
+allocate(bcc_tid(natm))
+call calcAM1BCC_engine(1, natm, eleidx, xyz_bohr, chgnet_int, mult_int, do_equiv, verbose, &
+     use_conn_in, conn_dim, conn_in, maxbond, &
+     nbond, b_i, b_j, bo_kek, fchg_int, bcc_tid, bcc_tname, bcc_btype, bcc_bval, &
+     q_am1, q_bcc_shift, q_bcc_raw, q_bcc, equiv_grp, &
+     e_elec, e_core, e_tot, niter_scf, scf_conv, warn_mask, q_nat, n_missing_bcc, ierr)
+
+bcc_atype = 0
+do i = 1, natm
+    if (bcc_tid(i) >= 1 .and. bcc_tid(i) <= 26) then
+        read(bcc_tname(bcc_tid(i)), *, iostat=iost) bcc_atype(i)
+        if (iost /= 0) bcc_atype(i) = 0
+    end if
+end do
+deallocate(bcc_tid)
+end subroutine
+
+
+!!---- Unified pure external computational core for classic AM1-BCC (ibcc_ver=1)
+!!     and AmberTools 26 ABCG2 (ibcc_ver=2) atomic charges on 0D systems.
+!!     Outputs dense atom type IDs bcc_tid(natm) in 0..62 and 2-character labels
+!!     bcc_tname(0:62) ('--' for non-BCC, '11'..'91', '1A', '2X', '3X', '7X', etc.).
+!!     Error codes (ierr):
+!!       0 = Success (SCF ran; check scf_conv for tight convergence status)
+!!       1 = Unsupported element (missing AM1 parameters in SCF.f90)
+!!       2 = Invalid total electron count or spin multiplicity
+!!       3 = Overlapping atoms (< 0.25 Angstrom)
+!!       4 = Perceived number of bonds exceeded maxbond buffer
+!!       5 = Fock matrix diagonalization error during AM1 SCF
+!!       6 = Insufficient memory to allocate AM1 SCF matrices
+subroutine calcAM1BCC_engine(ibcc_ver, natm, eleidx, xyz_bohr, chgnet_int, mult_int, do_equiv, verbose, &
+                             use_conn_in, conn_dim, conn_in, maxbond, &
+                             nbond, b_i, b_j, bo_kek, fchg_int, bcc_tid, bcc_tname, bcc_btype, bcc_bval, &
+                             q_am1, q_bcc_shift, q_bcc_raw, q_bcc, equiv_grp, &
+                             e_elec, e_core, e_tot, niter_scf, scf_conv, warn_mask, q_nat, n_missing_bcc, ierr)
+implicit none
+integer,intent(in) :: ibcc_ver, natm, eleidx(natm), chgnet_int, mult_int, conn_dim, maxbond
+real*8,intent(in) :: xyz_bohr(3, natm)
+logical,intent(in) :: do_equiv, verbose, use_conn_in
+integer*2,intent(in) :: conn_in(conn_dim, conn_dim)
+integer,intent(out) :: nbond, b_i(maxbond), b_j(maxbond), bo_kek(maxbond)
+integer,intent(out) :: fchg_int(natm), bcc_tid(natm), bcc_btype(maxbond), equiv_grp(natm)
+character(len=2),intent(out) :: bcc_tname(0:62)
+real*8,intent(out) :: bcc_bval(maxbond), q_am1(natm), q_bcc_shift(natm), q_bcc_raw(natm), q_bcc(natm)
+real*8,intent(out) :: e_elec, e_core, e_tot
+integer,intent(out) :: niter_scf, warn_mask, q_nat, n_missing_bcc, ierr
+logical,intent(out) :: scf_conv
+
+real*8,parameter :: b2a_loc = 0.529177210903D0
+integer,parameter :: maxnb = 12, maxrlen = 32, ntype_max = 62
+integer :: i, k, u, v, ti, tj, pi, pj, bt, ierr_scf, ierr_conn, n_xcell_conn, maxring, nring
+integer :: ng_max, g
+integer :: bcc_parent(0:ntype_max), bcc_tint(0:ntype_max)
+integer,allocatable :: base_tint(:), cnt_grp(:)
+real*8 :: cellv_dummy(3, 3), ginv_dummy(3, 3), cell_h_dummy(3), bval
+real*8,allocatable :: bcc_tab(:,:,:), qsum_grp(:)
+logical,allocatable :: bcc_has(:,:,:)
+integer,allocatable :: b_shift(:,:), nnb(:), nb_atm(:,:), nb_bnd(:,:)
+integer,allocatable :: ring_len(:), ring_atms(:,:)
+real*8,allocatable :: xyz_ang(:,:), b_len(:)
+logical,allocatable :: b_long(:), atm_ar1(:), atm_ar2(:), atm_ar3(:), ring_ar1(:), ring_ar2(:), bnd_ar12(:)
+
+nbond = 0; b_i = 0; b_j = 0; bo_kek = 1
+fchg_int = 0; bcc_tid = 0; bcc_btype = 1; bcc_bval = 0.0D0
+bcc_tname = "--"
+q_am1 = 0.0D0; q_bcc_shift = 0.0D0; q_bcc_raw = 0.0D0; q_bcc = 0.0D0
+do i = 1, natm
+    equiv_grp(i) = i
+end do
+e_elec = 0.0D0; e_core = 0.0D0; e_tot = 0.0D0
+niter_scf = 0; scf_conv = .false.; warn_mask = 0; q_nat = chgnet_int; n_missing_bcc = 0; ierr = 0
+
+if (natm <= 0) then
+    ierr = 2
+    return
+end if
+
+! Load BCC/ABCG2 parameter table and type labels early so bcc_tname is always initialized
+allocate(bcc_tab(ntype_max, ntype_max, 11), bcc_has(ntype_max, ntype_max, 11))
+call am1bcc_load_params_ver(ibcc_ver, bcc_tab, bcc_has, bcc_parent, bcc_tint, bcc_tname)
+
+! Step 1: Run native AM1 NDDO SCF (SCF.f90) to get baseline AM1 Mulliken/Coulson charges
+call am1_scf_core(natm, eleidx, xyz_bohr, chgnet_int, mult_int, verbose, &
+                  q_am1, e_elec, e_core, e_tot, niter_scf, scf_conv, ierr_scf)
+if (ierr_scf == 1 .or. ierr_scf == 2 .or. ierr_scf == 3 .or. ierr_scf == 5 .or. ierr_scf == 6) then
+    ierr = ierr_scf
+    deallocate(bcc_tab, bcc_has)
+    return
+end if
+! Note: ierr_scf == 4 means SCF reached max_iter (scf_conv = .false.); continue with best density + warning
+
+! Single-atom / isolated monoatomic ion fast path
+if (natm == 1) then
+    q_bcc_raw(1) = q_am1(1)
+    q_bcc(1) = q_am1(1)
+    deallocate(bcc_tab, bcc_has)
+    return
+end if
+
+! Step 2: Perceive 0D molecular connectivity, Kekule bond orders, formal charges, and SSSR rings
+allocate(xyz_ang(3, natm), b_len(maxbond), b_shift(3, maxbond), b_long(maxbond))
+xyz_ang = xyz_bohr * b2a_loc
+b_len = 0.0D0; b_shift = 0; b_long = .false.
+cellv_dummy = 0.0D0; ginv_dummy = 0.0D0; cell_h_dummy = 1.0D30
+
+call mmff94_perceive_conn_pbc(natm, eleidx, xyz_ang, .true., &
+     0, cellv_dummy, ginv_dummy, cell_h_dummy, use_conn_in, conn_dim, conn_in, maxbond, &
+     nbond, b_i, b_j, b_shift, b_len, b_long, n_xcell_conn, ierr_conn)
+if (ierr_conn == 2) then
+    ierr = 3
+    deallocate(xyz_ang, b_len, b_shift, b_long, bcc_tab, bcc_has)
+    return
+else if (ierr_conn == 3) then
+    ierr = 4
+    deallocate(xyz_ang, b_len, b_shift, b_long, bcc_tab, bcc_has)
+    return
+end if
+
+if (nbond > 0) then
+    call mmff94_perceive_3d(natm, eleidx, xyz_ang, chgnet_int, 0, cellv_dummy, &
+         nbond, b_i(1:nbond), b_j(1:nbond), b_shift(:, 1:nbond), b_len(1:nbond), b_long(1:nbond), &
+         bo_kek(1:nbond), fchg_int, warn_mask, q_nat)
+    call mmff94_cleanup_hypervalent(natm, eleidx, nbond, b_i(1:nbond), b_j(1:nbond), &
+         bo_kek(1:nbond), fchg_int)
+end if
+
+allocate(nnb(natm), nb_atm(maxnb, natm), nb_bnd(maxnb, natm))
+call mmff94_build_adj(natm, nbond, b_i(1:max(1, nbond)), b_j(1:max(1, nbond)), maxnb, nnb, nb_atm, nb_bnd)
+
+maxring = max(512, 8 * natm)
+allocate(ring_len(maxring), ring_atms(maxrlen, maxring))
+nring = 0
+if (nbond > 0) then
+    call mmff94_find_rings(natm, nbond, b_i(1:nbond), b_j(1:nbond), b_shift(:, 1:nbond), b_long(1:nbond), &
+         maxnb, nnb, nb_atm, nb_bnd, maxring, maxrlen, nring, ring_len, ring_atms)
+end if
+
+! Step 3: Classify AM1-BCC / ABCG2 ring aromaticity (AR1/AR2/AR3 + Note 6 for 5-rings fused to AR1 6-rings)
+allocate(atm_ar1(natm), atm_ar2(natm), atm_ar3(natm))
+allocate(ring_ar1(max(1, nring)), ring_ar2(max(1, nring)), bnd_ar12(max(1, nbond)))
+call am1bcc_set_aromaticity(natm, eleidx, nbond, b_i(1:max(1, nbond)), b_j(1:max(1, nbond)), &
+     bo_kek(1:max(1, nbond)), fchg_int, maxnb, nnb, nb_atm, nb_bnd, &
+     nring, ring_len(1:max(1, nring)), ring_atms(:, 1:max(1, nring)), maxrlen, &
+     atm_ar1, atm_ar2, atm_ar3, ring_ar1, ring_ar2, bnd_ar12)
+
+! Step 4: Assign AM1-BCC / ABCG2 bond types (1, 2, 3, 6, 7, 8, 9)
+if (nbond > 0) then
+    call am1bcc_assign_bond_types(natm, eleidx, nbond, b_i(1:nbond), b_j(1:nbond), &
+         bo_kek(1:nbond), fchg_int, maxnb, nnb, nb_atm, nb_bnd, bnd_ar12(1:nbond), bcc_btype(1:nbond))
+end if
+
+! Step 5: Assign atom type IDs (1..26 for classic AM1-BCC, 1..62 for AmberTools 26 ABCG2)
+call am1bcc_assign_atom_types_ver(ibcc_ver, natm, eleidx, nbond, bcc_btype(1:max(1, nbond)), &
+     maxnb, nnb, nb_atm, nb_bnd, &
+     nring, ring_len(1:max(1, nring)), ring_atms(:, 1:max(1, nring)), maxrlen, &
+     atm_ar1, atm_ar2, atm_ar3, bcc_tid)
+
+! Step 6: Apply antisymmetric BCC / ABCG2 bond charge corrections with CORR parent fallback
+q_bcc_shift = 0.0D0
+bcc_bval = 0.0D0
+n_missing_bcc = 0
+do k = 1, nbond
+    u = b_i(k)
+    v = b_j(k)
+    ti = bcc_tid(u)
+    tj = bcc_tid(v)
+    bt = bcc_btype(k)
+    if (ti >= 1 .and. ti <= ntype_max .and. tj >= 1 .and. tj <= ntype_max .and. bt >= 1 .and. bt <= 11) then
+        if (ti == tj) then
+            bval = 0.0D0
+        else if (bcc_has(ti, tj, bt)) then
+            bval = bcc_tab(ti, tj, bt)
+        else
+            pi = bcc_parent(ti)
+            if (pi == 0) pi = ti
+            pj = bcc_parent(tj)
+            if (pj == 0) pj = tj
+            if (pj /= tj .and. bcc_has(ti, pj, bt)) then
+                bval = bcc_tab(ti, pj, bt)
+            else if (pi /= ti .and. bcc_has(pi, tj, bt)) then
+                bval = bcc_tab(pi, tj, bt)
+            else if ((pi /= ti .or. pj /= tj) .and. bcc_has(pi, pj, bt)) then
+                bval = bcc_tab(pi, pj, bt)
+            else
+                bval = 0.0D0
+                n_missing_bcc = n_missing_bcc + 1
+            end if
+        end if
+    else
+        bval = 0.0D0
+        if (ti /= tj .or. ti == 0) n_missing_bcc = n_missing_bcc + 1
+    end if
+    bcc_bval(k) = bval
+    q_bcc_shift(u) = q_bcc_shift(u) + bval
+    q_bcc_shift(v) = q_bcc_shift(v) - bval
+end do
+
+q_bcc_raw(:) = q_am1(:) + q_bcc_shift(:)
+
+! Step 7: Topological equivalence partitioning (using CORR-resolved base types so
+! resonance-broken subtypes such as guanidinium 2Y/23 preserve full symmetry)
+allocate(base_tint(natm))
+do i = 1, natm
+    base_tint(i) = bcc_tint(bcc_tid(i))
+end do
+call am1bcc_find_equiv_groups(natm, eleidx, nbond, base_tint, bcc_btype(1:max(1, nbond)), &
+     maxnb, nnb, nb_atm, nb_bnd, equiv_grp)
+deallocate(base_tint)
+
+if (do_equiv) then
+    ng_max = maxval(equiv_grp)
+    allocate(qsum_grp(max(1, ng_max)), cnt_grp(max(1, ng_max)))
+    qsum_grp = 0.0D0
+    cnt_grp = 0
+    do i = 1, natm
+        g = equiv_grp(i)
+        qsum_grp(g) = qsum_grp(g) + q_bcc_raw(i)
+        cnt_grp(g) = cnt_grp(g) + 1
+    end do
+    do g = 1, ng_max
+        if (cnt_grp(g) > 0) qsum_grp(g) = qsum_grp(g) / dble(cnt_grp(g))
+    end do
+    do i = 1, natm
+        q_bcc(i) = qsum_grp(equiv_grp(i))
+    end do
+    deallocate(qsum_grp, cnt_grp)
+else
+    q_bcc(:) = q_bcc_raw(:)
+end if
+
+deallocate(xyz_ang, b_len, b_shift, b_long, nnb, nb_atm, nb_bnd, ring_len, ring_atms)
+deallocate(atm_ar1, atm_ar2, atm_ar3, ring_ar1, ring_ar2, bnd_ar12, bcc_tab, bcc_has)
+end subroutine
+
+
+!!---- Load the complete published Jakalian et al. (2002) AM1-BCC table
+!!     (ibcc_ver=1: 405 entries from BCCPARM.DAT) or the full AmberTools 26
+!!     ABCG2 table (ibcc_ver=2: 439 entries + 36 CORR parent mappings from
+!!     BCCPARM_ABCG2.DAT; He et al., J. Chem. Phys., 153, 114502, 2020) into
+!!     antisymmetric dense lookup arrays bcc_tab(ti,tj,bt) = -bcc_tab(tj,ti,bt).
+subroutine am1bcc_load_params_ver(ibcc_ver, bcc_tab, bcc_has, bcc_parent, bcc_tint, bcc_tname)
+implicit none
+integer,intent(in) :: ibcc_ver
+real*8,intent(out) :: bcc_tab(62, 62, 11)
+logical,intent(out) :: bcc_has(62, 62, 11)
+integer,intent(out) :: bcc_parent(0:62), bcc_tint(0:62)
+character(len=2),intent(out) :: bcc_tname(0:62)
+
+integer :: k, t1, t2, bt
+character(len=2),parameter :: tname_all(62) = [ &
+  '11', '12', '13', '14', '15', '16', '17', '21', '22', '23', '24', '25', &
+  '31', '32', '33', '41', '42', '51', '52', '53', '61', '71', '72', '73', &
+  '74', '91', '2X', '2F', '2Y', '20', '2W', '2V', '2U', '2T', '2A', '2B', &
+  '2C', '2D', '2E', '29', '28', '27', '26', '3X', '3Y', '30', '34', '3F', &
+  '3P', '3Q', '3S', '18', '19', '1A', '43', '44', '50', '54', '7X', '7Y', &
+  '7Z', '7W' ]
+integer,parameter :: tint_all(62) = [ &
+  11,12,13,14,15,16,17,21,22,23,24,25,31,32,33,41, &
+  42,51,52,53,61,71,72,73,74,91,21,21,23,20,22,22, &
+  22,22,24,24,24,24,24,29,28,27,26,31,31,30,34,31, &
+  31,31,31,18,19,14,43,44,50,54,71,72,73,74 ]
+integer,parameter :: par_abcg2(62) = [ &
+   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &
+   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8,10,10, 9, 9, &
+   9, 9,11,11,11,11,11,11,11,11,11,13,13,13,13,13, &
+  13,13,13, 1, 1, 4,17,17,18,18,22,23,24,25 ]
+integer,parameter :: nbcc1 = 405
+integer,parameter :: bcc1_key(3, nbcc1) = reshape([ &
+   1, 1, 1,  1, 2, 1,  1, 3, 1,  1, 4, 1,  1, 5, 1,  1, 6, 1, &
+   1, 7, 1,  1, 8, 1,  1, 9, 1,  1,10, 1,  1,11, 1,  1,12, 1, &
+   1,13, 1,  1,16, 1,  1,17, 1,  1,18, 1,  1,19, 1,  1,20, 1, &
+   1,21, 1,  1,22, 1,  1,23, 1,  1,24, 1,  1,25, 1,  1,26, 1, &
+   2, 2, 1,  2, 3, 1,  2, 4, 1,  2, 5, 1,  2, 6, 1,  2, 7, 1, &
+   2, 8, 1,  2, 9, 1,  2,10, 1,  2,11, 1,  2,12, 1,  2,13, 1, &
+   2,16, 1,  2,17, 1,  2,18, 1,  2,19, 1,  2,20, 1,  2,21, 1, &
+   2,22, 1,  2,23, 1,  2,24, 1,  2,25, 1,  2,26, 1,  3, 3, 1, &
+   3, 4, 1,  3, 5, 1,  3, 6, 1,  3, 7, 1,  3, 8, 1,  3, 9, 1, &
+   3,10, 1,  3,11, 1,  3,12, 1,  3,13, 1,  3,16, 1,  3,17, 1, &
+   3,18, 1,  3,19, 1,  3,20, 1,  3,22, 1,  3,23, 1,  3,24, 1, &
+   3,25, 1,  3,26, 1,  4, 4, 1,  4, 5, 1,  4, 6, 1,  4, 7, 1, &
+   4, 9, 1,  4,10, 1,  4,11, 1,  4,12, 1,  4,13, 1,  4,16, 1, &
+   4,17, 1,  4,18, 1,  4,19, 1,  4,20, 1,  4,22, 1,  4,23, 1, &
+   4,24, 1,  4,25, 1,  4,26, 1,  5, 5, 1,  5, 6, 1,  5, 7, 1, &
+   5, 8, 1,  5, 9, 1,  5,10, 1,  5,11, 1,  5,12, 1,  5,13, 1, &
+   5,16, 1,  5,17, 1,  5,18, 1,  5,19, 1,  5,20, 1,  5,21, 1, &
+   5,22, 1,  5,23, 1,  5,24, 1,  5,25, 1,  5,26, 1,  6, 6, 1, &
+   6, 7, 1,  6, 8, 1,  6, 9, 1,  6,10, 1,  6,11, 1,  6,12, 1, &
+   6,13, 1,  6,16, 1,  6,17, 1,  6,18, 1,  6,19, 1,  6,20, 1, &
+   6,21, 1,  6,22, 1,  6,23, 1,  6,24, 1,  6,25, 1,  6,26, 1, &
+   7, 7, 1,  7, 8, 1,  7, 9, 1,  7,10, 1,  7,11, 1,  7,12, 1, &
+   7,13, 1,  7,16, 1,  7,17, 1,  7,18, 1,  7,19, 1,  7,20, 1, &
+   7,22, 1,  7,23, 1,  7,24, 1,  7,25, 1,  7,26, 1,  8, 8, 1, &
+   8, 9, 1,  8,10, 1,  8,11, 1,  8,13, 1,  8,16, 1,  8,17, 1, &
+   8,18, 1,  8,19, 1,  8,20, 1,  8,21, 1,  8,22, 1,  8,23, 1, &
+   8,24, 1,  8,25, 1,  8,26, 1,  9, 9, 1,  9,10, 1,  9,11, 1, &
+   9,12, 1,  9,13, 1,  9,16, 1,  9,17, 1,  9,18, 1,  9,19, 1, &
+   9,20, 1,  9,22, 1,  9,23, 1,  9,24, 1,  9,25, 1,  9,26, 1, &
+  10,10, 1, 10,11, 1, 10,13, 1, 10,16, 1, 10,17, 1, 10,18, 1, &
+  10,20, 1, 10,21, 1, 10,22, 1, 10,23, 1, 10,24, 1, 10,26, 1, &
+  11,11, 1, 11,12, 1, 11,13, 1, 11,16, 1, 11,17, 1, 11,18, 1, &
+  11,19, 1, 11,20, 1, 11,21, 1, 11,22, 1, 11,23, 1, 11,24, 1, &
+  11,25, 1, 11,26, 1, 12,26, 1, 13,13, 1, 13,16, 1, 13,17, 1, &
+  13,18, 1, 13,19, 1, 13,20, 1, 13,21, 1, 13,22, 1, 13,23, 1, &
+  13,24, 1, 13,25, 1, 13,26, 1, 16,16, 1, 16,17, 1, 16,18, 1, &
+  16,21, 1, 16,22, 1, 16,23, 1, 16,24, 1, 16,25, 1, 16,26, 1, &
+  17,17, 1, 17,18, 1, 17,19, 1, 17,22, 1, 17,23, 1, 17,24, 1, &
+  17,26, 1, 18,18, 1, 18,19, 1, 18,20, 1, 18,21, 1, 18,22, 1, &
+  18,23, 1, 18,24, 1, 18,26, 1, 19,19, 1, 19,23, 1, 19,26, 1, &
+  20,22, 1, 20,23, 1, 20,24, 1, 20,25, 1, 20,26, 1, 21,23, 1, &
+  21,26, 1,  2, 2, 2,  2, 5, 2,  3,10, 2,  3,11, 2,  3,12, 2, &
+   3,16, 2,  3,17, 2,  4,13, 2,  4,14, 2,  4,15, 2,  4,18, 2, &
+   4,19, 2,  4,20, 2,  5, 5, 2,  5,11, 2,  5,13, 2,  5,17, 2, &
+   5,18, 2,  5,19, 2, 10,11, 2, 11,11, 2, 11,12, 2, 11,13, 2, &
+  11,16, 2, 11,17, 2, 11,18, 2, 11,19, 2, 11,20, 2, 12,12, 2, &
+  13,16, 2, 13,17, 2, 13,18, 2, 13,19, 2, 13,20, 2, 16,16, 2, &
+  17,18, 2, 18,19, 2,  5, 5, 3,  5,12, 3, 12,12, 3,  8,13, 6, &
+   9,13, 6, 10,13, 6, 11,13, 6, 12,13, 6, 12,18, 6,  6, 6, 7, &
+   6, 7, 7,  6,10, 7,  6,13, 7,  6,16, 7,  6,18, 7,  7, 7, 7, &
+   7,10, 7,  7,11, 7,  7,13, 7,  7,16, 7,  7,18, 7, 10,10, 7, &
+  10,11, 7, 10,13, 7, 10,16, 7, 10,18, 7, 11,11, 7, 11,13, 7, &
+  11,16, 7, 11,18, 7, 13,16, 7, 13,18, 7, 16,18, 7, 18,18, 7, &
+   6, 6, 8,  6, 7, 8,  6,10, 8,  6,13, 8,  6,16, 8,  6,18, 8, &
+   7, 7, 8,  7,10, 8,  7,11, 8,  7,13, 8,  7,16, 8,  7,18, 8, &
+  10,11, 8, 11,11, 8, 11,16, 8,  1,13, 9,  1,18, 9,  2,13, 9, &
+   2,18, 9,  3,13, 9,  3,18, 9,  4,13, 9,  4,18, 9,  5,13, 9, &
+   5,18, 9,  6,13, 9,  6,18, 9,  7,13, 9,  7,18, 9, 10,13, 9, &
+  13,16, 9, 13,17, 9, 13,18, 9, 13,19, 9, 13,20, 9, 18,20, 9, &
+   6, 6,10,  6, 7,10,  6,10,10,  6,13,10,  6,16,10,  6,18,10, &
+   7, 7,10,  7,10,10,  7,11,10,  7,13,10,  7,16,10,  7,18,10, &
+  10,10,10, 10,11,10, 10,13,10, 10,16,10, 10,18,10, 11,11,10, &
+  11,13,10, 11,16,10, 11,18,10, 13,16,10, 13,18,10, 16,18,10, &
+  18,18,10,  1, 1,11,  2, 2,11,  3, 3,11,  4, 4,11,  5, 5,11, &
+   6, 6,11,  7, 7,11,  8, 8,11,  9, 9,11, 10,10,11, 11,11,11, &
+  12,12,11, 13,13,11, 14,14,11, 15,15,11, 16,16,11, 17,17,11, &
+  18,18,11, 19,19,11, 20,20,11, 21,21,11, 22,22,11, 23,23,11, &
+  24,24,11, 25,25,11, 26,26,11 ], [3, nbcc1])
+real*8,parameter :: bcc1_val(nbcc1) = [ &
+    0.0000D0,   0.0042D0,  -0.0753D0,  -0.0500D0,  -0.0269D0,   0.0073D0,  -0.0943D0,   0.1582D0, &
+    0.0374D0,  -0.0193D0,   0.1252D0,   0.1825D0,   0.0718D0,   0.2579D0,   0.4078D0,   0.1821D0, &
+    0.4263D0,   0.4608D0,   0.1540D0,   0.0713D0,   0.0734D0,   0.1274D0,   0.3009D0,   0.0393D0, &
+    0.0000D0,  -0.0866D0,  -0.0192D0,   0.0333D0,   0.0118D0,  -0.1098D0,   0.0820D0,   0.0026D0, &
+   -0.0271D0,   0.1406D0,   0.4897D0,   0.0441D0,   0.2986D0,   0.4154D0,   0.2406D0,   0.4307D0, &
+    0.4509D0,   0.2128D0,   0.0625D0,   0.0844D0,   0.1257D0,   0.2728D0,   0.0000D0,   0.0000D0, &
+    0.0693D0,   0.0302D0,   0.0839D0,  -0.0297D0,   0.1522D0,   0.0069D0,   0.0388D0,   0.2193D0, &
+    0.2406D0,   0.1336D0,   0.3529D0,   0.5230D0,   0.2242D0,   0.4296D0,   0.5077D0,   0.1055D0, &
+    0.1123D0,   0.1253D0,   0.2752D0,   0.1292D0,   0.0000D0,  -0.0308D0,   0.0206D0,  -0.0895D0, &
+    0.0670D0,  -0.0432D0,   0.1394D0,   0.0070D0,   0.0901D0,   0.2828D0,   0.4820D0,   0.1826D0, &
+    0.4319D0,   0.4840D0,   0.1115D0,   0.0486D0,   0.1106D0,   0.2601D0,   0.0928D0,   0.0000D0, &
+    0.0040D0,  -0.1070D0,   0.0558D0,   0.0062D0,  -0.0543D0,   0.0520D0,   0.0798D0,   0.0286D0, &
+    0.3987D0,   0.3545D0,   0.2251D0,   0.4586D0,   0.4018D0,   0.2343D0,   0.0021D0,   0.0899D0, &
+    0.2338D0,   0.2886D0,   0.0575D0,   0.0000D0,  -0.1075D0,   0.0816D0,  -0.0074D0,  -0.0452D0, &
+    0.1394D0,   0.1877D0,   0.0451D0,   0.3270D0,   0.3895D0,   0.2269D0,   0.4285D0,   0.4445D0, &
+    0.1938D0,   0.0349D0,   0.0784D0,   0.1401D0,   0.2859D0,   0.0000D0,   0.0000D0,   0.1929D0, &
+    0.0799D0,   0.0635D0,   0.2190D0,   0.2100D0,   0.1703D0,   0.4597D0,   0.4543D0,   0.3273D0, &
+    0.5416D0,   0.5169D0,   0.1402D0,   0.1660D0,   0.2312D0,   0.3528D0,   0.1369D0,   0.0000D0, &
+   -0.0302D0,  -0.1185D0,   0.0867D0,  -0.0517D0,   0.2527D0,   0.2947D0,   0.0757D0,   0.3531D0, &
+    0.3359D0,   0.1037D0,  -0.0204D0,  -0.0369D0,   0.0876D0,   0.1898D0,  -0.2048D0,   0.0000D0, &
+   -0.0327D0,   0.1326D0,   0.0235D0,  -0.0059D0,   0.1682D0,   0.3046D0,   0.1593D0,   0.3657D0, &
+    0.3322D0,  -0.0155D0,  -0.0015D0,   0.0838D0,   0.2067D0,  -0.0865D0,   0.0000D0,   0.1794D0, &
+    0.0202D0,   0.2538D0,   0.4175D0,   0.2024D0,   0.3418D0,   0.1766D0,   0.0561D0,   0.0642D0, &
+    0.1802D0,  -0.0497D0,   0.0000D0,   0.1043D0,  -0.0985D0,   0.1287D0,   0.1498D0,   0.0315D0, &
+    0.1731D0,   0.2714D0,   0.1150D0,  -0.0554D0,  -0.0603D0,   0.0192D0,   0.1171D0,  -0.2444D0, &
+   -0.1634D0,   0.0000D0,   0.2229D0,   0.2336D0,   0.0442D0,   0.2152D0,   0.2093D0,   0.0083D0, &
+    0.0375D0,   0.0014D0,   0.0699D0,   0.1712D0,  -0.2010D0,   0.0000D0,   0.2762D0,  -0.1072D0, &
+    0.0592D0,  -0.2769D0,  -0.2065D0,  -0.1309D0,   0.0181D0,  -0.1593D0,   0.0000D0,  -0.3626D0, &
+    0.0675D0,  -0.1976D0,  -0.3077D0,  -0.2425D0,  -0.3756D0,   0.0000D0,   0.2576D0,   0.2971D0, &
+   -0.0936D0,  -0.0547D0,  -0.0260D0,   0.1105D0,  -0.1718D0,   0.0000D0,  -0.2350D0,  -0.4040D0, &
+   -0.2041D0,  -0.2761D0,  -0.1970D0,  -0.1490D0,  -0.4588D0,  -0.0555D0,  -0.0258D0,   0.0000D0, &
+   -0.0631D0,   0.0547D0,   0.2877D0,   0.1624D0,   0.2496D0,   0.6836D0,   0.2391D0,   0.1890D0, &
+    0.2755D0,   0.2834D0,   0.4447D0,   0.5617D0,   0.0000D0,   0.2204D0,   0.2335D0,   0.7150D0, &
+    0.3429D0,   0.3052D0,   0.1731D0,   0.0000D0,   0.0040D0,  -0.0467D0,   0.0535D0,   0.4287D0, &
+    0.1684D0,   0.3764D0,   0.4265D0,   0.0000D0,   0.1315D0,   0.2707D0,   0.1583D0,   0.2718D0, &
+    0.2792D0,   0.0000D0,  -0.5630D0,   0.3295D0,   0.0000D0,   0.3258D0,   0.0000D0,  -0.1168D0, &
+    0.0465D0,   0.1317D0,  -0.0817D0,  -0.0543D0,   0.1473D0,   0.0000D0,  -0.0653D0,  -0.0243D0, &
+   -0.1518D0,   0.2240D0,   0.2699D0,   0.0000D0,   0.0885D0,   0.2630D0,   0.1294D0,   0.2464D0, &
+    0.3144D0,   0.0000D0,   0.1698D0,   0.0677D0,   0.1806D0,   0.1565D0,   0.0000D0,  -0.0723D0, &
+    0.0456D0,   0.0419D0,   0.0710D0,   0.0983D0,   0.0587D0,   0.0000D0,   0.0000D0,  -0.0653D0, &
+   -0.0243D0,  -0.1518D0,   0.2240D0,   0.2699D0,   0.0000D0,   0.0885D0,   0.2630D0,   0.1294D0, &
+    0.2464D0,   0.3144D0,   0.1698D0,   0.0000D0,   0.0456D0,   0.1615D0,   0.0833D0,   0.1844D0, &
+    0.1879D0,   0.3046D0,   0.1969D0,   0.2653D0,   0.1713D0,   0.2549D0,   0.3281D0,   0.2797D0, &
+    0.2541D0,   0.3370D0,   0.3476D0,  -0.1500D0,   0.2354D0,   0.3195D0,   0.1530D0,   0.3916D0, &
+    0.3228D0,   0.5218D0,   0.0000D0,  -0.0653D0,  -0.0243D0,  -0.1518D0,   0.2240D0,   0.2699D0, &
+    0.0000D0,   0.0885D0,   0.2630D0,   0.1294D0,   0.2464D0,   0.3144D0,   0.0000D0,   0.1698D0, &
+    0.0677D0,   0.1806D0,   0.1565D0,   0.0000D0,  -0.0723D0,   0.0456D0,   0.0419D0,   0.0710D0, &
+    0.0983D0,   0.0587D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0, &
+    0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0, &
+    0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0, &
+    0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0 ]
+integer,parameter :: nbcc2 = 439
+integer,parameter :: bcc2_key(3, nbcc2) = reshape([ &
+   1, 1, 1,  1, 2, 1,  1, 3, 1,  1, 4, 1,  1, 5, 1,  1, 6, 1, &
+   1, 7, 1,  1, 8, 1,  1, 9, 1,  1,10, 1,  1,11, 1,  1,12, 1, &
+   1,47, 1,  1,13, 1,  1,49, 1,  1,50, 1,  1,16, 1,  1,17, 1, &
+   1,57, 1,  1,18, 1,  1,58, 1,  1,19, 1,  1,20, 1,  1,21, 1, &
+   1,59, 1,  1,22, 1,  1,60, 1,  1,23, 1,  1,61, 1,  1,24, 1, &
+   1,62, 1,  1,25, 1,  1,26, 1,  2, 2, 1,  2, 3, 1,  2, 4, 1, &
+   2, 5, 1,  2, 6, 1,  2, 7, 1,  2, 8, 1,  2, 9, 1,  2,10, 1, &
+   2,11, 1,  2,12, 1,  2,13, 1,  2,16, 1,  2,17, 1,  2,18, 1, &
+   2,19, 1,  2,20, 1,  2,21, 1,  2,22, 1,  2,23, 1,  2,24, 1, &
+   2,25, 1,  2,26, 1,  3, 3, 1,  3, 4, 1,  3, 5, 1,  3, 6, 1, &
+   3, 7, 1,  3, 8, 1,  3, 9, 1,  3,10, 1,  3,11, 1,  3,12, 1, &
+   3,13, 1,  3,16, 1,  3,17, 1,  3,18, 1,  3,19, 1,  3,20, 1, &
+   3,22, 1,  3,23, 1,  3,24, 1,  3,25, 1,  3,26, 1,  4, 4, 1, &
+   4, 5, 1,  4, 6, 1,  4, 7, 1,  4, 9, 1,  4,10, 1,  4,11, 1, &
+   4,12, 1,  4,13, 1,  4,16, 1,  4,17, 1,  4,18, 1,  4,19, 1, &
+   4,20, 1,  4,22, 1,  4,23, 1,  4,24, 1,  4,25, 1,  4,26, 1, &
+   5, 5, 1,  5, 6, 1,  5, 7, 1,  5, 8, 1,  5, 9, 1,  5,10, 1, &
+   5,11, 1,  5,12, 1,  5,13, 1,  5,16, 1,  5,17, 1,  5,18, 1, &
+   5,19, 1,  5,20, 1,  5,21, 1,  5,22, 1,  5,23, 1,  5,24, 1, &
+   5,25, 1,  5,26, 1,  6, 6, 1,  6, 7, 1,  6, 8, 1,  6,34, 1, &
+   6, 9, 1,  6,10, 1,  6,11, 1,  6,12, 1,  6,13, 1,  6,49, 1, &
+   6,50, 1,  6,16, 1,  6,17, 1,  6,18, 1,  6,19, 1,  6,20, 1, &
+   6,21, 1,  6,22, 1,  6,23, 1,  6,24, 1,  6,25, 1,  6,26, 1, &
+   7, 7, 1,  7, 8, 1,  7, 9, 1,  7,10, 1,  7,11, 1,  7,12, 1, &
+   7,13, 1,  7,16, 1,  7,17, 1,  7,18, 1,  7,19, 1,  7,20, 1, &
+   7,22, 1,  7,23, 1,  7,24, 1,  7,25, 1,  7,26, 1,  8, 8, 1, &
+   8, 9, 1,  8,10, 1,  8,11, 1,  8,13, 1,  8,16, 1,  8,17, 1, &
+   8,18, 1,  8,19, 1,  8,20, 1,  8,21, 1,  8,22, 1,  8,23, 1, &
+   8,24, 1,  8,25, 1, 28,26, 1,  8,26, 1,  9, 9, 1,  9,10, 1, &
+   9,11, 1,  9,12, 1,  9,13, 1,  9,16, 1,  9,17, 1,  9,18, 1, &
+   9,19, 1,  9,20, 1,  9,22, 1,  9,23, 1,  9,24, 1,  9,25, 1, &
+  33,26, 1, 34,26, 1,  9,26, 1, 10,10, 1, 10,11, 1, 10,13, 1, &
+  10,16, 1, 10,17, 1, 10,18, 1, 10,20, 1, 10,21, 1, 10,22, 1, &
+  10,23, 1, 10,24, 1, 10,26, 1, 11,11, 1, 11,12, 1, 39,13, 1, &
+  11,13, 1, 11,16, 1, 11,17, 1, 11,18, 1, 11,19, 1, 11,20, 1, &
+  11,21, 1, 11,22, 1, 11,23, 1, 11,24, 1, 11,25, 1, 11,26, 1, &
+  12,26, 1, 13,13, 1, 13,16, 1, 13,17, 1, 13,18, 1, 13,19, 1, &
+  13,20, 1, 13,21, 1, 13,22, 1, 13,23, 1, 13,24, 1, 13,25, 1, &
+  46,26, 1, 13,26, 1, 49,26, 1, 50,26, 1, 51,26, 1, 16,16, 1, &
+  16,17, 1, 16,18, 1, 16,21, 1, 16,22, 1, 16,23, 1, 16,24, 1, &
+  16,25, 1, 16,26, 1, 17,17, 1, 17,18, 1, 17,19, 1, 17,22, 1, &
+  17,23, 1, 17,24, 1, 17,26, 1, 18,18, 1, 18,19, 1, 18,20, 1, &
+  18,21, 1, 18,22, 1, 18,23, 1, 18,24, 1, 18,26, 1, 19,19, 1, &
+  19,23, 1, 19,26, 1, 20,22, 1, 20,23, 1, 20,24, 1, 20,25, 1, &
+  20,26, 1, 21,23, 1, 21,26, 1,  2, 2, 2,  2, 5, 2,  3,10, 2, &
+   3,11, 2,  3,12, 2,  3,16, 2,  3,17, 2, 54,13, 2,  4,13, 2, &
+   4,14, 2,  4,15, 2,  4,18, 2,  4,19, 2,  4,20, 2,  5, 5, 2, &
+   5,11, 2,  5,13, 2,  5,17, 2,  5,18, 2,  5,19, 2, 10,11, 2, &
+  11,11, 2, 11,12, 2, 11,13, 2, 11,16, 2, 11,17, 2, 11,18, 2, &
+  11,19, 2, 11,20, 2, 12,12, 2, 13,16, 2, 13,17, 2, 48,55, 2, &
+  49,55, 2, 50,56, 2, 13,18, 2, 13,19, 2, 13,20, 2, 16,16, 2, &
+  17,18, 2, 56,18, 2, 18,19, 2,  5, 5, 3,  5,12, 3, 12,12, 3, &
+   8,13, 6,  9,13, 6, 10,13, 6, 11,13, 6, 12,13, 6, 12,18, 6, &
+   6, 6, 7,  6, 7, 7,  6,10, 7,  6,13, 7,  6,16, 7,  6,18, 7, &
+   7, 7, 7,  7,10, 7,  7,11, 7,  7,42, 7,  7,13, 7,  7,16, 7, &
+   7,18, 7, 10,10, 7, 10,11, 7, 10,13, 7, 10,16, 7, 10,18, 7, &
+  11,11, 7, 11,13, 7, 11,16, 7, 11,18, 7, 13,16, 7, 13,18, 7, &
+  16,18, 7, 18,18, 7,  6, 6, 8,  6, 7, 8,  6,10, 8,  6,13, 8, &
+   6,16, 8,  6,18, 8,  7, 7, 8,  7,10, 8,  7,11, 8,  7,42, 8, &
+   7,13, 8,  7,16, 8,  7,18, 8, 10,11, 8, 11,11, 8, 11,16, 8, &
+   1,13, 9,  1,18, 9,  2,13, 9,  2,18, 9,  3,13, 9,  3,18, 9, &
+   4,13, 9,  4,18, 9,  5,13, 9,  5,18, 9,  6,13, 9,  6,18, 9, &
+   7,13, 9,  7,18, 9, 10,13, 9, 13,16, 9, 13,17, 9, 13,18, 9, &
+  13,19, 9, 13,20, 9, 18,20, 9,  6, 6,10,  6, 7,10,  6,10,10, &
+   6,13,10,  6,16,10,  6,18,10,  7, 7,10,  7,10,10,  7,11,10, &
+   7,13,10,  7,16,10,  7,18,10, 10,10,10, 10,11,10, 10,13,10, &
+  10,16,10, 10,18,10, 11,11,10, 11,13,10, 11,16,10, 11,18,10, &
+  13,16,10, 13,18,10, 16,18,10, 18,18,10,  1, 1,11,  2, 2,11, &
+   3, 3,11,  4, 4,11,  5, 5,11,  6, 6,11,  7, 7,11,  8, 8,11, &
+   9, 9,11, 10,10,11, 11,11,11, 12,12,11, 13,13,11, 14,14,11, &
+  15,15,11, 16,16,11, 17,17,11, 18,18,11, 19,19,11, 20,20,11, &
+  21,21,11, 22,22,11, 23,23,11, 24,24,11, 25,25,11, 26,26,11, &
+  27,26, 1,  3,29, 2,  4,44, 2,  4,44, 1, 44,26, 1,  4,45, 9, &
+   1,27, 1 ], [3, nbcc2])
+real*8,parameter :: bcc2_val(nbcc2) = [ &
+    0.0000D0,   0.0042D0,  -0.0753D0,  -0.0500D0,  -0.0269D0,   0.0073D0,  -0.0943D0,   0.1582D0, &
+    0.0374D0,   0.0100D0,   0.1252D0,   0.1825D0,   0.0600D0,   0.0950D0,   0.0950D0,  -0.1050D0, &
+    0.2579D0,   0.2500D0,   0.1500D0,   0.2300D0,   0.0900D0,   0.4263D0,   0.3500D0,   0.1540D0, &
+   -0.0500D0,   0.0900D0,   0.1500D0,   0.1500D0,   0.2400D0,   0.2100D0,   0.4900D0,   0.2950D0, &
+    0.0393D0,   0.0000D0,  -0.0866D0,  -0.0192D0,   0.0333D0,   0.0118D0,  -0.1098D0,   0.0820D0, &
+    0.0026D0,  -0.0271D0,   0.1406D0,   0.4897D0,   0.0441D0,   0.2986D0,   0.4154D0,   0.2406D0, &
+    0.4307D0,   0.4509D0,   0.2128D0,   0.0625D0,   0.1600D0,   0.1257D0,   0.2728D0,  -0.0500D0, &
+    0.0000D0,   0.0693D0,   0.0302D0,   0.0839D0,  -0.0297D0,   0.1522D0,   0.0069D0,   0.0388D0, &
+    0.2193D0,   0.2406D0,   0.1336D0,   0.3529D0,   0.5230D0,   0.2242D0,   0.4296D0,   0.5077D0, &
+    0.1055D0,   0.1123D0,   0.1253D0,   0.2752D0,   0.1292D0,   0.0000D0,  -0.0308D0,   0.0206D0, &
+   -0.0895D0,   0.0000D0,  -0.0432D0,   0.1394D0,   0.0070D0,   0.0901D0,   0.2828D0,   0.4820D0, &
+    0.1826D0,   0.4319D0,   0.4840D0,   0.1115D0,   0.0486D0,   0.1106D0,   0.2601D0,   0.0928D0, &
+    0.0000D0,   0.0040D0,  -0.1070D0,   0.0558D0,   0.0062D0,  -0.0543D0,   0.0520D0,   0.0798D0, &
+    0.0286D0,   0.3987D0,   0.3545D0,   0.2251D0,   0.4586D0,   0.4018D0,   0.2343D0,   0.0021D0, &
+    0.0899D0,   0.2338D0,   0.2886D0,  -0.0300D0,   0.0000D0,  -0.1075D0,   0.2200D0,  -0.1000D0, &
+   -0.0074D0,  -0.0452D0,   0.1394D0,   0.1877D0,   0.0451D0,   0.0451D0,  -0.1000D0,   0.3270D0, &
+    0.3895D0,   0.1000D0,   0.4285D0,   0.4445D0,   0.1938D0,   0.0700D0,   0.1700D0,   0.1401D0, &
+    0.4230D0,   0.0180D0,   0.0000D0,   0.1929D0,   0.0799D0,   0.0635D0,   0.2190D0,   0.2100D0, &
+    0.1703D0,   0.4597D0,   0.4543D0,   0.3273D0,   0.5416D0,   0.5169D0,   0.1402D0,   0.1660D0, &
+    0.2312D0,   0.3528D0,   0.1369D0,   0.0000D0,  -0.0302D0,  -0.1185D0,   0.0867D0,  -0.0517D0, &
+    0.2527D0,   0.2947D0,   0.0757D0,   0.3531D0,   0.3359D0,   0.1037D0,  -0.0204D0,  -0.0369D0, &
+    0.0876D0,   0.1898D0,  -0.1000D0,  -0.2600D0,   0.0000D0,  -0.0327D0,   0.1326D0,   0.0235D0, &
+   -0.0059D0,   0.1682D0,   0.3046D0,   0.1593D0,   0.3657D0,   0.3322D0,  -0.0155D0,  -0.0015D0, &
+    0.0838D0,   0.2067D0,  -0.2000D0,   0.0800D0,  -0.0865D0,   0.0000D0,   0.1794D0,   0.0600D0, &
+    0.2538D0,   0.4175D0,   0.2024D0,   0.3418D0,   0.1766D0,   0.0561D0,   0.0642D0,   0.1802D0, &
+   -0.1000D0,   0.0000D0,   0.1043D0,   0.0000D0,  -0.0985D0,   0.1287D0,   0.1498D0,   0.0315D0, &
+    0.1731D0,   0.2714D0,   0.1150D0,  -0.0554D0,  -0.0603D0,   0.0192D0,   0.1171D0,  -0.2444D0, &
+   -0.1634D0,   0.0000D0,   0.2229D0,   0.2336D0,   0.0442D0,   0.2152D0,   0.2093D0,   0.0083D0, &
+    0.0375D0,   0.0014D0,   0.0699D0,   0.1712D0,  -0.3000D0,  -0.2400D0,  -0.2100D0,   0.0000D0, &
+   -0.1000D0,   0.0000D0,   0.2762D0,  -0.1072D0,   0.0592D0,  -0.2769D0,  -0.2065D0,  -0.1309D0, &
+    0.0181D0,  -0.1100D0,   0.0000D0,  -0.3626D0,   0.0675D0,  -0.1976D0,  -0.3077D0,  -0.2425D0, &
+   -0.3756D0,   0.0000D0,   0.2576D0,   0.2971D0,  -0.0936D0,  -0.0547D0,  -0.0260D0,   0.1105D0, &
+   -0.1718D0,   0.0000D0,  -0.2350D0,  -0.4040D0,  -0.2041D0,  -0.2761D0,  -0.1970D0,  -0.1490D0, &
+   -0.4588D0,  -0.0555D0,  -0.0258D0,   0.0000D0,  -0.0631D0,   0.0547D0,   0.2877D0,   0.1624D0, &
+    0.2496D0,   0.6836D0,   0.2391D0,   0.2391D0,   0.1400D0,   0.2000D0,   0.2834D0,   0.4447D0, &
+    0.5617D0,   0.0000D0,   0.2204D0,   0.2335D0,   0.7150D0,   0.1200D0,   0.3052D0,   0.1731D0, &
+    0.0000D0,   0.0040D0,  -0.0467D0,   0.0535D0,   0.4287D0,   0.1684D0,   0.3764D0,   0.4265D0, &
+    0.0000D0,   0.1315D0,   0.5000D0,   0.3500D0,   0.5000D0,   0.5000D0,   0.1583D0,   0.2450D0, &
+    0.3500D0,   0.0000D0,  -0.5630D0,  -0.8500D0,   0.3295D0,   0.0000D0,   0.4150D0,   0.0000D0, &
+   -0.1168D0,   0.0465D0,   0.1317D0,  -0.0817D0,  -0.0543D0,   0.1473D0,   0.0000D0,   0.0000D0, &
+   -0.0750D0,  -0.1518D0,   0.2240D0,   0.1250D0,   0.0000D0,   0.0885D0,   0.2630D0,   0.0000D0, &
+    0.0850D0,   0.2464D0,   0.3144D0,   0.0000D0,   0.1698D0,   0.0677D0,   0.1806D0,   0.1565D0, &
+    0.0000D0,  -0.0723D0,   0.0456D0,   0.0419D0,   0.0710D0,   0.0983D0,   0.0587D0,   0.0000D0, &
+    0.0000D0,   0.0000D0,  -0.0243D0,  -0.1518D0,   0.2240D0,   0.1250D0,   0.0000D0,   0.0885D0, &
+    0.2630D0,   0.0000D0,   0.1294D0,   0.2464D0,   0.3144D0,   0.1698D0,   0.0000D0,   0.0456D0, &
+    0.1615D0,   0.0833D0,   0.1844D0,   0.1879D0,   0.3046D0,   0.1969D0,   0.2653D0,   0.1713D0, &
+    0.2549D0,   0.3281D0,   0.2797D0,   0.2541D0,   0.3370D0,   0.3476D0,   0.0400D0,   0.2354D0, &
+    0.3195D0,   0.1530D0,   0.3916D0,   0.3228D0,   0.5218D0,   0.0000D0,  -0.0653D0,  -0.0243D0, &
+   -0.1518D0,   0.2240D0,   0.2699D0,   0.0000D0,   0.0885D0,   0.2630D0,   0.1294D0,   0.2464D0, &
+    0.3144D0,   0.0000D0,   0.1698D0,   0.0677D0,   0.1806D0,   0.1565D0,   0.0000D0,  -0.0723D0, &
+    0.0456D0,   0.0419D0,   0.0710D0,   0.0983D0,   0.0587D0,   0.0000D0,   0.0000D0,   0.0000D0, &
+    0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0, &
+    0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0, &
+    0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0,   0.0000D0, &
+   -0.2600D0,   0.4600D0,   0.1500D0,   0.0901D0,  -0.2350D0,   0.1600D0,   0.1300D0 ]
+
+bcc_tab = 0.0D0
+bcc_has = .false.
+bcc_parent = 0
+bcc_tint(0) = 0
+bcc_tint(1:62) = tint_all(1:62)
+bcc_tname(0) = "--"
+bcc_tname(1:62) = tname_all(1:62)
+
+if (ibcc_ver == 2) then
+    bcc_parent(1:62) = par_abcg2(1:62)
+    do k = 1, nbcc2
+        t1 = bcc2_key(1, k)
+        t2 = bcc2_key(2, k)
+        bt = bcc2_key(3, k)
+        bcc_tab(t1, t2, bt) =  bcc2_val(k)
+        bcc_has(t1, t2, bt) = .true.
+        bcc_tab(t2, t1, bt) = -bcc2_val(k)
+        bcc_has(t2, t1, bt) = .true.
+    end do
+else
+    do k = 1, nbcc1
+        t1 = bcc1_key(1, k)
+        t2 = bcc1_key(2, k)
+        bt = bcc1_key(3, k)
+        bcc_tab(t1, t2, bt) =  bcc1_val(k)
+        bcc_has(t1, t2, bt) = .true.
+        bcc_tab(t2, t1, bt) = -bcc1_val(k)
+        bcc_has(t2, t1, bt) = .true.
+    end do
+end if
+end subroutine
+
+
+!!---- Classify AM1-BCC / ABCG2 ring aromaticity (AR1 = pure 6-membered
+!!     aromatic rings, AR2 = planar 5- or 6-membered conjugated hetero-rings,
+!!     AR3 = planar rings with exocyclic double bonds to non-ring atoms),
+!!     applying Note 6 of ATOMTYPE_BCC.DEF / ATOMTYPE_ABCG2.DEF (a 5-membered
+!!     ring fused to an AR1 6-membered ring, e.g. indole, is not AR2).
+subroutine am1bcc_set_aromaticity(natm, eleidx, nbond, b_i, b_j, bo_kek, fchg, &
+                                  maxnb, nnb, nb_atm, nb_bnd, nring, ring_len, ring_atms, maxrlen, &
+                                  atm_ar1, atm_ar2, atm_ar3, ring_ar1, ring_ar2, bnd_ar12)
+implicit none
+integer,intent(in) :: natm, eleidx(natm), nbond, b_i(max(1, nbond)), b_j(max(1, nbond))
+integer,intent(in) :: bo_kek(max(1, nbond)), fchg(natm), maxnb
+integer,intent(in) :: nnb(natm), nb_atm(maxnb, natm), nb_bnd(maxnb, natm)
+integer,intent(in) :: nring, maxrlen, ring_len(max(1, nring)), ring_atms(maxrlen, max(1, nring))
+logical,intent(out) :: atm_ar1(natm), atm_ar2(natm), atm_ar3(natm)
+logical,intent(out) :: ring_ar1(max(1, nring)), ring_ar2(max(1, nring)), bnd_ar12(max(1, nbond))
+
+integer :: r, r2, j, k, u, v, nxt, e, rlen, ndbl_in, ndonor, nshared, zu, du
+logical :: has_exo_dbl, all_ar1_ok, all_sp2, is_donor
+logical,allocatable :: in_any_ring(:), in_this_ring(:), has_in_dbl(:), ring_ar3(:)
+
+atm_ar1 = .false.; atm_ar2 = .false.; atm_ar3 = .false.
+ring_ar1 = .false.; ring_ar2 = .false.
+bnd_ar12 = .false.
+if (nring <= 0 .or. nbond <= 0) return
+
+allocate(in_any_ring(natm), in_this_ring(natm), has_in_dbl(natm), ring_ar3(max(1, nring)))
+ring_ar3 = .false.
+
+in_any_ring = .false.
+do r = 1, nring
+    do j = 1, ring_len(r)
+        in_any_ring(ring_atms(j, r)) = .true.
+    end do
+end do
+
+! Track atoms that participate in at least one endocyclic double bond (in any ring)
+has_in_dbl = .false.
+do r = 1, nring
+    rlen = ring_len(r)
+    do j = 1, rlen
+        u = ring_atms(j, r)
+        if (j == rlen) then
+            nxt = ring_atms(1, r)
+        else
+            nxt = ring_atms(j + 1, r)
+        end if
+        do k = 1, nnb(u)
+            if (nb_atm(k, u) == nxt) then
+                if (bo_kek(nb_bnd(k, u)) == 2) then
+                    has_in_dbl(u) = .true.
+                    has_in_dbl(nxt) = .true.
+                end if
+                exit
+            end if
+        end do
+    end do
+end do
+
+! Pass 1: Identify pure 6-membered AR1 rings, planar conjugated AR2 rings, and AR3 rings
+do r = 1, nring
+    rlen = ring_len(r)
+    if (rlen /= 5 .and. rlen /= 6) cycle
+
+    in_this_ring = .false.
+    do j = 1, rlen
+        in_this_ring(ring_atms(j, r)) = .true.
+    end do
+
+    has_exo_dbl = .false.
+    all_sp2 = .true.
+    all_ar1_ok = .true.
+    ndbl_in = 0
+    ndonor = 0
+
+    do j = 1, rlen
+        u = ring_atms(j, r)
+        zu = eleidx(u)
+        du = nnb(u)
+        if (j == rlen) then
+            nxt = ring_atms(1, r)
+        else
+            nxt = ring_atms(j + 1, r)
+        end if
+
+        ! Check endocyclic bond u-nxt
+        do k = 1, nnb(u)
+            if (nb_atm(k, u) == nxt) then
+                e = nb_bnd(k, u)
+                if (bo_kek(e) == 2) ndbl_in = ndbl_in + 1
+                if (bo_kek(e) == 3) then
+                    all_sp2 = .false.
+                    all_ar1_ok = .false.
+                end if
+                exit
+            end if
+        end do
+
+        ! Check for exocyclic double bond to a non-ring atom
+        do k = 1, nnb(u)
+            v = nb_atm(k, u)
+            if (in_this_ring(v)) cycle
+            if (bo_kek(nb_bnd(k, u)) == 2 .and. (.not. in_any_ring(v))) then
+                has_exo_dbl = .true.
+            end if
+        end do
+
+        ! Check general planar sp2 / lone-pair suitability
+        if (.not. ((zu == 6 .and. du == 3) .or. &
+                   (zu == 7 .and. (du == 2 .or. du == 3)) .or. &
+                   (zu == 8 .and. du == 2) .or. &
+                   (zu == 15 .and. (du == 2 .or. du == 3)) .or. &
+                   (zu == 16 .and. du == 2))) then
+            all_sp2 = .false.
+        end if
+
+        ! Check AR1 6-ring atom suitability (each atom contributes 1 pi electron)
+        if (.not. (((zu == 6 .and. du == 3) .or. &
+                    (zu == 7 .and. du == 2 .and. fchg(u) == 0) .or. &
+                    (zu == 7 .and. du == 3 .and. fchg(u) == 1) .or. &
+                    (zu == 8 .and. du == 2 .and. fchg(u) == 1) .or. &
+                    (zu == 15 .and. du == 2 .and. fchg(u) == 0) .or. &
+                    (zu == 16 .and. du == 2 .and. fchg(u) == 1)) .and. has_in_dbl(u))) then
+            all_ar1_ok = .false.
+        end if
+
+        ! Count 2-pi-electron heteroatom donors for AR2 rings
+        is_donor = (zu == 7 .and. du == 3 .and. fchg(u) == 0) .or. &
+                   (zu == 7 .and. du == 2 .and. fchg(u) == -1) .or. &
+                   (zu == 8 .and. du == 2 .and. fchg(u) == 0) .or. &
+                   (zu == 16 .and. du == 2 .and. fchg(u) == 0) .or. &
+                   (zu == 15 .and. du == 3 .and. fchg(u) == 0) .or. &
+                   (zu == 6 .and. du == 3 .and. fchg(u) == -1)
+        if (is_donor .and. (.not. has_in_dbl(u))) ndonor = ndonor + 1
+    end do
+
+    if (.not. all_sp2) cycle
+
+    if (has_exo_dbl) then
+        ring_ar3(r) = .true.
+    else if (rlen == 6 .and. all_ar1_ok .and. ndbl_in >= 2) then
+        ring_ar1(r) = .true.
+    else if ((rlen == 5 .or. rlen == 6) .and. ndbl_in >= 2 .and. ndonor >= 1) then
+        ring_ar2(r) = .true.
+    end if
+end do
+
+! Pass 2: Enforce Note 6 of ATOMTYPE_BCC.DEF / ATOMTYPE_ABCG2.DEF:
+! A 5-membered ring fused (sharing >=2 atoms) to a 6-membered AR1 aromatic ring
+! (e.g. indole, benzimidazole, benzofuran, adenine) is NOT considered AR2.
+do r = 1, nring
+    if (.not. ring_ar2(r)) cycle
+    if (ring_len(r) /= 5) cycle
+    do r2 = 1, nring
+        if (.not. ring_ar1(r2)) cycle
+        if (ring_len(r2) /= 6) cycle
+        nshared = 0
+        do j = 1, 5
+            u = ring_atms(j, r)
+            do k = 1, 6
+                if (ring_atms(k, r2) == u) then
+                    nshared = nshared + 1
+                    exit
+                end if
+            end do
+        end do
+        if (nshared >= 2) then
+            ring_ar2(r) = .false.
+            exit
+        end if
+    end do
+end do
+
+! Mark aromatic atoms and aromatic bonds from surviving AR1 and AR2 rings
+do r = 1, nring
+    rlen = ring_len(r)
+    if (ring_ar3(r)) then
+        do j = 1, rlen
+            atm_ar3(ring_atms(j, r)) = .true.
+        end do
+    end if
+    if (ring_ar1(r)) then
+        do j = 1, rlen
+            atm_ar1(ring_atms(j, r)) = .true.
+        end do
+    end if
+    if (ring_ar2(r)) then
+        do j = 1, rlen
+            atm_ar2(ring_atms(j, r)) = .true.
+        end do
+    end if
+    if (ring_ar1(r) .or. ring_ar2(r)) then
+        do j = 1, rlen
+            u = ring_atms(j, r)
+            if (j == rlen) then
+                nxt = ring_atms(1, r)
+            else
+                nxt = ring_atms(j + 1, r)
+            end if
+            do k = 1, nnb(u)
+                if (nb_atm(k, u) == nxt) then
+                    bnd_ar12(nb_bnd(k, u)) = .true.
+                    exit
+                end if
+            end do
+        end do
+    end if
+end do
+deallocate(in_any_ring, in_this_ring, has_in_dbl, ring_ar3)
+end subroutine
+
+
+!!---- Assign AM1-BCC / ABCG2 bond type codes:
+!!       1 = single, 2 = double, 3 = triple,
+!!       6 = dative (semi-polar N+-O- / N+-S- such as amine/pyridine/nitrile N-oxide),
+!!       7 = aromatic single, 8 = aromatic double,
+!!       9 = delocalized or formally charged single bond to terminal O/S
+!!           (carboxylate, nitro/nitrate, alkoxide/phenoxide/thiolate, phosphate/sulfonate/sulfate).
+subroutine am1bcc_assign_bond_types(natm, eleidx, nbond, b_i, b_j, bo_kek, fchg, &
+                                    maxnb, nnb, nb_atm, nb_bnd, bnd_ar12, bcc_btype)
+implicit none
+integer,intent(in) :: natm, eleidx(natm), nbond, b_i(nbond), b_j(nbond)
+integer,intent(in) :: bo_kek(nbond), fchg(natm), maxnb
+integer,intent(in) :: nnb(natm), nb_atm(maxnb, natm), nb_bnd(maxnb, natm)
+logical,intent(in) :: bnd_ar12(nbond)
+integer,intent(out) :: bcc_btype(nbond)
+
+integer :: u, k, v, e, zu, n_neg_os, n_dbl_os, term_e(8), n_term_os
+
+! Default to Kekule bond order (1, 2, 3), upgrading AR1/AR2 ring bonds to 7/8
+do e = 1, nbond
+    if (bnd_ar12(e)) then
+        if (bo_kek(e) == 2) then
+            bcc_btype(e) = 8
+        else
+            bcc_btype(e) = 7
+        end if
+    else
+        bcc_btype(e) = bo_kek(e)
+    end if
+end do
+
+! Detect dative (6) and delocalized/charged (9) bonds to terminal O/S atoms
+do u = 1, natm
+    zu = eleidx(u)
+    if (zu /= 6 .and. zu /= 7 .and. zu /= 15 .and. zu /= 16) cycle
+
+    n_neg_os = 0
+    n_dbl_os = 0
+    n_term_os = 0
+    do k = 1, nnb(u)
+        v = nb_atm(k, u)
+        e = nb_bnd(k, u)
+        if ((eleidx(v) == 8 .or. eleidx(v) == 16) .and. nnb(v) == 1) then
+            if (n_term_os < 8) then
+                n_term_os = n_term_os + 1
+                term_e(n_term_os) = e
+            end if
+            if (bo_kek(e) == 1 .and. fchg(v) == -1) then
+                n_neg_os = n_neg_os + 1
+            else if (bo_kek(e) == 2) then
+                n_dbl_os = n_dbl_os + 1
+            end if
+        end if
+    end do
+    if (n_term_os == 0) cycle
+
+    ! Case 1: Dative N+-O- / N+-S- bond (e.g. amine N-oxide, pyridine N-oxide, nitrile N-oxide)
+    if (zu == 7 .and. fchg(u) == 1 .and. n_neg_os == 1 .and. n_dbl_os == 0) then
+        bcc_btype(term_e(1)) = 6
+    ! Case 2: Delocalized or negatively charged terminal O/S (carboxylate, nitro, alkoxide,
+    ! phenoxide, thiolate, anionic phosphates, sulfonates, sulfates, sulfinates)
+    else if (n_neg_os >= 1 .or. (zu == 7 .and. n_dbl_os >= 2)) then
+        do k = 1, n_term_os
+            bcc_btype(term_e(k)) = 9
+        end do
+    end if
+end do
+end subroutine
+
+
+!!---- Assign dense atom type IDs (1..26 for classic Jakalian 2002 / ATOMTYPE_BCC.DEF
+!!     when ibcc_ver=1; 1..62 for full AmberTools 26 ATOMTYPE_ABCG2.DEF when ibcc_ver=2).
+!!     Non-BCC elements (e.g. B, Al, Zn, Na, Mg) receive type ID 0.
+subroutine am1bcc_assign_atom_types_ver(ibcc_ver, natm, eleidx, nbond, bcc_btype, &
+                                        maxnb, nnb, nb_atm, nb_bnd, nring, ring_len, ring_atms, maxrlen, &
+                                        atm_ar1, atm_ar2, atm_ar3, bcc_tid)
+implicit none
+integer,intent(in) :: ibcc_ver, natm, eleidx(natm), nbond
+integer,intent(in) :: bcc_btype(max(1, nbond)), maxnb
+integer,intent(in) :: nnb(natm), nb_atm(maxnb, natm), nb_bnd(maxnb, natm)
+integer,intent(in) :: nring, maxrlen, ring_len(max(1, nring)), ring_atms(maxrlen, max(1, nring))
+logical,intent(in) :: atm_ar1(natm), atm_ar2(natm), atm_ar3(natm)
+integer,intent(out) :: bcc_tid(natm)
+
+! Dense type IDs matching am1bcc_load_params_ver (1..26 classic, 27..62 ABCG2)
+integer,parameter :: T11= 1, T12= 2, T13= 3, T14= 4, T15= 5, T16= 6, T17= 7
+integer,parameter :: T21= 8, T22= 9, T23=10, T24=11, T25=12
+integer,parameter :: T31=13, T32=14, T33=15, T41=16, T42=17
+integer,parameter :: T51=18, T52=19, T53=20, T61=21
+integer,parameter :: T71=22, T72=23, T73=24, T74=25, T91=26
+integer,parameter :: T2X=27, T2F=28, T2Y=29, T20=30, T2W=31, T2V=32, T2U=33, T2T=34
+integer,parameter :: T2A=35, T2B=36, T2C=37, T2D=38, T2E=39, T29=40, T28=41, T27=42, T26=43
+integer,parameter :: T3X=44, T3Y=45, T30=46, T34=47, T3F=48, T3P=49, T3Q=50, T3S=51
+integer,parameter :: T1A=54, T43=55, T44=56, T50=57, T54=58
+integer,parameter :: T7X=59, T7Y=60, T7Z=61, T7W=62
+
+integer :: u, v, w, w1, w2, c1, c2, c3, o2, o3, x1, x2, a1, a2
+integer :: k, k2, k3, k4, k5, r, j, zu, du, bt
+integer :: n_o1, n_sb, n_db, n_SB_strict, n_DB_strict, n_n2_r5, n_ar1_c, n_co, n_cs, n_o2c4
+integer,allocatable :: nh_atm(:)
+logical,allocatable :: in_rg(:), in_rg3(:), in_rg5(:), in_rg6(:)
+logical,allocatable :: ar12(:), ar23(:), has_db_atm(:)
+logical :: matched, has_s1, has_o1, has_ar1c
+
+allocate(nh_atm(natm), in_rg(natm), in_rg3(natm), in_rg5(natm), in_rg6(natm))
+allocate(ar12(natm), ar23(natm), has_db_atm(natm))
+bcc_tid = 0
+in_rg = .false.; in_rg3 = .false.; in_rg5 = .false.; in_rg6 = .false.
+do r = 1, nring
+    if (ring_len(r) >= 3 .and. ring_len(r) <= 9) then
+        do j = 1, ring_len(r)
+            u = ring_atms(j, r)
+            in_rg(u) = .true.
+            if (ring_len(r) == 3) in_rg3(u) = .true.
+            if (ring_len(r) == 5) in_rg5(u) = .true.
+            if (ring_len(r) == 6) in_rg6(u) = .true.
+        end do
+    end if
+end do
+
+ar12(:) = atm_ar1(:) .or. atm_ar2(:)
+ar23(:) = atm_ar2(:) .or. atm_ar3(:)
+nh_atm = 0
+has_db_atm = .false.
+do u = 1, natm
+    do k = 1, nnb(u)
+        if (eleidx(nb_atm(k, u)) == 1) nh_atm(u) = nh_atm(u) + 1
+        bt = bcc_btype(nb_bnd(k, u))
+        if (bt == 2 .or. bt == 8) has_db_atm(u) = .true.
+    end do
+end do
+
+do u = 1, natm
+    zu = eleidx(u)
+    du = nnb(u)
+    select case (zu)
+
+    ! ---- Hydrogen & Silicon ----
+    case (1)
+        bcc_tid(u) = T91
+    case (14)
+        bcc_tid(u) = T61
+
+    ! ---- Halogens (71..74; ABCG2 adds 7X/7Y/7Z/7W for polyhalo sp3 carbons) ----
+    case (9)
+        bcc_tid(u) = T71
+        if (ibcc_ver == 2 .and. du == 1 .and. nh_atm(u) == 0) then
+            v = nb_atm(1, u)
+            if (eleidx(v) == 6 .and. nnb(v) == 4 .and. count_nbr_zd(v, u, 9, 1) >= 1) bcc_tid(u) = T7X
+        end if
+    case (17)
+        bcc_tid(u) = T72
+        if (ibcc_ver == 2 .and. du == 1 .and. nh_atm(u) == 0) then
+            v = nb_atm(1, u)
+            if (eleidx(v) == 6 .and. nnb(v) == 4 .and. count_nbr_zd(v, u, 17, 1) >= 2) bcc_tid(u) = T7Y
+        end if
+    case (35)
+        bcc_tid(u) = T73
+        if (ibcc_ver == 2 .and. du == 1 .and. nh_atm(u) == 0) then
+            v = nb_atm(1, u)
+            if (eleidx(v) == 6 .and. nnb(v) == 4 .and. count_nbr_zd(v, u, 35, 1) >= 2) bcc_tid(u) = T7Z
+        end if
+    case (53)
+        bcc_tid(u) = T74
+        if (ibcc_ver == 2 .and. du == 1 .and. nh_atm(u) == 0) then
+            v = nb_atm(1, u)
+            if (eleidx(v) == 6 .and. nnb(v) == 4 .and. count_nbr_zd(v, u, 53, 1) >= 2) bcc_tid(u) = T7W
+        end if
+
+    ! ---- Carbon (11..17; ABCG2 adds 1A for Ph-C(=O/S)-Ph) ----
+    case (6)
+        if (du == 4) then
+            bcc_tid(u) = T11
+        else if (du == 2 .or. du == 1) then
+            bcc_tid(u) = T15
+        else if (du == 3) then
+            if (ar12(u)) then
+                matched = .false.
+                do k = 1, du
+                    v = nb_atm(k, u)
+                    if (ar12(v) .and. ((eleidx(v) == 8 .and. nnb(v) == 2) .or. &
+                                       (eleidx(v) == 7 .and. nnb(v) == 2))) then
+                        matched = .true.; exit
+                    end if
+                end do
+                if (matched) then
+                    bcc_tid(u) = T17
+                else
+                    bcc_tid(u) = T16
+                end if
+            else
+                ! Check carbonyl / thiocarbonyl / carboxylate (1A or 14)
+                matched = .false.
+                n_ar1_c = 0
+                do k = 1, du
+                    v = nb_atm(k, u)
+                    if ((eleidx(v) == 8 .or. eleidx(v) == 16) .and. nnb(v) == 1) matched = .true.
+                    if (eleidx(v) == 6 .and. nnb(v) == 3 .and. atm_ar1(v)) n_ar1_c = n_ar1_c + 1
+                end do
+                if (matched) then
+                    if (ibcc_ver == 2 .and. n_ar1_c >= 2) then
+                        bcc_tid(u) = T1A
+                    else
+                        bcc_tid(u) = T14
+                    end if
+                else
+                    ! Check imine / guanidinium / phosphaalkene (13)
+                    matched = .false.
+                    do k = 1, du
+                        v = nb_atm(k, u)
+                        bt = bcc_btype(nb_bnd(k, u))
+                        if ((bt == 2 .or. bt == 8) .and. &
+                            (eleidx(v) == 7 .or. eleidx(v) == 15) .and. &
+                            (nnb(v) >= 2 .and. nnb(v) <= 4)) then
+                            matched = .true.; exit
+                        end if
+                    end do
+                    if (matched) then
+                        bcc_tid(u) = T13
+                    else
+                        bcc_tid(u) = T12
+                    end if
+                end if
+            end if
+        else
+            bcc_tid(u) = T11
+        end if
+
+    ! ---- Phosphorus (41, 42; ABCG2 adds 43, 44) ----
+    case (15)
+        if (du == 4) then
+            if (ibcc_ver == 2) then
+                has_s1 = .false.; has_o1 = .false.; has_ar1c = .false.
+                do k = 1, du
+                    v = nb_atm(k, u)
+                    if (eleidx(v) == 16 .and. nnb(v) == 1) has_s1 = .true.
+                    if (eleidx(v) == 8  .and. nnb(v) == 1) has_o1 = .true.
+                    if (eleidx(v) == 6  .and. nnb(v) == 3 .and. atm_ar1(v)) has_ar1c = .true.
+                end do
+                if (has_s1 .and. has_ar1c) then
+                    bcc_tid(u) = T44
+                else if (has_s1 .or. has_o1) then
+                    bcc_tid(u) = T43
+                else
+                    bcc_tid(u) = T42
+                end if
+            else
+                bcc_tid(u) = T42
+            end if
+        else if (du == 3 .and. has_db_atm(u)) then
+            bcc_tid(u) = T42
+        else
+            bcc_tid(u) = T41
+        end if
+
+    ! ---- Oxygen (31..33; ABCG2 adds 3F, 3P, 3Q, 3S, 3X, 3Y, 30, 34) ----
+    case (8)
+        bcc_tid(u) = T31
+        if (du == 1) then
+            v = nb_atm(1, u)
+            ! 33: (C3[RG](O2)) or (C3[RG](N3))
+            if (eleidx(v) == 6 .and. nnb(v) == 3 .and. in_rg(v)) then
+                if (has_nbr_zd(v, u, 8, 2) .or. has_nbr_zd(v, u, 7, 3)) bcc_tid(u) = T33
+            end if
+            ! ABCG2 3F: (P4(F1))
+            if (bcc_tid(u) == T31 .and. ibcc_ver == 2 .and. eleidx(v) == 15 .and. nnb(v) == 4) then
+                if (has_nbr_zd(v, u, 9, 1)) bcc_tid(u) = T3F
+            end if
+            ! ABCG2 3X (acid C=O): (C3(O(H)))
+            if (bcc_tid(u) == T31 .and. ibcc_ver == 2 .and. eleidx(v) == 6 .and. nnb(v) == 3) then
+                do k = 1, nnb(v)
+                    w = nb_atm(k, v)
+                    if (w == u) cycle
+                    if (eleidx(w) == 8 .and. nh_atm(w) >= 1) then
+                        bcc_tid(u) = T3X; exit
+                    end if
+                end do
+            end if
+            ! ABCG2 3Y (carboxylate C-O-): (C3(O1))
+            if (bcc_tid(u) == T31 .and. ibcc_ver == 2 .and. eleidx(v) == 6 .and. nnb(v) == 3) then
+                if (has_nbr_zd(v, u, 8, 1)) bcc_tid(u) = T3Y
+            end if
+            ! 32 (ester carbonyl C=O): (C3(O2))
+            if (bcc_tid(u) == T31 .and. eleidx(v) == 6 .and. nnb(v) == 3) then
+                if (has_nbr_zd(v, u, 8, 2)) bcc_tid(u) = T32
+            end if
+        else if (du == 2 .and. ibcc_ver == 2) then
+            ! 3P: (P4(O1))
+            do k = 1, 2
+                v = nb_atm(k, u)
+                if (eleidx(v) == 15 .and. nnb(v) == 4 .and. has_nbr_zd(v, u, 8, 1)) then
+                    bcc_tid(u) = T3P; exit
+                end if
+            end do
+            ! 3Q: (P4(S1))
+            if (bcc_tid(u) == T31) then
+                do k = 1, 2
+                    v = nb_atm(k, u)
+                    if (eleidx(v) == 15 .and. nnb(v) == 4 .and. has_nbr_zd(v, u, 16, 1)) then
+                        bcc_tid(u) = T3Q; exit
+                    end if
+                end do
+            end if
+            ! 3S: nH=1, (S4(O1)(O1)(O2))
+            if (bcc_tid(u) == T31 .and. nh_atm(u) == 1) then
+                do k = 1, 2
+                    v = nb_atm(k, u)
+                    if (eleidx(v) == 16 .and. nnb(v) == 4) then
+                        if (count_nbr_zd(v, u, 8, 1) >= 2 .and. count_nbr_zd(v, u, 8, 2) >= 1) then
+                            bcc_tid(u) = T3S; exit
+                        end if
+                    end if
+                end do
+            end if
+            ! 3X (acid -OH): nH=1, (C3(O1))
+            if (bcc_tid(u) == T31 .and. nh_atm(u) == 1) then
+                do k = 1, 2
+                    v = nb_atm(k, u)
+                    if (is_c3_xa1(v, u, 8)) then
+                        bcc_tid(u) = T3X; exit
+                    end if
+                end do
+            end if
+            ! 30 (poly-alcohol / alkoxy-alcohol -OH): nH=1, (C4(C4(O2(C4)))) or (C4(C4(O2(H),C4(O2(H)))))
+            if (bcc_tid(u) == T31 .and. nh_atm(u) == 1) then
+                matched = .false.
+                do k = 1, 2
+                    c1 = nb_atm(k, u)
+                    if (eleidx(c1) /= 6 .or. nnb(c1) /= 4) cycle
+                    do k2 = 1, nnb(c1)
+                        c2 = nb_atm(k2, c1)
+                        if (c2 == u) cycle
+                        if (eleidx(c2) /= 6 .or. nnb(c2) /= 4) cycle
+                        ! Rule 67: (C4(C4(O2(C4))))
+                        do k3 = 1, nnb(c2)
+                            o2 = nb_atm(k3, c2)
+                            if (o2 == c1 .or. o2 == u) cycle
+                            if (eleidx(o2) /= 8 .or. nnb(o2) /= 2) cycle
+                            do k4 = 1, nnb(o2)
+                                c3 = nb_atm(k4, o2)
+                                if (c3 == c2 .or. c3 == c1 .or. c3 == u) cycle
+                                if (eleidx(c3) == 6 .and. nnb(c3) == 4) then
+                                    matched = .true.; exit
+                                end if
+                            end do
+                            if (matched) exit
+                        end do
+                        if (matched) exit
+                        ! Rule 68: (C4(C4(O2(H),C4(O2(H)))))
+                        do k3 = 1, nnb(c2)
+                            o2 = nb_atm(k3, c2)
+                            if (o2 == c1 .or. o2 == u) cycle
+                            if (eleidx(o2) /= 8 .or. nnb(o2) /= 2 .or. nh_atm(o2) < 1) cycle
+                            do k4 = 1, nnb(c2)
+                                c3 = nb_atm(k4, c2)
+                                if (c3 == c1 .or. c3 == u .or. c3 == o2) cycle
+                                if (eleidx(c3) /= 6 .or. nnb(c3) /= 4) cycle
+                                do k5 = 1, nnb(c3)
+                                    o3 = nb_atm(k5, c3)
+                                    if (o3 == c2 .or. o3 == c1 .or. o3 == u .or. o3 == o2) cycle
+                                    if (eleidx(o3) == 8 .and. nnb(o3) == 2 .and. nh_atm(o3) >= 1) then
+                                        matched = .true.; exit
+                                    end if
+                                end do
+                                if (matched) exit
+                            end do
+                            if (matched) exit
+                        end do
+                        if (matched) exit
+                    end do
+                    if (matched) exit
+                end do
+                if (matched) bcc_tid(u) = T30
+            end if
+            ! 34 (orthoester -O-C(OC)-O-C-): (C4(O2(C4),O2(C4)))
+            if (bcc_tid(u) == T31) then
+                do k = 1, 2
+                    c1 = nb_atm(k, u)
+                    if (eleidx(c1) /= 6 .or. nnb(c1) /= 4) cycle
+                    n_o2c4 = 0
+                    do k2 = 1, nnb(c1)
+                        o2 = nb_atm(k2, c1)
+                        if (o2 == u) cycle
+                        if (eleidx(o2) /= 8 .or. nnb(o2) /= 2) cycle
+                        do k3 = 1, nnb(o2)
+                            c2 = nb_atm(k3, o2)
+                            if (c2 == c1 .or. c2 == u) cycle
+                            if (eleidx(c2) == 6 .and. nnb(c2) == 4) then
+                                n_o2c4 = n_o2c4 + 1; exit
+                            end if
+                        end do
+                    end do
+                    if (n_o2c4 >= 2) then
+                        bcc_tid(u) = T34; exit
+                    end if
+                end do
+            end if
+        end if
+
+    ! ---- Nitrogen (21..25; ABCG2 adds 2X,2Y,2W,2V,2U,2T,20,2F,2A..2E,29,28,27,26) ----
+    case (7)
+        if (du == 4) then
+            if (ibcc_ver == 2) then
+                bcc_tid(u) = T2X
+            else
+                bcc_tid(u) = T21
+            end if
+        else if (du == 1) then
+            bcc_tid(u) = T25
+        else if (du == 3) then
+            ! ABCG2 2Y (guanidinium/arginine double-bonded N): [db] (C3(N3,N3))
+            if (ibcc_ver == 2 .and. has_db_atm(u)) then
+                do k = 1, du
+                    v = nb_atm(k, u)
+                    if (eleidx(v) == 6 .and. nnb(v) == 3 .and. count_nbr_zd(v, u, 7, 3) >= 2) then
+                        bcc_tid(u) = T2Y; exit
+                    end if
+                end do
+            end if
+
+            ! 23: [AR1.AR2]
+            if (bcc_tid(u) == 0 .and. ar12(u)) bcc_tid(u) = T23
+
+            ! ABCG2 2W / 2V / 2U: [AR2.AR3] cyclic imide / lactam / nucleobase N3
+            if (bcc_tid(u) == 0 .and. ibcc_ver == 2 .and. ar23(u)) then
+                n_co = 0; n_cs = 0
+                do k = 1, du
+                    v = nb_atm(k, u)
+                    if (is_c3_xa1(v, u, 8))  n_co = n_co + 1
+                    if (is_c3_xa1(v, u, 16)) n_cs = n_cs + 1
+                end do
+                if (n_co >= 2 .or. n_cs >= 2) then
+                    bcc_tid(u) = T2W
+                else
+                    ! Check 2V: (C3(O1,C3)) or (C3(S1,C3))
+                    matched = .false.
+                    do k = 1, du
+                        v = nb_atm(k, u)
+                        if (eleidx(v) == 6 .and. nnb(v) == 3) then
+                            if ((has_nbr_zd(v, u, 8, 1) .or. has_nbr_zd(v, u, 16, 1)) .and. &
+                                has_nbr_zd(v, u, 6, 3)) then
+                                matched = .true.; exit
+                            end if
+                        end if
+                    end do
+                    if (matched) then
+                        bcc_tid(u) = T2V
+                    else if (n_co >= 1 .or. n_cs >= 1) then
+                        bcc_tid(u) = T2U
+                    end if
+                end if
+            end if
+
+            ! ABCG2 2T (anilide Ph-N-C(=O)): (C3(O1),C3[AR1])
+            if (bcc_tid(u) == 0 .and. ibcc_ver == 2) then
+                matched = .false.
+                do k = 1, du
+                    v = nb_atm(k, u)
+                    if (.not. is_c3_xa1(v, u, 8)) cycle
+                    do k2 = 1, du
+                        if (k2 == k) cycle
+                        w = nb_atm(k2, u)
+                        if (eleidx(w) == 6 .and. nnb(w) == 3 .and. atm_ar1(w)) then
+                            matched = .true.; exit
+                        end if
+                    end do
+                    if (matched) exit
+                end do
+                if (matched) bcc_tid(u) = T2T
+            end if
+
+            ! 22 (amide / thioamide N3): (C3(O1)) or (C3(S1))
+            if (bcc_tid(u) == 0) then
+                do k = 1, du
+                    v = nb_atm(k, u)
+                    if (is_c3_xa1(v, u, 8) .or. is_c3_xa1(v, u, 16)) then
+                        bcc_tid(u) = T22; exit
+                    end if
+                end do
+            end if
+
+            ! 20 (ABCG2) / 23 (classic) for nitro / nitrate: (O1,O1)
+            if (bcc_tid(u) == 0) then
+                n_o1 = 0
+                do k = 1, du
+                    v = nb_atm(k, u)
+                    if (eleidx(v) == 8 .and. nnb(v) == 1) n_o1 = n_o1 + 1
+                end do
+                if (n_o1 >= 2) then
+                    if (ibcc_ver == 2) then
+                        bcc_tid(u) = T20
+                    else
+                        bcc_tid(u) = T23
+                    end if
+                end if
+            end if
+
+            ! 23 sub-rules: guanidinium/amidinium, indole/isoindole fused 5-ring, or [db]
+            if (bcc_tid(u) == 0) then
+                matched = .false.
+                ! (a) (C3(N3[db])), (N2(N3[db])), (P2(N3[db]))
+                do k = 1, du
+                    v = nb_atm(k, u)
+                    if ((eleidx(v) == 6 .and. nnb(v) == 3) .or. &
+                        (eleidx(v) == 7 .and. nnb(v) == 2) .or. &
+                        (eleidx(v) == 15 .and. nnb(v) == 2)) then
+                        do k2 = 1, nnb(v)
+                            w = nb_atm(k2, v)
+                            if (w == u) cycle
+                            if (eleidx(w) == 7 .and. nnb(w) == 3 .and. has_db_atm(w)) then
+                                matched = .true.; exit
+                            end if
+                        end do
+                    end if
+                    if (matched) exit
+                end do
+                ! (b) Indole-like: (XX[AR1.AR2]<a1>,XB(XB(XX[AR1.AR2]<a2>))) a1:a2:any
+                if (.not. matched) then
+                    do k = 1, du
+                        a1 = nb_atm(k, u)
+                        if (.not. (is_xx(eleidx(a1)) .and. ar12(a1))) cycle
+                        do k2 = 1, du
+                            if (k2 == k) cycle
+                            x1 = nb_atm(k2, u)
+                            if (.not. is_xb(eleidx(x1), nnb(x1))) cycle
+                            do k3 = 1, nnb(x1)
+                                x2 = nb_atm(k3, x1)
+                                if (x2 == u .or. x2 == a1) cycle
+                                if (.not. is_xb(eleidx(x2), nnb(x2))) cycle
+                                do k4 = 1, nnb(x2)
+                                    a2 = nb_atm(k4, x2)
+                                    if (a2 == x1 .or. a2 == u .or. a2 == a1) cycle
+                                    if (is_xx(eleidx(a2)) .and. ar12(a2) .and. are_bonded(a1, a2)) then
+                                        matched = .true.; exit
+                                    end if
+                                end do
+                                if (matched) exit
+                            end do
+                            if (matched) exit
+                        end do
+                        if (matched) exit
+                    end do
+                end if
+                ! (c) Isoindole-like: (XB(XX[AR1.AR2]<a1>),XB(XX[AR1.AR2]<a2>)) a1:a2:any
+                if (.not. matched) then
+                    do k = 1, du
+                        x1 = nb_atm(k, u)
+                        if (.not. is_xb(eleidx(x1), nnb(x1))) cycle
+                        do k2 = k + 1, du
+                            x2 = nb_atm(k2, u)
+                            if (.not. is_xb(eleidx(x2), nnb(x2))) cycle
+                            do k3 = 1, nnb(x1)
+                                a1 = nb_atm(k3, x1)
+                                if (a1 == u .or. a1 == x2) cycle
+                                if (.not. (is_xx(eleidx(a1)) .and. ar12(a1))) cycle
+                                do k4 = 1, nnb(x2)
+                                    a2 = nb_atm(k4, x2)
+                                    if (a2 == u .or. a2 == x1 .or. a2 == a1) cycle
+                                    if (is_xx(eleidx(a2)) .and. ar12(a2) .and. are_bonded(a1, a2)) then
+                                        matched = .true.; exit
+                                    end if
+                                end do
+                                if (matched) exit
+                            end do
+                            if (matched) exit
+                        end do
+                        if (matched) exit
+                    end do
+                end if
+                ! (d) Any 3-coord N with a double bond
+                if (.not. matched) matched = has_db_atm(u)
+                if (matched) bcc_tid(u) = T23
+            end if
+
+            ! ABCG2 2F (amino-anthraquinone): (C3[AR1](C3[AR1]([C3[AR1](]C3(O1,C3[AR1])[)])))
+            if (bcc_tid(u) == 0 .and. ibcc_ver == 2) then
+                matched = .false.
+                do k = 1, du
+                    c1 = nb_atm(k, u)
+                    if (eleidx(c1) /= 6 .or. nnb(c1) /= 3 .or. (.not. atm_ar1(c1))) cycle
+                    do k2 = 1, nnb(c1)
+                        c2 = nb_atm(k2, c1)
+                        if (c2 == u) cycle
+                        if (eleidx(c2) /= 6 .or. nnb(c2) /= 3 .or. (.not. atm_ar1(c2))) cycle
+                        do k3 = 1, nnb(c2)
+                            c3 = nb_atm(k3, c2)
+                            if (c3 == c1 .or. c3 == u) cycle
+                            ! 3-bond path (line 95)
+                            if (is_c3_co_ar1(c3, c2)) then
+                                matched = .true.; exit
+                            end if
+                            ! 4-bond path (line 94)
+                            if (eleidx(c3) == 6 .and. nnb(c3) == 3 .and. atm_ar1(c3)) then
+                                do k4 = 1, nnb(c3)
+                                    w = nb_atm(k4, c3)
+                                    if (w == c2 .or. w == c1 .or. w == u) cycle
+                                    if (is_c3_co_ar1(w, c3)) then
+                                        matched = .true.; exit
+                                    end if
+                                end do
+                            end if
+                            if (matched) exit
+                        end do
+                        if (matched) exit
+                    end do
+                    if (matched) exit
+                end do
+                if (matched) bcc_tid(u) = T2F
+            end if
+
+            ! Default 3-coord N -> 21
+            if (bcc_tid(u) == 0) bcc_tid(u) = T21
+
+        else if (du == 2) then
+            n_sb = 0; n_db = 0; n_SB_strict = 0; n_DB_strict = 0
+            do k = 1, 2
+                bt = bcc_btype(nb_bnd(k, u))
+                if (bt == 1) n_SB_strict = n_SB_strict + 1
+                if (bt == 2) n_DB_strict = n_DB_strict + 1
+                if (bt == 1 .or. bt == 6 .or. bt == 7 .or. bt == 9) n_sb = n_sb + 1
+                if (bt == 2 .or. bt == 8) n_db = n_db + 1
+            end do
+            if (n_sb == 2) then
+                if (is_c3_xa1(nb_atm(1, u), u, 8) .or. is_c3_xa1(nb_atm(1, u), u, 16) .or. &
+                    is_c3_xa1(nb_atm(2, u), u, 8) .or. is_c3_xa1(nb_atm(2, u), u, 16)) then
+                    bcc_tid(u) = T22
+                else
+                    bcc_tid(u) = T21
+                end if
+            else if (ibcc_ver == 2) then
+                ! ABCG2 lines 100-105: [SB,DB] non-aromatic imine/oxime/azo/isocyanate N2
+                if (n_SB_strict == 1 .and. n_DB_strict == 1) then
+                    w1 = nb_atm(1, u); w2 = nb_atm(2, u)
+                    if ((eleidx(w1) == 6 .and. nnb(w1) == 2 .and. has_nbr_zd(w1, u, 8, 1)) .or. &
+                        (eleidx(w2) == 6 .and. nnb(w2) == 2 .and. has_nbr_zd(w2, u, 8, 1))) then
+                        bcc_tid(u) = T2A
+                    else if ((eleidx(w1) == 6 .and. nnb(w1) == 2 .and. has_nbr_zd(w1, u, 16, 1)) .or. &
+                             (eleidx(w2) == 6 .and. nnb(w2) == 2 .and. has_nbr_zd(w2, u, 16, 1))) then
+                        bcc_tid(u) = T2B
+                    else if ((eleidx(w1) == 6 .and. nnb(w1) == 2) .or. &
+                             (eleidx(w2) == 6 .and. nnb(w2) == 2)) then
+                        bcc_tid(u) = T2C
+                    else if ((eleidx(w1) == 6 .and. nnb(w1) == 3 .and. eleidx(w2) == 7 .and. nnb(w2) == 2) .or. &
+                             (eleidx(w2) == 6 .and. nnb(w2) == 3 .and. eleidx(w1) == 7 .and. nnb(w1) == 2)) then
+                        bcc_tid(u) = T2D
+                    else if ((eleidx(w1) == 6 .and. nnb(w1) == 3 .and. eleidx(w2) == 8 .and. nnb(w2) == 2) .or. &
+                             (eleidx(w2) == 6 .and. nnb(w2) == 3 .and. eleidx(w1) == 8 .and. nnb(w1) == 2)) then
+                        bcc_tid(u) = T2E
+                    else if ((eleidx(w1) == 6 .and. nnb(w1) == 3) .or. &
+                             (eleidx(w2) == 6 .and. nnb(w2) == 3)) then
+                        bcc_tid(u) = T29
+                    end if
+                end if
+                ! ABCG2 line 106: 28 = [RG5]
+                if (bcc_tid(u) == 0 .and. in_rg5(u)) bcc_tid(u) = T28
+                ! ABCG2 lines 107-108: 27 = [RG6] (C3(N2[RG6])), 26 = [RG6] (C3(C3(N2[RG6])))
+                if (bcc_tid(u) == 0 .and. in_rg6(u)) then
+                    do k = 1, 2
+                        c1 = nb_atm(k, u)
+                        if (eleidx(c1) /= 6 .or. nnb(c1) /= 3) cycle
+                        do k2 = 1, nnb(c1)
+                            w = nb_atm(k2, c1)
+                            if (w == u) cycle
+                            if (eleidx(w) == 7 .and. nnb(w) == 2 .and. in_rg6(w)) then
+                                bcc_tid(u) = T27; exit
+                            end if
+                        end do
+                        if (bcc_tid(u) /= 0) exit
+                    end do
+                    if (bcc_tid(u) == 0) then
+                        do k = 1, 2
+                            c1 = nb_atm(k, u)
+                            if (eleidx(c1) /= 6 .or. nnb(c1) /= 3) cycle
+                            do k2 = 1, nnb(c1)
+                                c2 = nb_atm(k2, c1)
+                                if (c2 == u .or. eleidx(c2) /= 6 .or. nnb(c2) /= 3) cycle
+                                do k3 = 1, nnb(c2)
+                                    w = nb_atm(k3, c2)
+                                    if (w == c1 .or. w == u) cycle
+                                    if (eleidx(w) == 7 .and. nnb(w) == 2 .and. in_rg6(w)) then
+                                        bcc_tid(u) = T26; exit
+                                    end if
+                                end do
+                                if (bcc_tid(u) /= 0) exit
+                            end do
+                            if (bcc_tid(u) /= 0) exit
+                        end do
+                    end if
+                end if
+                if (bcc_tid(u) == 0) then
+                    if (n_sb == 1 .and. n_db == 1) then
+                        bcc_tid(u) = T24
+                    else
+                        bcc_tid(u) = T25
+                    end if
+                end if
+            else
+                if (n_sb == 1 .and. n_db == 1) then
+                    bcc_tid(u) = T24
+                else if (in_rg5(u)) then
+                    matched = .false.
+                    do r = 1, nring
+                        if (ring_len(r) /= 5) cycle
+                        if (.not. any(ring_atms(1:5, r) == u)) cycle
+                        n_n2_r5 = 0
+                        do j = 1, 5
+                            w = ring_atms(j, r)
+                            if (eleidx(w) == 7 .and. nnb(w) == 2) n_n2_r5 = n_n2_r5 + 1
+                        end do
+                        if (n_n2_r5 >= 4) then
+                            matched = .true.; exit
+                        end if
+                    end do
+                    if (matched) then
+                        bcc_tid(u) = T24
+                    else
+                        bcc_tid(u) = T25
+                    end if
+                else
+                    bcc_tid(u) = T25
+                end if
+            end if
+        else
+            bcc_tid(u) = T25
+        end if
+
+    ! ---- Sulfur (51..53; ABCG2 adds 50 for episulfide RG3 and 54 for -S-P(=O/S)-) ----
+    case (16)
+        if (du == 2 .and. ibcc_ver == 2) then
+            if (nh_atm(u) == 0 .and. in_rg3(u) .and. &
+                eleidx(nb_atm(1, u)) == 6 .and. eleidx(nb_atm(2, u)) == 6) then
+                bcc_tid(u) = T50
+            else
+                matched = .false.
+                do k = 1, 2
+                    v = nb_atm(k, u)
+                    if (eleidx(v) == 15 .and. nnb(v) == 4) then
+                        if (has_nbr_zd(v, u, 8, 1) .or. has_nbr_zd(v, u, 16, 1)) then
+                            matched = .true.; exit
+                        end if
+                    end if
+                end do
+                if (matched) then
+                    bcc_tid(u) = T54
+                else
+                    bcc_tid(u) = T51
+                end if
+            end if
+        else if (du <= 2) then
+            bcc_tid(u) = T51
+        else if (du == 3) then
+            bcc_tid(u) = T52
+        else
+            bcc_tid(u) = T53
+        end if
+
+    ! ---- Non-BCC elements (e.g. B, Al, Zn, Na, Mg, etc.) ----
+    case default
+        bcc_tid(u) = 0
+    end select
+end do
+deallocate(nh_atm, in_rg, in_rg3, in_rg5, in_rg6, ar12, ar23, has_db_atm)
+
+contains
+
+    logical function is_xx(z_in)
+    integer,intent(in) :: z_in
+    is_xx = (z_in == 6 .or. z_in == 7 .or. z_in == 8 .or. z_in == 15 .or. z_in == 16)
+    end function
+
+    logical function is_xb(z_in, d_in)
+    integer,intent(in) :: z_in, d_in
+    is_xb = (z_in == 6 .and. d_in == 3) .or. &
+            (z_in == 7 .and. (d_in == 2 .or. d_in == 3)) .or. &
+            (z_in == 8 .and. d_in == 2) .or. &
+            (z_in == 15 .and. d_in == 2) .or. &
+            (z_in == 16 .and. d_in == 2)
+    end function
+
+    logical function are_bonded(i1, i2)
+    integer,intent(in) :: i1, i2
+    integer :: kk
+    are_bonded = .false.
+    do kk = 1, nnb(i1)
+        if (nb_atm(kk, i1) == i2) then
+            are_bonded = .true.; return
+        end if
+    end do
+    end function
+
+    integer function count_nbr_zd(node, excl, zt, dt)
+    integer,intent(in) :: node, excl, zt, dt
+    integer :: kk, ww
+    count_nbr_zd = 0
+    do kk = 1, nnb(node)
+        ww = nb_atm(kk, node)
+        if (ww == excl) cycle
+        if (eleidx(ww) == zt .and. nnb(ww) == dt) count_nbr_zd = count_nbr_zd + 1
+    end do
+    end function
+
+    logical function has_nbr_zd(node, excl, zt, dt)
+    integer,intent(in) :: node, excl, zt, dt
+    has_nbr_zd = (count_nbr_zd(node, excl, zt, dt) >= 1)
+    end function
+
+    logical function is_c3_xa1(v_in, excl, zxa)
+    integer,intent(in) :: v_in, excl, zxa
+    is_c3_xa1 = (eleidx(v_in) == 6 .and. nnb(v_in) == 3 .and. has_nbr_zd(v_in, excl, zxa, 1))
+    end function
+
+    logical function is_c3_co_ar1(c_co, prev)
+    integer,intent(in) :: c_co, prev
+    integer :: kk, ww
+    logical :: f_o1, f_ar1
+    is_c3_co_ar1 = .false.
+    if (eleidx(c_co) /= 6 .or. nnb(c_co) /= 3) return
+    f_o1 = .false.; f_ar1 = .false.
+    do kk = 1, nnb(c_co)
+        ww = nb_atm(kk, c_co)
+        if (ww == prev) cycle
+        if (eleidx(ww) == 8 .and. nnb(ww) == 1) f_o1 = .true.
+        if (eleidx(ww) == 6 .and. nnb(ww) == 3 .and. atm_ar1(ww)) f_ar1 = .true.
+    end do
+    is_c3_co_ar1 = (f_o1 .and. f_ar1)
+    end function
+
+end subroutine
+
+
+!!---- Partition atoms into topological equivalence classes via deterministic
+!!     1-WL (Weisfeiler-Lehman) graph color refinement over element, degree,
+!!     base BCC atom type, and resonance-canonicalized BCC bond types (so
+!!     aromatic 7/8 and symmetric guanidinium/amidinium C(13)-N(23) bonds are
+!!     invariant to Kekule choice).
+subroutine am1bcc_find_equiv_groups(natm, eleidx, nbond, bcc_atype, bcc_btype, &
+                                    maxnb, nnb, nb_atm, nb_bnd, equiv_grp)
+implicit none
+integer,intent(in) :: natm, eleidx(natm), nbond, bcc_atype(natm), bcc_btype(max(1, nbond))
+integer,intent(in) :: maxnb, nnb(natm), nb_atm(maxnb, natm), nb_bnd(maxnb, natm)
+integer,intent(out) :: equiv_grp(natm)
+
+integer :: i, k, k2, iter, v, bt, ec, ncls, ncls_old, tmp_k, deg_i
+integer,allocatable :: col(:), new_col(:), sig_len(:), ord(:), sig(:,:)
+integer :: nbr_key(maxnb)
+logical :: same
+
+if (natm <= 0) return
+if (natm == 1) then
+    equiv_grp(1) = 1
+    return
+end if
+
+allocate(col(natm), new_col(natm), sig_len(natm), ord(natm), sig(2 + maxnb, natm))
+
+! Initial color signature from (eleidx, degree, bcc_atype)
+do i = 1, natm
+    sig(1, i) = eleidx(i) * 10000 + nnb(i) * 100 + bcc_atype(i)
+    sig_len(i) = 1
+end do
+call assign_dense_colors(natm, col, ncls)
+
+! Iterative 1-WL neighborhood refinement until class count stabilizes
+do iter = 1, natm
+    ncls_old = ncls
+    do i = 1, natm
+        deg_i = nnb(i)
+        sig(1, i) = col(i)
+        sig(2, i) = deg_i
+        do k = 1, deg_i
+            v = nb_atm(k, i)
+            bt = bcc_btype(nb_bnd(k, i))
+            ! Canonicalize Kekule-dependent aromatic (7/8) and guanidinium/amidinium C(13)-N(23) edges
+            if (bt == 7 .or. bt == 8) then
+                ec = 7
+            else if ((bt == 1 .or. bt == 2) .and. &
+                     ((bcc_atype(i) == 13 .and. bcc_atype(v) == 23) .or. &
+                      (bcc_atype(i) == 23 .and. bcc_atype(v) == 13))) then
+                ec = 12
+            else
+                ec = bt
+            end if
+            nbr_key(k) = ec * 100000 + col(v)
+        end do
+        ! Insertion sort neighbor keys for canonical multiset ordering
+        do k = 2, deg_i
+            tmp_k = nbr_key(k)
+            k2 = k - 1
+            do while (k2 >= 1)
+                if (nbr_key(k2) <= tmp_k) exit
+                nbr_key(k2 + 1) = nbr_key(k2)
+                k2 = k2 - 1
+            end do
+            nbr_key(k2 + 1) = tmp_k
+        end do
+        do k = 1, deg_i
+            sig(2 + k, i) = nbr_key(k)
+        end do
+        sig_len(i) = 2 + deg_i
+    end do
+    call assign_dense_colors(natm, new_col, ncls)
+    col = new_col
+    if (ncls == ncls_old .or. ncls == natm) exit
+end do
+
+equiv_grp(:) = col(:)
+deallocate(col, new_col, sig_len, ord, sig)
+
+contains
+
+    subroutine assign_dense_colors(n, c_out, n_out)
+    integer,intent(in) :: n
+    integer,intent(out) :: c_out(n), n_out
+    integer :: ii, idx_cur, idx_prev, root, child, heap_end, tmp_ord
+
+    do ii = 1, n
+        ord(ii) = ii
+    end do
+    ! O(N log N) iterative heapsort of atom indices lexicographically by signature
+    do ii = n / 2, 1, -1
+        root = ii
+        do while (2 * root <= n)
+            child = 2 * root
+            if (child + 1 <= n) then
+                if (cmp_sig(ord(child), ord(child + 1)) < 0) child = child + 1
+            end if
+            if (cmp_sig(ord(root), ord(child)) < 0) then
+                tmp_ord = ord(root); ord(root) = ord(child); ord(child) = tmp_ord
+                root = child
+            else
+                exit
+            end if
+        end do
+    end do
+    do heap_end = n, 2, -1
+        tmp_ord = ord(1); ord(1) = ord(heap_end); ord(heap_end) = tmp_ord
+        root = 1
+        do while (2 * root <= heap_end - 1)
+            child = 2 * root
+            if (child + 1 <= heap_end - 1) then
+                if (cmp_sig(ord(child), ord(child + 1)) < 0) child = child + 1
+            end if
+            if (cmp_sig(ord(root), ord(child)) < 0) then
+                tmp_ord = ord(root); ord(root) = ord(child); ord(child) = tmp_ord
+                root = child
+            else
+                exit
+            end if
+        end do
+    end do
+
+    n_out = 1
+    c_out(ord(1)) = 1
+    do ii = 2, n
+        idx_prev = ord(ii - 1)
+        idx_cur = ord(ii)
+        same = (cmp_sig(idx_prev, idx_cur) == 0)
+        if (.not. same) n_out = n_out + 1
+        c_out(idx_cur) = n_out
+    end do
+    end subroutine
+
+    integer function cmp_sig(i1, i2)
+    integer,intent(in) :: i1, i2
+    integer :: kk, lmin
+    cmp_sig = 0
+    lmin = min(sig_len(i1), sig_len(i2))
+    do kk = 1, lmin
+        if (sig(kk, i1) < sig(kk, i2)) then
+            cmp_sig = -1; return
+        else if (sig(kk, i1) > sig(kk, i2)) then
+            cmp_sig = 1; return
+        end if
+    end do
+    if (sig_len(i1) < sig_len(i2)) then
+        cmp_sig = -1
+    else if (sig_len(i1) > sig_len(i2)) then
+        cmp_sig = 1
+    end if
+    end function
+
 end subroutine

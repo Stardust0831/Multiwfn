@@ -1817,10 +1817,12 @@ end if
 if (ikpconvtest==1) then
     write(ifileid,"(a)") "    &KPOINTS"
     write(ifileid,"(a)") "      SCHEME MONKHORST-PACK kp_test"
+    write(ifileid,"(a)") "      #SYMMETRY ON  #Enable using symmetry to reduce k-points"
     write(ifileid,"(a)") "    &END KPOINTS"
 else if (ikpoint1/=1.or.ikpoint2/=1.or.ikpoint3/=1) then
     write(ifileid,"(a)") "    &KPOINTS"
     write(ifileid,"(a,3i3)") "      SCHEME MONKHORST-PACK",ikpoint1,ikpoint2,ikpoint3
+    write(ifileid,"(a)") "      #SYMMETRY ON  #Enable using symmetry to reduce k-points"
     write(ifileid,"(a)") "    &END KPOINTS"
 end if
 if (iDFTplusU==1) write(ifileid,"(a)") "    PLUS_U_METHOD MULLIKEN #The method used in DFT+U. Can also be Lowdin"

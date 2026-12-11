@@ -112,9 +112,9 @@ do while(.true.)
 
 	if (isel==-11) then
         write(*,"(/,a)") "  The following functions support both analytical gradient and Hessian:"
-        write(*,"(a)") " Electron density, gradient norm of electron density, orbital wavefunction, IRI, RDG, vdW potential, Shannon entropy density & local information entropy, relative shannon entropy density, Fisher information density"
+        write(*,"(a)") " Electron density, gradient norm of electron density, orbital wavefunction, ELF, LOL, IRI, RDG, vdW potential, Shannon entropy density & local information entropy, relative shannon entropy density, Fisher information density"
         write(*,"(a)") "  The following functions support analytic gradient and semi-numerical Hessian:"
-        write(*,"(a)") " Laplacian of electron density, ELF, LOL, second Fisher information density"
+        write(*,"(a)") " Laplacian of electron density, second Fisher information density"
         write(*,"(a)") "  All other functions do not have analytic derivative and thus their topology analysis may be relatively slow and numerical accuracy cannot be well guaranteed"
         write(*,*)
 		write(*,*) "0 Return"
@@ -126,10 +126,10 @@ do while(.true.)
 		if (numcp>0.or.numpath>0.or.nple3n1path>0.or.numbassurf>0) write(*,*) "Note: All found CPs, paths, surfaces have been cleaned"
 		call deallo_topo
 		!Set special parameters for specific real space functions
-		if (ifunctopo==1.or.ifunctopo==2.or.ifunctopo==4.or.(ifunctopo==100.and.(iuserfunc==49.or.iuserfunc==50.or.iuserfunc==51))) then !Tight criteria for functions with analytical Hessian
+		if (ifunctopo==1.or.ifunctopo==2.or.ifunctopo==4.or.(((ifunctopo==9.and.iKEDsel==0).or.ifunctopo==10).and.ELFLOL_type==0).or.(ifunctopo==100.and.(iuserfunc==49.or.iuserfunc==50.or.iuserfunc==51))) then !Tight criteria for functions with analytical Hessian
 			gradconv=1D-7
 			dispconv=1D-8
-		else if (ifunctopo==3.or.ifunctopo==9.or.ifunctopo==10.or.(ifunctopo==100.and.iuserfunc==52)) then !Looser criteria for functions with semi-numerical Hessian
+		else if (ifunctopo==3.or.(ifunctopo==100.and.iuserfunc==52)) then !Looser criteria for functions with semi-numerical Hessian
 			gradconv=1D-5
 			dispconv=1D-6
 		else !Use low criteria for functions without any order analytic derivative. IRI and RDG have analytical Hessian but also use this, because difficulty to converge to their CPs

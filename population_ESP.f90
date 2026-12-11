@@ -2280,8 +2280,7 @@ end do
 deallocate(atmbuf,invRij,aij,Rij)
 
 call walltime(iwt2)
-!write(*,"(' Number of HLY fitting points after weight screening:',i10,'  (raw:',i10,')')") &
-!	nESPpt,nHLYatoms*nHLYrad*nHLYsph
+write(*,"(' Number of HLY fitting points after weight screening:',i10,'  (raw:',i10,')')") nESPpt,nHLYatoms*nHLYrad*nHLYsph
 !write(*,"(' Integral of HLY weighting function W(r) over space:',f14.4,' Bohr^3')") tot_wsum
 !write(*,"(' Generating HLY grid points took up wall clock time:',i6,' s')") iwt2-iwt1
 

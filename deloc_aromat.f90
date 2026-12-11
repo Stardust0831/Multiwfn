@@ -24,6 +24,7 @@ do while(.true.)
     write(*,*) "12 Properties of ring critical point"
     write(*,*) "13 NICS-1D scan curve map, integral NICS (INICS) and FiPC-NICS"
     write(*,*) "14 NICS-2D scan plane map"
+    write(*,*) "15 Anisotropy of the induced current density (AICD) analysis"
     read(*,"(a)") c80tmp
     if (c80tmp=="6a") then
 		call HOMA_reparm(1)
@@ -85,6 +86,8 @@ do while(.true.)
 			call NICS_1D
 		else if (isel==14) then
 			call study2dim(1,0,0)
+		else if (isel==15) then
+			call AICD
 		end if
     end if
 end do
@@ -1984,5 +1987,1471 @@ do while(.true.)
         end if
     end if
 end do
+
+end subroutine
+
+
+
+
+!-----------------------------------------------------------------------------
+!---------- Anisotropy of the induced current density (AICD) analysis --------
+!-----------------------------------------------------------------------------
+subroutine AICD
+use iso_fortran_env, only: int32, real32
+use defvar
+use util
+use GUI
+use eri_mod, only: dp, RS_FULL, RS_LR, eri_env_t, eri_init, eri_free, eri_build_K_batch
+implicit real*8 (a-h,o-z)
+character :: wfxfile*200,outname*200,c200tmp*200,jobtitle*80,basefile*200
+character(len=28),parameter :: scalname(5)=(/ "ACID (symmetric anisotropy) ", &
+    "Full anisotropy             ", "Antisymmetric anisotropy    ", &
+    "Isotropy (|tr(T)/3|)        ", "|J| (current magnitude)     " /)
+integer :: natm_aicd,nwfx_mo,nwfx_prim,nact_mo
+integer :: igridmode,iboxmode,igaugemode,iscaltype
+integer :: gnx,gny,gnz,ntargetpts,iwall1,iwall2,ncenter_bak
+integer :: ierr,ifound,isel,isub,ix,iy,iz,i
+real*8 :: gspac,molext,def_isoval,def_olimit,act_elec
+real*8 :: bmin(3),bmax(3),cmin(3),cmax(3),Bvec(3),gorg(3),gd(3)
+integer,allocatable :: atmZ(:),wfx_pcen(:),wfx_ptyp(:),wfx_motype(:)
+real*8,allocatable :: atmxyz(:,:),wfx_pexp(:),wfx_occ0(:),wfx_occ(:),wfx_ene(:),wfx_C7(:,:,:)
+real(real32),allocatable :: Tgrid(:,:,:,:)
+logical :: has_loaded,is_wfx_boot,has_ao_wfn,use_cpks
+type(atomtype),allocatable :: a_bak(:)
+
+write(*,*)
+write(*,"(a)") " Citation of ACID/AICD: J. Phys. Chem. A 2001, 105, 3214; Chem. Rev. 2005, 105, 3758"
+
+!Silently check if the file loaded at Multiwfn startup is a Gaussian CSGT .wfx file
+is_wfx_boot=.false.
+if (ifiletype==3.and.len_trim(filename)>0) then
+    inquire(file=filename,exist=alive)
+    if (alive) then
+        open(10,file=filename,status="old",iostat=ierr)
+        if (ierr==0) then
+            call loclabel(10,"Lx Perturbed, CSGT",ifound)
+            if (ifound==1) is_wfx_boot=.true.
+            close(10)
+        end if
+    end if
+end if
+
+!Check if the loaded wavefunction has contracted AO basis & virtual MOs suitable for native CP-KS
+has_ao_wfn=.false.
+if (.not.is_wfx_boot.and.allocated(CObasa).and.nbasis>0.and.nshell>0.and.allocated(shtype).and.allocated(MOene)) then
+    if ((wfntype==0.or.wfntype==1).and.(ifiletype==1.or.ifiletype==9.or.ifiletype==14.or.(ifiletype==10.and.isphergau==0))) then
+        has_ao_wfn=.true.
+    end if
+end if
+
+use_cpks=.false.
+if (is_wfx_boot) then
+    !Booted .wfx already contains CSGT perturbed orbitals: auto-load directly
+    wfxfile=filename
+else
+    do while(.true.)
+        write(*,*)
+        write(*,*) "============= Anisotropy of the Induced Current Density (AICD) ============="
+        write(*,*) "-1 Generate Gaussian input file (.gjf) for CSGT .wfx calculation"
+        write(*,*) " 0 Return to previous menu"
+        if (has_ao_wfn) then
+            write(*,"(a)") "  1 Solve coupled CP-KS magnetic response directly from loaded wavefunction (no Gaussian NMR needed)"
+            write(*,"(a)") "  2 Load external Gaussian CSGT .wfx file (output=(wfx,csgt))"
+        else
+            write(*,"(a)") "  1 Load Gaussian CSGT .wfx file (output=(wfx,csgt)) for AICD analysis"
+        end if
+        read(*,*) isel
+        if (isel==0) then
+            return
+        else if (isel==-1) then
+            call AICD_gengjf
+        else if (has_ao_wfn.and.isel==1) then
+            use_cpks=.true.
+            wfxfile=filename
+            exit
+        else if ((.not.has_ao_wfn.and.isel==1).or.(has_ao_wfn.and.isel==2)) then
+            write(*,*)
+            write(*,"(a)") " Input path of Gaussian CSGT .wfx file, e.g. C:\calc\benzene_csgt.wfx"
+            do while(.true.)
+                read(*,"(a)") wfxfile
+                inquire(file=wfxfile,exist=alive)
+                if (alive) exit
+                write(*,*) "Error: Cannot find this file, please input again"
+            end do
+            exit
+        end if
+    end do
+end if
+
+if (use_cpks) then
+    call AICD_solve_cpks(jobtitle,natm_aicd,atmZ,atmxyz,nwfx_mo,nwfx_prim, &
+        wfx_pcen,wfx_ptyp,wfx_pexp,wfx_occ0,wfx_occ,wfx_ene,wfx_motype,wfx_C7,has_loaded)
+else
+    call AICD_loadwfx(wfxfile,is_wfx_boot,jobtitle,natm_aicd,atmZ,atmxyz,nwfx_mo,nwfx_prim, &
+        wfx_pcen,wfx_ptyp,wfx_pexp,wfx_occ0,wfx_occ,wfx_ene,wfx_motype,wfx_C7,has_loaded)
+end if
+if (.not.has_loaded) goto 900
+
+call path2filename(wfxfile,basefile)
+if (len_trim(basefile)==0) basefile="molecule"
+
+!Default calculation and visualization parameters
+igridmode=2      !1: target total grid points, 2: explicit uniform spacing (Bohr)
+ntargetpts=100000
+gspac=0.20D0
+iboxmode=1       !1: molecule extent + extension distance, 2: custom box
+molext=4.0D0
+igaugemode=1     !1: CSGT (CTOCD-DZ2, Becke weights), 2: CTOCD-DZ1 (ipsocentric)
+cmin=(/ minval(atmxyz(1,:))-molext, minval(atmxyz(2,:))-molext, minval(atmxyz(3,:))-molext /)
+cmax=(/ maxval(atmxyz(1,:))+molext, maxval(atmxyz(2,:))+molext, maxval(atmxyz(3,:))+molext /)
+Bvec=(/ 0D0, 0D0, 1D0 /)
+iscaltype=1
+def_isoval=0.05D0
+def_olimit=0.028D0
+
+!Parameter & calculation loop
+do while(.true.)
+    if (iboxmode==1) then
+        do i=1,3
+            bmin(i)=minval(atmxyz(i,:))-molext
+            bmax(i)=maxval(atmxyz(i,:))+molext
+        end do
+    else
+        bmin=cmin; bmax=cmax
+    end if
+    call AICD_calcgrid(igridmode,ntargetpts,gspac,bmin,bmax,gnx,gny,gnz,gorg,gd)
+
+    write(*,*)
+    write(*,*) "------------------- AICD Grid & Calculation Parameters -------------------"
+    write(*,*) "-1 Exit AICD module"
+    write(*,*) " 0 Start calculation and proceed to export/visualization"
+    if (igridmode==1) then
+        write(*,"(a,i8,a,i4,' x',i4,' x',i4,a,f6.3,' Bohr)')") &
+            "  1 Grid resolution: ~",ntargetpts," pts -> ",gnx,gny,gnz," (spacing ",gd(1)
+    else
+        write(*,"(a,f6.3,a,i4,' x',i4,' x',i4,a,i8,' pts)')") &
+            "  1 Grid resolution: spacing ",gspac," Bohr -> ",gnx,gny,gnz," (",gnx*gny*gnz
+    end if
+    if (iboxmode==1) then
+        write(*,"(a,f5.2,' Bohr')") "  2 Bounding box: Molecule extent + ",molext
+    else
+        write(*,"(a)") "  2 Bounding box: User-defined custom box"
+    end if
+    write(*,"('    Box (Bohr): X[',f6.2,',',f6.2,'] Y[',f6.2,',',f6.2,'] Z[',f6.2,',',f6.2,']')") &
+        bmin(1),bmax(1),bmin(2),bmax(2),bmin(3),bmax(3)
+    if (igaugemode==1) then
+        write(*,"(a)") "  3 Gauge-origin method: CSGT (CTOCD-DZ2, Becke weights)"
+    else
+        write(*,"(a)") "  3 Gauge-origin method: CTOCD-DZ1 (ipsocentric)"
+    end if
+    nact_mo=count(wfx_occ>1D-10)
+    act_elec=sum(wfx_occ,mask=(wfx_occ>1D-10))
+    write(c200tmp,"(f12.2)") act_elec
+    if (nact_mo==count(wfx_occ0>1D-10)) then
+        write(*,"(a,i0,a,a,' e)')") "  4 Orbital selection: All ",nact_mo," occupied MOs (",trim(adjustl(c200tmp))
+    else
+        write(*,"(a,i0,a,i0,a,a,' e)')") "  4 Orbital selection: ",nact_mo," of ",nwfx_mo," MOs active (",trim(adjustl(c200tmp))
+    end if
+    write(*,"('  5 Default magnetic field vector B: (',f7.3,',',f7.3,',',f7.3,')')") Bvec(1),Bvec(2),Bvec(3)
+    write(*,"(a,a)") "  6 Default scalar function: ",trim(scalname(iscaltype))
+    read(*,*) isel
+
+    if (isel==-1) then
+        exit
+    else if (isel==1) then
+        write(*,*) "1 Specify target total number of grid points (e.g. 60000, 100000, 200000)"
+        write(*,*) "2 Specify uniform grid spacing in Bohr (e.g. 0.20)"
+        read(*,*) isub
+        if (isub==1) then
+            igridmode=1
+            write(*,*) "Input target number of grid points (recommended: 60000-200000):"
+            read(*,*) ntargetpts
+            ntargetpts=max(8000,ntargetpts)
+        else if (isub==2) then
+            igridmode=2
+            write(*,*) "Input grid spacing in Bohr (e.g. 0.20):"
+            read(*,*) gspac
+            gspac=max(0.03D0,gspac)
+        end if
+    else if (isel==2) then
+        write(*,*) "1 Molecular bounding box + extension distance (recommended)"
+        write(*,*) "2 Custom box coordinates"
+        read(*,*) isub
+        if (isub==1) then
+            iboxmode=1
+            write(*,*) "Input extension distance beyond molecule in Bohr (e.g. 4.0):"
+            read(*,*) molext
+            molext=max(0.5D0,molext)
+        else if (isub==2) then
+            iboxmode=2
+            write(*,*) "Input xmin,xmax,ymin,ymax,zmin,zmax in Bohr (prefix ""a"" for Angstrom, e.g. a-4,4,-4,4,-2,2):"
+            read(*,"(a)") c200tmp
+            c200tmp=adjustl(c200tmp)
+            if (c200tmp(1:1)=='a'.or.c200tmp(1:1)=='A') then
+                read(c200tmp(2:),*) cmin(1),cmax(1),cmin(2),cmax(2),cmin(3),cmax(3)
+                cmin=cmin/b2a; cmax=cmax/b2a
+            else
+                read(c200tmp,*) cmin(1),cmax(1),cmin(2),cmax(2),cmin(3),cmax(3)
+            end if
+        end if
+    else if (isel==3) then
+        write(*,*) "1 CSGT (CTOCD-DZ2, Becke nuclear weights; exact match to Gaussian/classic AICD)"
+        write(*,*) "2 CTOCD-DZ1 (ipsocentric, d(r) = r)"
+        read(*,*) isub
+        if (isub==1.or.isub==2) igaugemode=isub
+    else if (isel==4) then
+        call AICD_selorbs(nwfx_mo,wfx_occ0,wfx_occ,wfx_ene,wfx_motype)
+    else if (isel==5) then
+        call AICD_setBvec(natm_aicd,atmxyz,Bvec)
+    else if (isel==6) then
+        write(*,*) "Select default scalar function:"
+        do i=1,5
+            write(*,"(i2,' ',a)") i,trim(scalname(i))
+        end do
+        read(*,*) isub
+        if (isub>=1.and.isub<=5) iscaltype=isub
+    else if (isel==0) then
+        nact_mo=count(wfx_occ>1D-10)
+        if (nact_mo==0) then
+            write(*,*) "Error: No active occupied orbitals selected! Please select orbitals via option 4."
+            cycle
+        end if
+        if (allocated(Tgrid)) deallocate(Tgrid)
+        allocate(Tgrid(9,gnx,gny,gnz))
+        write(*,*)
+        write(*,"(' Evaluating exact current density tensor on ',i4,' x',i4,' x',i4,' grid (',i9,' voxels, ',i5,' MOs)...')") &
+            gnx,gny,gnz,gnx*gny*gnz,nact_mo
+        call walltime(iwall1)
+        call AICD_eval_wfx_grid(natm_aicd,atmxyz,nwfx_mo,nwfx_prim,wfx_pcen,wfx_ptyp,wfx_pexp, &
+            wfx_occ,wfx_C7,igaugemode,gnx,gny,gnz,gorg,gd,Tgrid)
+        call walltime(iwall2)
+        write(*,"(' Calculation finished! Wall clock time:',i5,' s')") iwall2-iwall1
+
+        do while(.true.)
+            write(*,*)
+            write(*,*) "================ AICD Post-Processing & Export ================"
+            write(*,*) "-1 Exit AICD module"
+            write(*,*) " 0 Return to parameter menu"
+            write(*,*) " 1 Export .aicd file for interactive web viewer (viewer/AICD_viewer.html)"
+            write(*,*) " 2 Export Gaussian .cub file of current scalar function"
+            write(*,*) " 3 Visualize current scalar isosurface in Multiwfn GUI (and load into cubmat)"
+            read(*,*) isub
+            if (isub==-1) then
+                goto 900
+            else if (isub==0) then
+                exit
+            else if (isub==1) then
+                outname=trim(basefile)//".aicd"
+                write(*,"(a)") " Input output file path (press ENTER directly for """//trim(outname)//""")"
+                read(*,"(a)") c200tmp
+                if (len_trim(c200tmp)>0) outname=c200tmp
+                call AICD_export_bin(outname,jobtitle,natm_aicd,atmZ,atmxyz,gnx,gny,gnz,gorg,gd,Bvec,def_isoval,def_olimit,iscaltype,Tgrid)
+                write(*,"(a)") " Done! Exported """//trim(outname)//""""
+                write(*,"(a)") " Open ""viewer/AICD_viewer.html"" in any web browser and load this file to plot the AICD map."
+            else if (isub==2.or.isub==3) then
+                nx=gnx; ny=gny; nz=gnz
+                orgx=gorg(1); orgy=gorg(2); orgz=gorg(3)
+                dx=gd(1); dy=gd(2); dz=gd(3)
+                endx=orgx+(nx-1)*dx; endy=orgy+(ny-1)*dy; endz=orgz+(nz-1)*dz
+                gridv1=(/ dx, 0D0, 0D0 /)
+                gridv2=(/ 0D0, dy, 0D0 /)
+                gridv3=(/ 0D0, 0D0, dz /)
+                if (allocated(cubmat)) deallocate(cubmat)
+                allocate(cubmat(nx,ny,nz))
+                !$OMP PARALLEL DO PRIVATE(ix,iy,iz) NUM_THREADS(nthreads) COLLAPSE(2)
+                do iz=1,nz
+                    do iy=1,ny
+                        do ix=1,nx
+                            cubmat(ix,iy,iz)=AICD_evalscalar(Tgrid(:,ix,iy,iz),iscaltype,Bvec)
+                        end do
+                    end do
+                end do
+                !$OMP END PARALLEL DO
+                ncenter_bak=ncenter
+                if (allocated(a)) then
+                    allocate(a_bak(ncenter))
+                    a_bak=a
+                    deallocate(a)
+                end if
+                ncenter=natm_aicd
+                allocate(a(ncenter))
+                do i=1,ncenter
+                    a(i)%index=atmZ(i)
+                    a(i)%name=ind2name(min(max(atmZ(i),0),nelesupp))
+                    a(i)%x=atmxyz(1,i); a(i)%y=atmxyz(2,i); a(i)%z=atmxyz(3,i)
+                    a(i)%charge=dble(atmZ(i))
+                    a(i)%resid=1; a(i)%resname="UNK "
+                end do
+                if (isub==2) then
+                    outname=trim(basefile)//"_AICD.cub"
+                    write(*,"(a)") " Input cube file path (press ENTER directly for """//trim(outname)//""")"
+                    read(*,"(a)") c200tmp
+                    if (len_trim(c200tmp)>0) outname=c200tmp
+                    open(10,file=outname,status="replace")
+                    call outcube(cubmat,nx,ny,nz,orgx,orgy,orgz,gridv1,gridv2,gridv3,10)
+                    close(10)
+                    write(*,"(a)") " Cube file """//trim(outname)//""" has been exported."
+                else
+                    call drawisosurgui(1)
+                end if
+                if (ifiletype/=0.and.allocated(a_bak)) then
+                    deallocate(a)
+                    ncenter=ncenter_bak
+                    allocate(a(ncenter))
+                    a=a_bak
+                end if
+                if (allocated(a_bak)) deallocate(a_bak)
+            end if
+        end do
+    end if
+end do
+
+900 continue
+if (allocated(atmZ)) deallocate(atmZ)
+if (allocated(atmxyz)) deallocate(atmxyz)
+if (allocated(Tgrid)) deallocate(Tgrid)
+if (allocated(wfx_pcen)) deallocate(wfx_pcen)
+if (allocated(wfx_ptyp)) deallocate(wfx_ptyp)
+if (allocated(wfx_motype)) deallocate(wfx_motype)
+if (allocated(wfx_pexp)) deallocate(wfx_pexp)
+if (allocated(wfx_occ0)) deallocate(wfx_occ0)
+if (allocated(wfx_occ)) deallocate(wfx_occ)
+if (allocated(wfx_ene)) deallocate(wfx_ene)
+if (allocated(wfx_C7)) deallocate(wfx_C7)
+
+contains
+
+!!------- Generate Gaussian .gjf input file (nmr=csgt output=(wfx,csgt)) for AICD analysis
+subroutine AICD_gengjf
+character :: level*120,gjfname*200,wfxname*200,c200loc*200,bname*200
+integer :: ichg,imult,ia
+
+if (ncenter<=0.or..not.allocated(a)) then
+    write(*,*) "Error: No molecular geometry is currently loaded in Multiwfn!"
+    write(*,*) "Please boot Multiwfn with a structure/wavefunction file (e.g. .xyz/.gjf/.fch/.out) first."
+    return
+end if
+
+call path2filename(filename,bname)
+if (len_trim(bname)==0) bname="molecule"
+
+write(*,*)
+write(*,*) "Input theory level and basis set (press ENTER for ""b3lyp/6-31g(d)""):"
+read(*,"(a)") level
+if (len_trim(level)==0) level="b3lyp/6-31g(d)"
+
+ichg=0; imult=1
+if (loadcharge/=-99) ichg=loadcharge
+if (loadmulti/=-99) imult=loadmulti
+write(*,"(' Input net charge and spin multiplicity (press ENTER for ',i3,',',i3,'):')") ichg,imult
+read(*,"(a)") c200loc
+if (len_trim(c200loc)>0) read(c200loc,*) ichg,imult
+
+gjfname=trim(bname)//"_AICD.gjf"
+write(*,"(a)") " Input output .gjf filename (press ENTER for """//trim(gjfname)//"""):"
+read(*,"(a)") c200loc
+if (len_trim(c200loc)>0) gjfname=c200loc
+
+wfxname=trim(bname)//"_csgt.wfx"
+write(*,"(a)") " Input CSGT .wfx filename written by Gaussian (press ENTER for """//trim(wfxname)//"""):"
+read(*,"(a)") c200loc
+if (len_trim(c200loc)>0) wfxname=c200loc
+
+open(10,file=gjfname,status="replace")
+write(10,"(a)") "%nprocshared=8"
+write(10,"(a)") "%mem=4GB"
+write(10,"(a)") "#p "//trim(adjustl(level))//" nmr=csgt output=(wfx,csgt)"
+write(10,"(a)") ""
+write(10,"(a)") "AICD (CSGT .wfx) calculation generated by Multiwfn"
+write(10,"(a)") ""
+write(10,"(i4,i4)") ichg,imult
+do ia=1,ncenter
+    write(10,"(1x,a2,4x,3f14.8)") ind2name(min(max(a(ia)%index,0),nelesupp)),a(ia)%x*b2a,a(ia)%y*b2a,a(ia)%z*b2a
+end do
+write(10,"(a)") ""
+write(10,"(a)") trim(adjustl(wfxname))
+write(10,"(a)") ""
+write(10,"(a)") ""
+close(10)
+write(*,"(a)") " Gaussian input file """//trim(gjfname)//""" has been generated!"
+write(*,"(a)") " Run it with Gaussian (G09 / G16), then load """//trim(adjustl(wfxname))//""" here (or boot Multiwfn with it directly)."
+end subroutine
+
+!!------- Solve coupled CP-KS magnetic response directly from loaded AO wavefunction (.fch/.molden/.mwfn)
+! Solves (A-B) U = b for the 6 purely imaginary CSGT perturbations (Lx,Ly,Lz,Dx,Dy,Dz) using batched
+! antisymmetric exchange contractions from 2eint.f90 (exact for pure GGA, global/range-separated hybrids, and HF).
+subroutine AICD_solve_cpks(jtitle,natm,aZ,axyz,nmo_w,nprim_w,pcen,ptyp,pexp,occ0,occ,ene,mtyp,C7,ok)
+character(len=*),intent(out) :: jtitle
+integer,intent(out) :: natm,nmo_w,nprim_w
+integer,allocatable,intent(out) :: aZ(:),pcen(:),ptyp(:),mtyp(:)
+real*8,allocatable,intent(out) :: axyz(:,:),pexp(:),occ0(:),occ(:),ene(:),C7(:,:,:)
+logical,intent(out) :: ok
+
+type(eri_env_t) :: env
+character :: c200loc*200
+integer :: ifunc,ierr_eri,nocc_a,nocc_b,nmo_a,nmo_b,nvirt_a,nvirt_b,ib_beg
+integer :: ia,ip,im,k,nact_live,iw1,iw2
+integer,allocatable :: vidx_a(:),vidx_b(:)
+real*8 :: c_hf,c_lr,omega_rs
+real*8,allocatable :: Cocc_a(:,:),Cvirt_a(:,:),eocc_a(:),evirt_a(:),Ua(:,:,:)
+real*8,allocatable :: Cocc_b(:,:),Cvirt_b(:,:),eocc_b(:),evirt_b(:),Ub(:,:,:)
+real*8,allocatable :: Cpert(:,:),Cprim(:,:)
+logical :: need_eri
+
+ok=.false.; jtitle="AICD"; natm=0; nmo_w=0; nprim_w=0
+
+nmo_a=size(CObasa,2)
+nocc_a=nint(naelec)
+nocc_b=0; nmo_b=0; ib_beg=nmo_a+1
+if (wfntype==1) then
+    if (.not.allocated(CObasb)) then
+        write(*,*) "Error: Unrestricted wavefunction is missing beta AO coefficients!"
+        return
+    end if
+    nmo_b=size(CObasb,2)
+    nocc_b=nint(nbelec)
+    do k=1,nmo
+        if (MOtype(k)==2) then
+            ib_beg=k; exit
+        end if
+    end do
+end if
+
+!Collect non-zero virtual MOs (safely skips zero-padded columns from linear dependence)
+allocate(vidx_a(max(1,nmo_a-nocc_a)))
+nvirt_a=0
+do k=nocc_a+1,nmo_a
+    if (sum(CObasa(:,k)**2)>1D-10) then
+        nvirt_a=nvirt_a+1
+        vidx_a(nvirt_a)=k
+    end if
+end do
+if (nocc_a<=0.or.nvirt_a<=0) then
+    write(*,*) "Error: Virtual molecular orbitals are required for CP-KS but not found in this file!"
+    deallocate(vidx_a)
+    return
+end if
+
+nvirt_b=0
+if (wfntype==1.and.nocc_b>0) then
+    allocate(vidx_b(max(1,nmo_b-nocc_b)))
+    do k=nocc_b+1,nmo_b
+        if (sum(CObasb(:,k)**2)>1D-10) then
+            nvirt_b=nvirt_b+1
+            vidx_b(nvirt_b)=k
+        end if
+    end do
+    if (nvirt_b<=0) then
+        write(*,*) "Error: Beta virtual molecular orbitals are required for unrestricted CP-KS!"
+        deallocate(vidx_a,vidx_b)
+        return
+    end if
+end if
+
+!Select exchange parameters of the functional used to generate the loaded wavefunction
+write(*,*)
+write(*,*) "Select the DFT functional / HF exchange parameters of the loaded wavefunction:"
+write(*,*) " 0 Cancel and return"
+write(*,*) " 1 Pure DFT (GGA/LDA, c_HF = 0; e.g. PBE, BLYP, BP86, TPSS, r2SCAN)"
+write(*,*) " 2 B3LYP        (c_HF = 0.20)"
+write(*,*) " 3 PBE0         (c_HF = 0.25)"
+write(*,*) " 4 M06-2X       (c_HF = 0.54)"
+write(*,*) " 5 BHandHLYP    (c_HF = 0.50)"
+write(*,*) " 6 CAM-B3LYP    (c_HF = 0.19, c_LR = 0.46, omega = 0.33)"
+write(*,*) " 7 wB97X/wB97XD (c_HF = 0.222036, c_LR = 0.777964, omega = 0.20)"
+write(*,*) " 8 wB97X-D3     (c_HF = 0.195728, c_LR = 0.804272, omega = 0.25)"
+write(*,*) " 9 Hartree-Fock (c_HF = 1.00)"
+write(*,*) "10 Custom global or range-separated hybrid (c_HF, c_LR, omega)"
+read(*,*) ifunc
+if (ifunc==0) then
+    deallocate(vidx_a)
+    if (allocated(vidx_b)) deallocate(vidx_b)
+    return
+end if
+
+c_hf=0D0; c_lr=0D0; omega_rs=0D0
+select case (ifunc)
+case (1)
+    c_hf=0.0D0
+case (2)
+    c_hf=0.20D0
+case (3)
+    c_hf=0.25D0
+case (4)
+    c_hf=0.54D0
+case (5)
+    c_hf=0.50D0
+case (6)
+    c_hf=0.19D0; c_lr=0.46D0; omega_rs=0.33D0
+case (7)
+    c_hf=0.222036D0; c_lr=0.777964D0; omega_rs=0.20D0
+case (8)
+    c_hf=0.195728D0; c_lr=0.804272D0; omega_rs=0.25D0
+case (9)
+    c_hf=1.00D0
+case (10)
+    write(*,*) "Input exact exchange parameters: c_HF (for global hybrid, e.g. 0.25)"
+    write(*,*) "or c_HF, c_LR, omega (for range-separated hybrid, e.g. 0.19, 0.46, 0.33):"
+    read(*,"(a)") c200loc
+    read(c200loc,*,iostat=ierr_eri) c_hf,c_lr,omega_rs
+    if (ierr_eri/=0) then
+        c_lr=0D0; omega_rs=0D0
+        read(c200loc,*) c_hf
+    end if
+case default
+    c_hf=0.20D0
+end select
+
+call walltime(iw1)
+write(*,*)
+write(*,"(a)") " Computing 1-electron angular momentum (r x grad) and velocity (grad) AO integrals..."
+call genMagbas_curr
+call genVelbas_curr
+
+need_eri=(abs(c_hf)>1D-12 .or. (abs(c_lr)>1D-12 .and. omega_rs>1D-12))
+if (need_eri) then
+    write(*,"(a)") " Initializing 2-electron integral engine..."
+    call eri_init(env,1.0e-14_dp,ierr_eri,show_prog_in=.true.)
+    if (ierr_eri/=0) then
+        write(*,"(' Error: Failed to initialize ERI engine (ierr =',i3,').')") ierr_eri
+        deallocate(vidx_a)
+        if (allocated(vidx_b)) deallocate(vidx_b)
+        if (allocated(Magbas)) deallocate(Magbas)
+        if (allocated(Velbas)) deallocate(Velbas)
+        return
+    end if
+end if
+
+!Solve Alpha spin channel (or closed-shell spin channel)
+allocate(Cocc_a(nbasis,nocc_a),Cvirt_a(nbasis,nvirt_a),eocc_a(nocc_a),evirt_a(nvirt_a),Ua(nvirt_a,nocc_a,6))
+Cocc_a=CObasa(:,1:nocc_a)
+eocc_a=MOene(1:nocc_a)
+do k=1,nvirt_a
+    Cvirt_a(:,k)=CObasa(:,vidx_a(k))
+    evirt_a(k)=MOene(vidx_a(k))
+end do
+if (wfntype==0) then
+    call AICD_cpks_spin("Closed-shell",env,need_eri,c_hf,c_lr,omega_rs,nbasis,nocc_a,nvirt_a,Cocc_a,Cvirt_a,eocc_a,evirt_a,Ua)
+else
+    call AICD_cpks_spin("Alpha",env,need_eri,c_hf,c_lr,omega_rs,nbasis,nocc_a,nvirt_a,Cocc_a,Cvirt_a,eocc_a,evirt_a,Ua)
+end if
+
+!Solve Beta spin channel for unrestricted wavefunctions
+if (wfntype==1.and.nocc_b>0) then
+    allocate(Cocc_b(nbasis,nocc_b),Cvirt_b(nbasis,nvirt_b),eocc_b(nocc_b),evirt_b(nvirt_b),Ub(nvirt_b,nocc_b,6))
+    Cocc_b=CObasb(:,1:nocc_b)
+    eocc_b=MOene(ib_beg:ib_beg+nocc_b-1)
+    do k=1,nvirt_b
+        Cvirt_b(:,k)=CObasb(:,vidx_b(k))
+        evirt_b(k)=MOene(ib_beg+vidx_b(k)-1)
+    end do
+    call AICD_cpks_spin("Beta",env,need_eri,c_hf,c_lr,omega_rs,nbasis,nocc_b,nvirt_b,Cocc_b,Cvirt_b,eocc_b,evirt_b,Ub)
+end if
+
+if (need_eri) call eri_free(env)
+if (allocated(Magbas)) deallocate(Magbas)
+if (allocated(Velbas)) deallocate(Velbas)
+
+!Pack geometry, primitives, unperturbed MOs, and 6 perturbed MOs into unified C7(7,nprims,nmo_w)
+natm=ncenter
+nprim_w=nprims
+nmo_w=nocc_a+nocc_b
+allocate(aZ(natm),axyz(3,natm),pcen(nprim_w),ptyp(nprim_w),pexp(nprim_w))
+allocate(occ0(nmo_w),occ(nmo_w),ene(nmo_w),mtyp(nmo_w),C7(7,nprim_w,nmo_w))
+do ia=1,natm
+    aZ(ia)=a(ia)%index
+    axyz(1,ia)=a(ia)%x; axyz(2,ia)=a(ia)%y; axyz(3,ia)=a(ia)%z
+end do
+do ip=1,nprim_w
+    pcen(ip)=b(ip)%center
+    ptyp(ip)=b(ip)%type
+    pexp(ip)=b(ip)%exp
+end do
+
+!Convert Alpha (or closed-shell) occupied and perturbed AO MOs to primitive basis
+allocate(Cpert(nbasis,nocc_a),Cprim(nprim_w,nocc_a))
+call AICD_aobas2prim(nocc_a,Cocc_a,Cprim)
+C7(1,:,1:nocc_a)=Cprim
+do im=1,6
+    call dgemm('N','N',nbasis,nocc_a,nvirt_a,1.0D0,Cvirt_a,nbasis,Ua(:,:,im),nvirt_a,0.0D0,Cpert,nbasis)
+    call AICD_aobas2prim(nocc_a,Cpert,Cprim)
+    C7(1+im,:,1:nocc_a)=Cprim
+end do
+deallocate(Cpert,Cprim)
+
+if (wfntype==0) then
+    occ0(1:nocc_a)=2D0
+    mtyp(1:nocc_a)=0
+    ene(1:nocc_a)=eocc_a
+    occ(1:nocc_a)=MOocc(1:nocc_a)
+else
+    occ0(1:nocc_a)=1D0
+    mtyp(1:nocc_a)=1
+    ene(1:nocc_a)=eocc_a
+    occ(1:nocc_a)=MOocc(1:nocc_a)
+    if (nocc_b>0) then
+        allocate(Cpert(nbasis,nocc_b),Cprim(nprim_w,nocc_b))
+        call AICD_aobas2prim(nocc_b,Cocc_b,Cprim)
+        C7(1,:,nocc_a+1:nmo_w)=Cprim
+        do im=1,6
+            call dgemm('N','N',nbasis,nocc_b,nvirt_b,1.0D0,Cvirt_b,nbasis,Ub(:,:,im),nvirt_b,0.0D0,Cpert,nbasis)
+            call AICD_aobas2prim(nocc_b,Cpert,Cprim)
+            C7(1+im,:,nocc_a+1:nmo_w)=Cprim
+        end do
+        deallocate(Cpert,Cprim)
+        occ0(nocc_a+1:nmo_w)=1D0
+        mtyp(nocc_a+1:nmo_w)=2
+        ene(nocc_a+1:nmo_w)=eocc_b
+        occ(nocc_a+1:nmo_w)=MOocc(ib_beg:ib_beg+nocc_b-1)
+    end if
+end if
+
+deallocate(vidx_a,Cocc_a,Cvirt_a,eocc_a,evirt_a,Ua)
+if (allocated(vidx_b)) deallocate(vidx_b)
+if (allocated(Cocc_b)) deallocate(Cocc_b,Cvirt_b,eocc_b,evirt_b,Ub)
+
+call path2filename(filename,c200loc)
+if (len_trim(c200loc)>0) jtitle=c200loc(1:min(80,len_trim(c200loc)))
+call walltime(iw2)
+nact_live=count(occ>1D-10)
+if (nact_live/=count(occ0>1D-10)) then
+    write(*,"(' Using current orbital occupations from Multiwfn (',i5,' of ',i5,' MOs active).')") nact_live,nmo_w
+end if
+write(*,"(' CP-KS magnetic response ready (',i5,' atoms, ',i5,' occupied MOs, ',i6,' primitives, wall time:',i4,' s).')") &
+    natm,nmo_w,nprim_w,iw2-iw1
+ok=.true.
+end subroutine
+
+!!------- Solve batched CP-KS linear system (A-B) U = b for 6 imaginary perturbations via Preconditioned CG
+! Perturbations 1..3: +<a|(r x grad)_beta|i>; perturbations 4..6: -<a|grad_gamma|i>.
+subroutine AICD_cpks_spin(spinlab,env,need_eri,c_hf,c_lr,omega_rs,nbas,nocc,nvirt,Cocc,Cvirt,eocc,evirt,Uout)
+character(len=*),intent(in) :: spinlab
+type(eri_env_t),intent(in) :: env
+logical,intent(in) :: need_eri
+real*8,intent(in) :: c_hf,c_lr,omega_rs
+integer,intent(in) :: nbas,nocc,nvirt
+real*8,intent(in) :: Cocc(nbas,nocc),Cvirt(nbas,nvirt),eocc(nocc),evirt(nvirt)
+real*8,intent(out) :: Uout(nvirt,nocc,6)
+
+integer,parameter :: maxiter=40
+real*8,parameter :: rtol=1.0D-6
+integer :: m,k,ia,ii,iter,nrun,act_id(6)
+real*8 :: bnorm(6),rho_old(6),rho_new,denom,alp,bet,rmax,rglob
+logical :: done(6)
+real*8,allocatable :: invgap(:,:),gap(:,:),rhs(:,:,:),res(:,:,:),zmat(:,:,:),pmat(:,:,:),qmat(:,:,:)
+real*8,allocatable :: tmp(:,:),D_arr(:,:,:),K_arr(:,:,:),K_lr(:,:,:)
+
+allocate(invgap(nvirt,nocc),gap(nvirt,nocc),rhs(nvirt,nocc,6))
+
+!Build orbital energy gap matrix and diagonal preconditioner
+do ii=1,nocc
+    do ia=1,nvirt
+        gap(ia,ii)=evirt(ia)-eocc(ii)
+        invgap(ia,ii)=1.0D0/max(gap(ia,ii),1.0D-4)
+    end do
+end do
+
+!Build MO-basis RHS matrices: +Magorb (1..3) and -Velorb (4..6)
+allocate(tmp(nbas,nocc))
+do m=1,3
+    call dgemm('N','N',nbas,nocc,nbas, 1.0D0,Magbas(m,:,:),nbas,Cocc,nbas,0.0D0,tmp,nbas)
+    call dgemm('T','N',nvirt,nocc,nbas,1.0D0,Cvirt,nbas,tmp,nbas,0.0D0,rhs(:,:,m),nvirt)
+    call dgemm('N','N',nbas,nocc,nbas,-1.0D0,Velbas(m,:,:),nbas,Cocc,nbas,0.0D0,tmp,nbas)
+    call dgemm('T','N',nvirt,nocc,nbas,1.0D0,Cvirt,nbas,tmp,nbas,0.0D0,rhs(:,:,3+m),nvirt)
+end do
+deallocate(tmp)
+
+!Uncoupled initial guess U_ai = b_ai / (e_a - e_i); exact immediately for pure DFT (c_HF = c_LR = 0)
+do m=1,6
+    Uout(:,:,m)=rhs(:,:,m)*invgap
+    bnorm(m)=maxval(abs(rhs(:,:,m)))
+end do
+if (.not.need_eri) then
+    write(*,"(a)") " CP-KS ("//trim(spinlab)//"): pure DFT (uncoupled = exact, 0 ERI iterations)."
+    deallocate(invgap,gap,rhs)
+    return
+end if
+
+done=(bnorm<1.0D-12)
+nrun=0
+do m=1,6
+    if (.not.done(m)) then
+        nrun=nrun+1; act_id(nrun)=m
+    end if
+end do
+if (nrun==0) then
+    deallocate(invgap,gap,rhs)
+    return
+end if
+
+allocate(res(nvirt,nocc,6),zmat(nvirt,nocc,6),pmat(nvirt,nocc,6),qmat(nvirt,nocc,6))
+allocate(D_arr(nbas,nbas,6),K_arr(nbas,nbas,6),tmp(nbas,nocc))
+if (abs(c_lr)>1D-12.and.omega_rs>1D-12) then
+    allocate(K_lr(nbas,nbas,6))
+else
+    allocate(K_lr(1,1,1))
+end if
+
+!Initial matrix-vector product (A-B)[U0] for all non-trivial perturbations
+write(*,"(' Solving coupled CP-KS equations (',a,', ',i1,' active perturbations)...')") trim(spinlab),nrun
+write(*,"('   CP-KS iter  0 (initial residual, active =',i2,'):')") nrun
+call AICD_cpks_apply_AB(env,c_hf,c_lr,omega_rs,nbas,nocc,nvirt,Cocc,Cvirt,gap,nrun,act_id,Uout,qmat,tmp,D_arr,K_arr,K_lr)
+res=0D0; zmat=0D0; pmat=0D0; rho_old=0D0; rglob=0D0
+do k=1,nrun
+    m=act_id(k)
+    res(:,:,m)=rhs(:,:,m)-qmat(:,:,m)
+    rmax=maxval(abs(res(:,:,m)))
+    if (rmax>rglob) rglob=rmax
+    if (rmax<=max(1.0D-7,rtol*bnorm(m))) then
+        done(m)=.true.
+    else
+        zmat(:,:,m)=res(:,:,m)*invgap
+        pmat(:,:,m)=zmat(:,:,m)
+        rho_old(m)=sum(res(:,:,m)*zmat(:,:,m))
+    end if
+end do
+write(*,"('   -> initial max residual =',es10.2)") rglob
+
+!Batched Preconditioned Conjugate Gradient iterations
+do iter=1,maxiter
+    nrun=0
+    do m=1,6
+        if (.not.done(m)) then
+            nrun=nrun+1; act_id(nrun)=m
+        end if
+    end do
+    if (nrun==0) exit
+
+    write(*,"('   CP-KS iter ',i2,' (active =',i2,'):')") iter,nrun
+    call AICD_cpks_apply_AB(env,c_hf,c_lr,omega_rs,nbas,nocc,nvirt,Cocc,Cvirt,gap,nrun,act_id,pmat,qmat,tmp,D_arr,K_arr,K_lr)
+    rglob=0D0
+    do k=1,nrun
+        m=act_id(k)
+        denom=sum(pmat(:,:,m)*qmat(:,:,m))
+        if (denom<=1.0D-30) then
+            done(m)=.true.
+            cycle
+        end if
+        alp=rho_old(m)/denom
+        Uout(:,:,m)=Uout(:,:,m)+alp*pmat(:,:,m)
+        res(:,:,m)=res(:,:,m)-alp*qmat(:,:,m)
+        rmax=maxval(abs(res(:,:,m)))
+        if (rmax>rglob) rglob=rmax
+        if (rmax<=max(1.0D-7,rtol*bnorm(m))) then
+            done(m)=.true.
+        else
+            zmat(:,:,m)=res(:,:,m)*invgap
+            rho_new=sum(res(:,:,m)*zmat(:,:,m))
+            bet=rho_new/rho_old(m)
+            pmat(:,:,m)=zmat(:,:,m)+bet*pmat(:,:,m)
+            rho_old(m)=rho_new
+        end if
+    end do
+    write(*,"('   -> max residual =',es10.2)") rglob
+end do
+
+write(*,"(' CP-KS (',a,'): converged in ',i2,' PCG iterations (max residual: ',es9.2,').')") &
+    trim(spinlab),min(iter-1,maxiter),rglob
+
+deallocate(invgap,gap,rhs,res,zmat,pmat,qmat,D_arr,K_arr,K_lr,tmp)
+end subroutine
+
+!!------- Apply (A-B) magnetic response operator to a batch of nr MO-response matrices via 2eint.f90
+subroutine AICD_cpks_apply_AB(env,c_hf,c_lr,omega_rs,nbas,nocc,nvirt,Cocc,Cvirt,gap,nr,ids,Xin,Yout,tmp,D_arr,K_arr,K_lr)
+type(eri_env_t),intent(in) :: env
+real*8,intent(in) :: c_hf,c_lr,omega_rs
+integer,intent(in) :: nbas,nocc,nvirt,nr,ids(6)
+real*8,intent(in) :: Cocc(nbas,nocc),Cvirt(nbas,nvirt),gap(nvirt,nocc),Xin(nvirt,nocc,6)
+real*8,intent(inout) :: Yout(nvirt,nocc,6),tmp(nbas,nocc),D_arr(nbas,nbas,6),K_arr(nbas,nbas,6),K_lr(:,:,:)
+integer :: kk,mm
+real*8 :: dnorm,eri_thr
+
+do kk=1,nr
+    mm=ids(kk)
+    call dgemm('N','N',nbas,nocc,nvirt,1.0D0,Cvirt,nbas,Xin(:,:,mm),nvirt,0.0D0,tmp,nbas)
+    call dgemm('N','T',nbas,nbas,nocc, 1.0D0,tmp,nbas,Cocc,nbas,0.0D0,D_arr(:,:,kk),nbas)
+    D_arr(:,:,kk)=D_arr(:,:,kk)-transpose(D_arr(:,:,kk))
+end do
+
+dnorm=max(1.0D-12,maxval(abs(D_arr(:,:,1:nr))))
+eri_thr=1.0D-10*dnorm
+K_arr(:,:,1:nr)=0D0
+if (abs(c_hf)>1D-12) then
+    call eri_build_K_batch(env,nr,D_arr(:,:,1:nr),K_arr(:,:,1:nr),eri_thr,show_prog_in=.true.)
+    if (abs(c_hf-1.0D0)>1D-12) K_arr(:,:,1:nr)=c_hf*K_arr(:,:,1:nr)
+end if
+if (abs(c_lr)>1D-12.and.omega_rs>1D-12) then
+    call eri_build_K_batch(env,nr,D_arr(:,:,1:nr),K_lr(:,:,1:nr),eri_thr,omega_rs,RS_LR,show_prog_in=.true.)
+    K_arr(:,:,1:nr)=K_arr(:,:,1:nr)+c_lr*K_lr(:,:,1:nr)
+end if
+
+do kk=1,nr
+    mm=ids(kk)
+    call dgemm('N','N',nbas,nocc,nbas, 1.0D0,K_arr(:,:,kk),nbas,Cocc,nbas,0.0D0,tmp,nbas)
+    call dgemm('T','N',nvirt,nocc,nbas,-1.0D0,Cvirt,nbas,tmp,nbas,0.0D0,Yout(:,:,mm),nvirt)
+    Yout(:,:,mm)=Yout(:,:,mm)+gap*Xin(:,:,mm)
+end do
+end subroutine
+
+!!------- Convert nvec AO-basis orbital coefficient vectors (spherical or Cartesian) to primitive GTF basis
+! Mirrors sub.f90 CObas2CO without modifying global CO array.
+subroutine AICD_aobas2prim(nvec,C_ao,C_prim)
+integer,intent(in) :: nvec
+real*8,intent(in) :: C_ao(nbasis,nvec)
+real*8,intent(out) :: C_prim(nprims,nvec)
+
+integer :: iprog,nbas_car,ipos5,ipos6,ish,isht,n5,n6,imo,ibas,iGTF
+real*8 :: conv5d6d(6,5),conv7f10f(10,7),conv9g15g(15,9),conv11h21h(21,11)
+real*8,allocatable :: C_car(:,:)
+
+iprog=1
+if (ifiletype==9) iprog=2
+call gensphcartab(iprog,conv5d6d,conv7f10f,conv9g15g,conv11h21h)
+
+nbas_car=sum(shtype2nbas(abs(shtype(:))))
+allocate(C_car(nbas_car,nvec))
+C_car=0D0
+
+ipos5=1; ipos6=1
+do ish=1,nshell
+    isht=shtype(ish)
+    n5=shtype2nbas(isht)
+    n6=shtype2nbas(abs(isht))
+    if (isht>=0) then
+        C_car(ipos6:ipos6+n6-1,:)=C_ao(ipos5:ipos5+n5-1,:)
+    else if (isht==-2) then
+        C_car(ipos6:ipos6+n6-1,:)=matmul(conv5d6d,C_ao(ipos5:ipos5+n5-1,:))
+    else if (isht==-3) then
+        C_car(ipos6:ipos6+n6-1,:)=matmul(conv7f10f,C_ao(ipos5:ipos5+n5-1,:))
+    else if (isht==-4) then
+        C_car(ipos6:ipos6+n6-1,:)=matmul(conv9g15g,C_ao(ipos5:ipos5+n5-1,:))
+    else if (isht==-5) then
+        C_car(ipos6:ipos6+n6-1,:)=matmul(conv11h21h,C_ao(ipos5:ipos5+n5-1,:))
+    end if
+    ipos5=ipos5+n5
+    ipos6=ipos6+n6
+end do
+
+do imo=1,nvec
+    do ibas=1,nbas_car
+        do iGTF=primstart(ibas),primend(ibas)
+            C_prim(iGTF,imo)=C_car(ibas,imo)*primconnorm(iGTF)
+        end do
+    end do
+end do
+deallocate(C_car)
+end subroutine
+
+!!------- Parse Gaussian CSGT .wfx file (geometry, primitives, unperturbed MOs, and 6 perturbed MO sets)
+! Inherits live Multiwfn MOocc when loading the file booted at startup (preserving main function 22 / 6->26 edits).
+subroutine AICD_loadwfx(wfile,isboot,jtitle,natm,aZ,axyz,nmo_w,nprim_w,pcen,ptyp,pexp,occ0,occ,ene,mtyp,C7,ok)
+character(len=*),intent(in) :: wfile
+logical,intent(in) :: isboot
+character(len=*),intent(out) :: jtitle
+integer,intent(out) :: natm,nmo_w,nprim_w
+integer,allocatable,intent(out) :: aZ(:),pcen(:),ptyp(:),mtyp(:)
+real*8,allocatable,intent(out) :: axyz(:,:),pexp(:),occ0(:),occ(:),ene(:),C7(:,:,:)
+logical,intent(out) :: ok
+
+integer,parameter :: convGseq(35)=(/ (0,ib=1,20), 35,25,21,34,33, 29,24,26,22,32, 30,23,31,28,27 /)
+character(len=74),parameter :: ptags(6)=(/ &
+    "<Molecular Orbital Primitive Coefficients, Lx Perturbed, CSGT, First-Order", &
+    "<Molecular Orbital Primitive Coefficients, Ly Perturbed, CSGT, First-Order", &
+    "<Molecular Orbital Primitive Coefficients, Lz Perturbed, CSGT, First-Order", &
+    "<Molecular Orbital Primitive Coefficients, Dx Perturbed, CSGT, First-Order", &
+    "<Molecular Orbital Primitive Coefficients, Dy Perturbed, CSGT, First-Order", &
+    "<Molecular Orbital Primitive Coefficients, Dz Perturbed, CSGT, First-Order" /)
+character :: spintype*30,line*200,c200loc*200
+integer :: ios,ifnd,npert,ia,imo,ip,ib,nhigh,nact_live
+real*8,allocatable :: ctmp(:)
+
+ok=.false.; jtitle="AICD"; natm=0; nmo_w=0; nprim_w=0
+
+open(10,file=wfile,status="old",iostat=ios)
+if (ios/=0) then
+    write(*,*) "Error: Unable to open "//trim(wfile)
+    return
+end if
+
+call loclabel(10,"<Number of Perturbations>",ifnd)
+npert=0
+if (ifnd==1) then
+    read(10,*)
+    read(10,*,iostat=ios) npert
+end if
+call loclabel(10,trim(ptags(1)),ifnd)
+if (ifnd==0.or.npert<6) then
+    close(10)
+    write(*,*) "Error: This .wfx file does not contain CSGT first-order perturbed orbitals!"
+    write(*,*) "Please run Gaussian with: nmr=csgt output=(wfx,csgt)"
+    return
+end if
+
+call loclabel(10,"<Title>",ifnd)
+if (ifnd==1) then
+    read(10,*)
+    read(10,"(a)",iostat=ios) line
+    line=adjustl(line)
+    if (len_trim(line)>0.and.line(1:1)/='<') jtitle=line(1:min(80,len_trim(line)))
+end if
+if (trim(jtitle)=="AICD") then
+    call path2filename(wfile,c200loc)
+    if (len_trim(c200loc)>0) jtitle=c200loc(1:min(80,len_trim(c200loc)))
+end if
+
+call loclabel(10,"<Number of Nuclei>",ifnd)
+read(10,*); read(10,*) natm
+call loclabel(10,"<Number of Occupied Molecular Orbitals>",ifnd)
+read(10,*); read(10,*) nmo_w
+call loclabel(10,"<Number of Primitives>",ifnd)
+read(10,*); read(10,*) nprim_w
+
+allocate(aZ(natm),axyz(3,natm),pcen(nprim_w),ptyp(nprim_w),pexp(nprim_w))
+allocate(occ0(nmo_w),occ(nmo_w),ene(nmo_w),mtyp(nmo_w),C7(7,nprim_w,nmo_w),ctmp(nprim_w))
+
+call loclabel(10,"<Atomic Numbers>",ifnd)
+read(10,*); read(10,*) aZ
+call loclabel(10,"<Nuclear Cartesian Coordinates>",ifnd)
+read(10,*)
+do ia=1,natm
+    read(10,*) axyz(1,ia),axyz(2,ia),axyz(3,ia)
+end do
+call loclabel(10,"<Primitive Centers>",ifnd)
+read(10,*); read(10,*) pcen
+call loclabel(10,"<Primitive Types>",ifnd)
+read(10,*); read(10,*) ptyp
+nhigh=0
+do ip=1,nprim_w
+    if (ptyp(ip)>=21.and.ptyp(ip)<=35) then
+        ptyp(ip)=convGseq(ptyp(ip))
+    else if (ptyp(ip)>56) then
+        nhigh=nhigh+1
+    end if
+end do
+call loclabel(10,"<Primitive Exponents>",ifnd)
+read(10,*); read(10,*) pexp
+call loclabel(10,"<Molecular Orbital Occupation Numbers>",ifnd)
+read(10,*); read(10,*) occ0
+call loclabel(10,"<Molecular Orbital Energies>",ifnd)
+read(10,*); read(10,*) ene
+call loclabel(10,"<Molecular Orbital Spin Types>",ifnd)
+mtyp=0
+if (ifnd==1) then
+    read(10,*)
+    do imo=1,nmo_w
+        read(10,"(a)") spintype
+        spintype=adjustl(spintype)
+        if (spintype=="Alpha and Beta") then
+            mtyp(imo)=0
+        else if (spintype=="Alpha") then
+            mtyp(imo)=1
+        else if (spintype=="Beta") then
+            mtyp(imo)=2
+        end if
+    end do
+end if
+
+!Read unperturbed MO primitive coefficients
+call loclabel(10,"<Molecular Orbital Primitive Coefficients>",ifnd)
+if (ifnd==0) then
+    close(10); deallocate(ctmp)
+    write(*,*) "Error: Missing unperturbed MO coefficients in .wfx file!"
+    return
+end if
+read(10,*)
+do imo=1,nmo_w
+    read(10,*); read(10,*); read(10,*)
+    read(10,*) ctmp
+    C7(1,:,imo)=ctmp
+end do
+
+!Read 6 CSGT first-order perturbed MO primitive coefficient blocks (Lx,Ly,Lz,Dx,Dy,Dz)
+do ib=1,6
+    call loclabel(10,trim(ptags(ib)),ifnd,0)
+    if (ifnd==0) call loclabel(10,trim(ptags(ib)),ifnd,1)
+    if (ifnd==0) then
+        close(10); deallocate(ctmp)
+        write(*,"(a)") " Error: Missing block "//trim(ptags(ib))//"> in .wfx file!"
+        return
+    end if
+    read(10,*)
+    do imo=1,nmo_w
+        read(10,*); read(10,*); read(10,*)
+        read(10,*) ctmp
+        C7(1+ib,:,imo)=ctmp
+    end do
+end do
+close(10)
+deallocate(ctmp)
+
+if (nhigh>0) then
+    write(*,"(a,i5,a)") " Warning:",nhigh," primitives exceed h-type angular momentum and will be ignored."
+    do ip=1,nprim_w
+        if (ptyp(ip)>56) then
+            ptyp(ip)=1
+            C7(:,ip,:)=0D0
+        end if
+    end do
+end if
+
+!Inherit live Multiwfn MOocc if loading the booted .wfx file (preserves main function 22 / 6->26 edits)
+occ=occ0
+if (isboot.and.trim(adjustl(wfile))==trim(adjustl(filename)).and.allocated(MOocc)) then
+    if (size(MOocc)==nmo_w) then
+        occ=MOocc
+        nact_live=count(occ>1D-10)
+        if (nact_live/=count(occ0>1D-10)) then
+            write(*,"(' Using current orbital occupations from Multiwfn (',i5,' of ',i5,' MOs active).')") &
+                nact_live,nmo_w
+        end if
+    end if
+end if
+
+write(*,"(' Loaded CSGT .wfx: ',i5,' atoms, ',i5,' occupied MOs, ',i6,' primitives (6 perturbations).')") &
+    natm,nmo_w,nprim_w
+ok=.true.
+end subroutine
+
+!!------- Interactive orbital selector for .wfx mode (all MOs, custom index/range, MO list, Alpha/Beta spin)
+subroutine AICD_selorbs(nmo_w,occ0,occ,ene,mtyp)
+integer,intent(in) :: nmo_w,mtyp(nmo_w)
+real*8,intent(in) :: occ0(nmo_w),ene(nmo_w)
+real*8,intent(inout) :: occ(nmo_w)
+character :: c1000*1000,spinlab*5
+integer :: isel_o,ntmp,im
+integer,allocatable :: iarr(:)
+logical :: is_unrest
+
+is_unrest=any(mtyp==1).or.any(mtyp==2)
+do while(.true.)
+    write(*,*)
+    write(*,"(' Currently active MOs:',i5,' /',i5,'   (electrons:',f8.2,')')") &
+        count(occ>1D-10),nmo_w,sum(occ,mask=(occ>1D-10))
+    write(*,*) "-1 Return"
+    write(*,*) " 0 Include all occupied MOs (reset to original .wfx occupations)"
+    write(*,*) " 1 Select specific orbital indices/ranges (e.g. 17,20-21)"
+    write(*,*) " 2 List all MOs (index, energy, occupation, spin)"
+    if (is_unrest) then
+        write(*,*) " 3 Select Alpha MOs only"
+        write(*,*) " 4 Select Beta MOs only"
+    end if
+    read(*,*) isel_o
+    if (isel_o==-1) then
+        exit
+    else if (isel_o==0) then
+        occ=occ0
+    else if (isel_o==1) then
+        write(*,*) "Input orbital indices/ranges (e.g. 17,20-21 or 1-16,18-19):"
+        read(*,"(a)") c1000
+        call str2arr(c1000,ntmp)
+        if (ntmp<=0) then
+            write(*,*) "Error: Invalid orbital range!"
+            cycle
+        end if
+        allocate(iarr(ntmp))
+        call str2arr(c1000,ntmp,iarr)
+        if (any(iarr<1).or.any(iarr>nmo_w)) then
+            write(*,"(' Error: Orbital index must be between 1 and ',i5)") nmo_w
+            deallocate(iarr)
+            cycle
+        end if
+        occ=0D0
+        do im=1,ntmp
+            if (occ0(iarr(im))>1D-10) then
+                occ(iarr(im))=occ0(iarr(im))
+            else
+                occ(iarr(im))=1D0
+            end if
+        end do
+        deallocate(iarr)
+    else if (isel_o==2) then
+        write(*,*) "   MO     Energy (a.u.)    Orig.Occ   Active.Occ   Spin"
+        do im=1,nmo_w
+            if (mtyp(im)==0) then
+                spinlab="A+B  "
+            else if (mtyp(im)==1) then
+                spinlab="Alpha"
+            else
+                spinlab="Beta "
+            end if
+            write(*,"(i5,f17.6,f11.4,f13.4,4x,a)") im,ene(im),occ0(im),occ(im),trim(spinlab)
+        end do
+    else if (is_unrest.and.isel_o==3) then
+        occ=0D0
+        where (mtyp==1) occ=occ0
+    else if (is_unrest.and.isel_o==4) then
+        occ=0D0
+        where (mtyp==2) occ=occ0
+    end if
+end do
+end subroutine
+
+!!------- Analytically evaluate 3D current density tensor grid T(9,nx,ny,nz) from CSGT .wfx orbitals
+! igmode=1: CSGT / CTOCD-DZ2 (unadjusted Becke weights via sub.f90); igmode=2: CTOCD-DZ1 (ipsocentric, d=r).
+subroutine AICD_eval_wfx_grid(natm,axyz,nmo_w,nprim_w,pcen,ptyp,pexp,occ,C7,igmode,nxo,nyo,nzo,ogo,gdo,Tout)
+integer,intent(in) :: natm,nmo_w,nprim_w,pcen(nprim_w),ptyp(nprim_w),igmode,nxo,nyo,nzo
+real*8,intent(in) :: axyz(3,natm),pexp(nprim_w),occ(nmo_w),C7(7,nprim_w,nmo_w),ogo(3),gdo(3)
+real(real32),intent(out) :: Tout(9,nxo,nyo,nzo)
+
+integer :: nact,imo,ia,ip,ix,iy,iz,k,np_act,j,ib,lx,ly,lz,nbak,ndone_g,ntot_g,last_pg,ipg
+integer,allocatable :: px_l(:),py_l(:),pz_l(:),pidx(:)
+real*8,allocatable :: invRij(:,:),aij(:,:),wact(:),Cact(:,:,:)
+real*8,allocatable :: dr_atm(:,:),r2_atm(:),pval(:),pgx(:),pgy(:),pgz(:),Pval_b(:)
+real*8 :: rad_unif(0:nelesupp)
+real*8 :: px,py,pz,dx,dy,dz,a_exp,twoa,expt,fx,fy,fz,dfx,dfy,dfz,tmp
+real*8 :: p0,g0x,g0y,g0z,pL(3),gLx(3),gLy(3),gLz(3),pD(3),gDx(3),gDy(3),gDz(3)
+real*8 :: c0,cL,cD,pv,gx,gy,gz,w,rho,Jp(3,3),Kp(3,3),dvec(3),u(3),Tloc(9)
+type(atomtype),allocatable :: abak(:)
+
+!Pack active MOs into contiguous array
+nact=count(occ>1D-10)
+allocate(wact(nact),Cact(7,nprim_w,nact),px_l(nprim_w),py_l(nprim_w),pz_l(nprim_w))
+j=0
+do imo=1,nmo_w
+    if (occ(imo)>1D-10) then
+        j=j+1
+        wact(j)=occ(imo)
+        Cact(:,:,j)=C7(:,:,imo)
+    end if
+end do
+do ip=1,nprim_w
+    px_l(ip)=type2ix(ptyp(ip))
+    py_l(ip)=type2iy(ptyp(ip))
+    pz_l(ip)=type2iz(ptyp(ip))
+end do
+
+!Reuse sub.f90 Becke engine (genBecke_precomp + BeckePvec_pre) with uniform radii (aij=0, exact Gaussian CSGT)
+allocate(invRij(natm,natm),aij(natm,natm))
+invRij=0D0; aij=0D0
+nbak=ncenter
+if (igmode==1) then
+    if (allocated(a)) then
+        allocate(abak(ncenter)); abak=a; deallocate(a)
+    end if
+    ncenter=natm
+    allocate(a(natm))
+    do ia=1,natm
+        a(ia)%index=1
+        a(ia)%x=axyz(1,ia); a(ia)%y=axyz(2,ia); a(ia)%z=axyz(3,ia)
+    end do
+    rad_unif=1D0
+    call genBecke_precomp(rad_unif,invRij,aij)
+end if
+
+ndone_g=0; ntot_g=max(1,nyo*nzo); last_pg=0
+call showprog(0,100)
+
+!$OMP PARALLEL DEFAULT(SHARED) NUM_THREADS(nthreads) &
+!$OMP PRIVATE(iz,iy,ix,ia,ip,k,j,ib,np_act,lx,ly,lz,px,py,pz,dx,dy,dz,a_exp,twoa,expt, &
+!$OMP   fx,fy,fz,dfx,dfy,dfz,tmp,p0,g0x,g0y,g0z,pL,gLx,gLy,gLz,pD,gDx,gDy,gDz, &
+!$OMP   c0,cL,cD,pv,gx,gy,gz,w,rho,Jp,Kp,dvec,u,Tloc,ipg, &
+!$OMP   dr_atm,r2_atm,pval,pgx,pgy,pgz,pidx,Pval_b)
+allocate(dr_atm(3,natm),r2_atm(natm),pval(nprim_w),pgx(nprim_w),pgy(nprim_w),pgz(nprim_w), &
+    pidx(nprim_w),Pval_b(natm))
+
+!$OMP DO COLLAPSE(2) SCHEDULE(DYNAMIC,4)
+do iz=1,nzo
+    do iy=1,nyo
+        pz=ogo(3)+dble(iz-1)*gdo(3)
+        py=ogo(2)+dble(iy-1)*gdo(2)
+        do ix=1,nxo
+            px=ogo(1)+dble(ix-1)*gdo(1)
+            do ia=1,natm
+                dx=px-axyz(1,ia); dy=py-axyz(2,ia); dz=pz-axyz(3,ia)
+                dr_atm(1,ia)=dx; dr_atm(2,ia)=dy; dr_atm(3,ia)=dz
+                r2_atm(ia)=dx*dx+dy*dy+dz*dz
+            end do
+
+            !Evaluate active primitives and gradients (cutoff exp(-36) ~ 2e-16)
+            np_act=0
+            do ip=1,nprim_w
+                ia=pcen(ip)
+                a_exp=pexp(ip)
+                tmp=-a_exp*r2_atm(ia)
+                if (tmp<-36.0D0) cycle
+                expt=exp(tmp)
+                dx=dr_atm(1,ia); dy=dr_atm(2,ia); dz=dr_atm(3,ia)
+                lx=px_l(ip); ly=py_l(ip); lz=pz_l(ip)
+                if (lx==0) then
+                    fx=1D0; dfx=0D0
+                else if (lx==1) then
+                    fx=dx; dfx=1D0
+                else if (lx==2) then
+                    fx=dx*dx; dfx=2D0*dx
+                else
+                    tmp=dx**(lx-1); fx=tmp*dx; dfx=dble(lx)*tmp
+                end if
+                if (ly==0) then
+                    fy=1D0; dfy=0D0
+                else if (ly==1) then
+                    fy=dy; dfy=1D0
+                else if (ly==2) then
+                    fy=dy*dy; dfy=2D0*dy
+                else
+                    tmp=dy**(ly-1); fy=tmp*dy; dfy=dble(ly)*tmp
+                end if
+                if (lz==0) then
+                    fz=1D0; dfz=0D0
+                else if (lz==1) then
+                    fz=dz; dfz=1D0
+                else if (lz==2) then
+                    fz=dz*dz; dfz=2D0*dz
+                else
+                    tmp=dz**(lz-1); fz=tmp*dz; dfz=dble(lz)*tmp
+                end if
+                twoa=2D0*a_exp
+                np_act=np_act+1
+                pidx(np_act)=ip
+                pval(np_act)=fx*fy*fz*expt
+                pgx(np_act)=(dfx-twoa*dx*fx)*fy*fz*expt
+                pgy(np_act)=fx*(dfy-twoa*dy*fy)*fz*expt
+                pgz(np_act)=fx*fy*(dfz-twoa*dz*fz)*expt
+            end do
+
+            if (np_act==0) then
+                Tout(:,ix,iy,iz)=0.0_real32
+                cycle
+            end if
+
+            !Accumulate orbital contributions to density, Jp (L-perturbed), and Kp (D-perturbed)
+            rho=0D0; Jp=0D0; Kp=0D0
+            do j=1,nact
+                p0=0D0; g0x=0D0; g0y=0D0; g0z=0D0
+                pL=0D0; gLx=0D0; gLy=0D0; gLz=0D0
+                pD=0D0; gDx=0D0; gDy=0D0; gDz=0D0
+                do k=1,np_act
+                    ip=pidx(k)
+                    pv=pval(k); gx=pgx(k); gy=pgy(k); gz=pgz(k)
+                    c0=Cact(1,ip,j)
+                    p0=p0+c0*pv; g0x=g0x+c0*gx; g0y=g0y+c0*gy; g0z=g0z+c0*gz
+                    do ib=1,3
+                        cL=Cact(1+ib,ip,j)
+                        pL(ib)=pL(ib)+cL*pv
+                        gLx(ib)=gLx(ib)+cL*gx; gLy(ib)=gLy(ib)+cL*gy; gLz(ib)=gLz(ib)+cL*gz
+                        cD=Cact(4+ib,ip,j)
+                        pD(ib)=pD(ib)+cD*pv
+                        gDx(ib)=gDx(ib)+cD*gx; gDy(ib)=gDy(ib)+cD*gy; gDz(ib)=gDz(ib)+cD*gz
+                    end do
+                end do
+                w=wact(j)
+                rho=rho+w*p0*p0
+                do ib=1,3
+                    Jp(1,ib)=Jp(1,ib)+w*(pL(ib)*g0x-p0*gLx(ib))
+                    Jp(2,ib)=Jp(2,ib)+w*(pL(ib)*g0y-p0*gLy(ib))
+                    Jp(3,ib)=Jp(3,ib)+w*(pL(ib)*g0z-p0*gLz(ib))
+                    Kp(1,ib)=Kp(1,ib)+w*(pD(ib)*g0x-p0*gDx(ib))
+                    Kp(2,ib)=Kp(2,ib)+w*(pD(ib)*g0y-p0*gDy(ib))
+                    Kp(3,ib)=Kp(3,ib)+w*(pD(ib)*g0z-p0*gDz(ib))
+                end do
+            end do
+
+            !Gauge-origin shift d(r): CSGT (Becke weights via sub.f90) or CTOCD-DZ1 (ipsocentric d=r)
+            if (igmode==1) then
+                call BeckePvec_pre(px,py,pz,Pval_b,3,invRij,aij)
+                dvec=0D0
+                do ia=1,natm
+                    if (Pval_b(ia)>0D0) dvec=dvec+Pval_b(ia)*axyz(:,ia)
+                end do
+                u=(/ px-dvec(1), py-dvec(2), pz-dvec(3) /)
+            else
+                dvec=(/ px, py, pz /)
+                u=0D0
+            end if
+
+            !Assemble column-major current density tensor T(:,beta) = J^{B_beta}
+            do ib=1,3
+                Tloc(ib)  =0.5D0*(Jp(ib,1)+dvec(2)*Kp(ib,3)-dvec(3)*Kp(ib,2))
+                Tloc(3+ib)=0.5D0*(Jp(ib,2)+dvec(3)*Kp(ib,1)-dvec(1)*Kp(ib,3))
+                Tloc(6+ib)=0.5D0*(Jp(ib,3)+dvec(1)*Kp(ib,2)-dvec(2)*Kp(ib,1))
+            end do
+            if (igmode==1) then
+                Tloc(2)=Tloc(2)+0.5D0*rho*u(3); Tloc(3)=Tloc(3)-0.5D0*rho*u(2)
+                Tloc(4)=Tloc(4)-0.5D0*rho*u(3); Tloc(6)=Tloc(6)+0.5D0*rho*u(1)
+                Tloc(7)=Tloc(7)+0.5D0*rho*u(2); Tloc(8)=Tloc(8)-0.5D0*rho*u(1)
+            end if
+            Tout(:,ix,iy,iz)=real(Tloc,real32)
+        end do
+        !$OMP CRITICAL (aicd_grid_prog)
+        ndone_g=ndone_g+1
+        ipg=(100*ndone_g)/ntot_g
+        if (ipg>last_pg) then
+            last_pg=ipg
+            call showprog(ipg,100)
+        end if
+        !$OMP END CRITICAL (aicd_grid_prog)
+    end do
+end do
+!$OMP END DO
+
+deallocate(dr_atm,r2_atm,pval,pgx,pgy,pgz,pidx,Pval_b)
+!$OMP END PARALLEL
+if (last_pg<100) call showprog(100,100)
+
+if (igmode==1) then
+    deallocate(a)
+    ncenter=nbak
+    if (allocated(abak)) then
+        allocate(a(ncenter)); a=abak; deallocate(abak)
+    end if
+end if
+deallocate(wact,Cact,px_l,py_l,pz_l,invRij,aij)
+end subroutine
+
+!!------- Set default magnetic field unit vector B directly or perpendicular to a least-squares atomic plane
+subroutine AICD_setBvec(natm,xyz_in,Bout)
+integer,intent(in) :: natm
+real*8,intent(in) :: xyz_in(3,natm)
+real*8,intent(inout) :: Bout(3)
+character :: c1000*1000
+integer :: isel_b,ntmp,nbak,ia
+integer,allocatable :: iarr(:)
+real*8 :: vn,xn,yn,zn,rn,rmsf
+type(atomtype),allocatable :: abak(:)
+
+write(*,*) "1 Input vector components directly (e.g. 0,0,1)"
+write(*,*) "2 Set B perpendicular to the plane fitted by >=3 atoms (e.g. ring atoms)"
+read(*,*) isel_b
+if (isel_b==1) then
+    write(*,*) "Input Bx, By, Bz (will be normalized automatically):"
+    read(*,*) Bout(1),Bout(2),Bout(3)
+    vn=sqrt(sum(Bout**2))
+    if (vn>1D-12) then
+        Bout=Bout/vn
+    else
+        Bout=(/ 0D0, 0D0, 1D0 /)
+    end if
+else if (isel_b==2) then
+    write(*,*) "Input indices of at least 3 atoms (e.g. 1-6 or 1,2,3,4,5,6):"
+    read(*,"(a)") c1000
+    call str2arr(c1000,ntmp)
+    if (ntmp<3) then
+        write(*,*) "Error: At least 3 atoms are required!"
+        return
+    end if
+    allocate(iarr(ntmp))
+    call str2arr(c1000,ntmp,iarr)
+    if (any(iarr<1).or.any(iarr>natm)) then
+        write(*,*) "Error: Atom index out of range!"
+        deallocate(iarr)
+        return
+    end if
+    nbak=ncenter
+    if (allocated(a)) then
+        allocate(abak(ncenter)); abak=a; deallocate(a)
+    end if
+    ncenter=natm; allocate(a(natm))
+    do ia=1,natm
+        a(ia)%x=xyz_in(1,ia); a(ia)%y=xyz_in(2,ia); a(ia)%z=xyz_in(3,ia)
+    end do
+    call ptsfitplane(iarr,ntmp,xn,yn,zn,rn,rmsf)
+    deallocate(a); ncenter=nbak
+    if (allocated(abak)) then
+        allocate(a(ncenter)); a=abak; deallocate(abak)
+    end if
+    deallocate(iarr)
+    vn=sqrt(xn**2+yn**2+zn**2)
+    if (vn>1D-12) Bout=(/ xn/vn, yn/vn, zn/vn /)
+    write(*,"(' Plane RMS error:',f9.5,' Angstrom; B = (',3f8.4,')')") rmsf*b2a,Bout
+end if
+end subroutine
+
+!!------- Evaluate scalar invariant or |J(B)| from a 9-element column-major current density tensor
+! itype=1: ACID (symmetric anisotropy), =2: full anisotropy, =3: antisymmetric, =4: isotropy, =5: |J(B)|.
+pure real*8 function AICD_evalscalar(t9,itype,Bv)
+real(real32),intent(in) :: t9(9)
+integer,intent(in) :: itype
+real*8,intent(in) :: Bv(3)
+real*8 :: txx,tyx,tzx,txy,tyy,tzy,txz,tyz,tzz,d0,d1,d2,s0,s1,s2,jx,jy,jz
+
+txx=dble(t9(1)); tyx=dble(t9(2)); tzx=dble(t9(3))
+txy=dble(t9(4)); tyy=dble(t9(5)); tzy=dble(t9(6))
+txz=dble(t9(7)); tyz=dble(t9(8)); tzz=dble(t9(9))
+
+if (itype==1) then !Standard ACID (symmetric anisotropy, matching AICD matrix.inl)
+    d0=txx-tyy; d1=tyy-tzz; d2=tzz-txx
+    s0=txy+tyx; s1=txz+tzx; s2=tyz+tzy
+    AICD_evalscalar=sqrt(0.5D0*(d0*d0+d1*d1+d2*d2) + 0.75D0*(s0*s0+s1*s1+s2*s2))
+else if (itype==2) then !Full anisotropy
+    d0=txx-tyy; d1=tyy-tzz; d2=tzz-txx
+    AICD_evalscalar=sqrt(abs(0.5D0*(d0*d0+d1*d1+d2*d2) + 3.0D0*(txy*tyx+tyz*tzy+txz*tzx)))
+else if (itype==3) then !Antisymmetric anisotropy
+    AICD_evalscalar=sqrt(0.75D0*((txy-tyx)**2 + (tyz-tzy)**2 + (txz-tzx)**2))
+else if (itype==4) then !Isotropy
+    AICD_evalscalar=abs((txx+tyy+tzz)/3.0D0)
+else !|J| for magnetic field vector B
+    jx=txx*Bv(1)+txy*Bv(2)+txz*Bv(3)
+    jy=tyx*Bv(1)+tyy*Bv(2)+tyz*Bv(3)
+    jz=tzx*Bv(1)+tzy*Bv(2)+tzz*Bv(3)
+    AICD_evalscalar=sqrt(jx*jx+jy*jy+jz*jz)
+end if
+end function
+
+!!------- Compute regular 3D Cartesian grid dimensions, origin, and spacings from bounding box
+! imode=1: fit to target total grid points ntgt; imode=2: use explicit uniform spacing gsp (Bohr).
+subroutine AICD_calcgrid(imode,ntgt,gsp,bmn,bmx,nxo,nyo,nzo,ogo,gdo)
+integer,intent(in) :: imode,ntgt
+real*8,intent(in) :: gsp,bmn(3),bmx(3)
+integer,intent(out) :: nxo,nyo,nzo
+real*8,intent(out) :: ogo(3),gdo(3)
+real*8 :: blen(3),ppu
+
+blen=max(0.5D0,bmx-bmn)
+if (imode==1) then
+    ppu=(dble(ntgt)/(blen(1)*blen(2)*blen(3)))**(1D0/3D0)
+    nxo=max(8,nint(blen(1)*ppu))
+    nyo=max(8,nint(blen(2)*ppu))
+    nzo=max(8,nint(blen(3)*ppu))
+else
+    nxo=max(8,ceiling(blen(1)/gsp)+1)
+    nyo=max(8,ceiling(blen(2)/gsp)+1)
+    nzo=max(8,ceiling(blen(3)/gsp)+1)
+end if
+ogo=bmn
+gdo(1)=blen(1)/dble(nxo-1)
+gdo(2)=blen(2)/dble(nyo-1)
+gdo(3)=blen(3)/dble(nzo-1)
+end subroutine
+
+!!------- Export binary .aicd (MWAICD01) file for interactive WebGL2 visualization (viewer/AICD_viewer.html)
+subroutine AICD_export_bin(ofname,jtitle,natm,aZ,axyz,nxo,nyo,nzo,ogo,gdo,Bv,diso,olimit,itype,Tout)
+character(len=*),intent(in) :: ofname,jtitle
+integer,intent(in) :: natm,aZ(natm),nxo,nyo,nzo,itype
+real*8,intent(in) :: axyz(3,natm),ogo(3),gdo(3),Bv(3),diso,olimit
+real(real32),intent(in) :: Tout(9,nxo,nyo,nzo)
+
+character(len=8),parameter :: magic="MWAICD01"
+character(len=80) :: title80
+integer(int32) :: hdr_i(4),scal_i,ia
+integer(int32),allocatable :: Z32(:)
+real(real32) :: hdr_g(6),hdr_p(5)
+real(real32),allocatable :: xyz32(:,:)
+
+title80=jtitle
+hdr_i=(/ int(natm,int32), int(nxo,int32), int(nyo,int32), int(nzo,int32) /)
+hdr_g=(/ real(ogo(1),real32), real(ogo(2),real32), real(ogo(3),real32), &
+         real(gdo(1),real32), real(gdo(2),real32), real(gdo(3),real32) /)
+hdr_p=(/ real(Bv(1),real32), real(Bv(2),real32), real(Bv(3),real32), &
+         real(diso,real32), real(olimit,real32) /)
+scal_i=int(itype,int32)
+allocate(Z32(natm),xyz32(3,natm))
+do ia=1,natm
+    Z32(ia)=int(aZ(ia),int32)
+    xyz32(:,ia)=real(axyz(:,ia),real32)
+end do
+
+open(10,file=ofname,access="stream",form="unformatted",status="replace")
+write(10) magic
+write(10) hdr_i
+write(10) hdr_g
+write(10) hdr_p
+write(10) scal_i
+write(10) title80
+write(10) Z32
+write(10) xyz32
+write(10) Tout
+close(10)
+
+deallocate(Z32,xyz32)
+end subroutine
 
 end subroutine
