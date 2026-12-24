@@ -19,7 +19,7 @@ implicit real*8 (a-h,o-z)
 character c2000tmp*2000,c80tmp*80
 character :: MPApath*200=" "
 
-write(*,*) "NOTE: There is a review comprehensively introducing various atomic charges:"
+write(*,*) "NOTE: Comprehensive review of various atomic charges:"
 write(*,*) "Tian Lu, Qinxue Chen, Partial Charges, In Exploring Chemical Concepts Through Theory and Computation. &
 &WILEY-VCH GmbH: Weinheim (2024); pp. 161-187. DOI: 10.1002/9783527843435.ch6"
 if (ifragcontri==1) then
@@ -36,36 +36,30 @@ else
 			write(*,"(a,i5)") " -1 Redefine fragment, current number of atoms:",size(frag1)
 		end if
 		write(*,*) "0 Return"
-		write(*,*) "1 Hirshfeld atomic charge"
-		write(*,*) "2 Voronoi deformation density (VDD) atom population"
+		write(*,*) "1 Hirshfeld atomic charge         2 VDD atomic charge"
 		!Not available because integration errors of below two methods by means of Becke integration are too large
 	! 		write(*,*) "3 Integrate electron density in voronoi cell"
 	! 		write(*,*) "4 Adjusted method 3 by Rousseau et al."
 		if (allocated(CObasa)) then
 			write(*,*) "5 Mulliken atom & basis function population analysis"
 			write(*,*) "6 Lowdin atom & basis function population analysis"
-			write(*,*) "7 Modified Mulliken atom population defined by Ros & Schuit (SCPA)"
-			write(*,*) "8 Modified Mulliken atom population defined by Stout & Politzer"
-			write(*,*) "9 Modified Mulliken atom population defined by Bickelhaupt"
+			write(*,*) "7/8/9 Modified Mulliken population analysis of Ros & Schuit (SCPA) / Stout & Politzer/ Bickelhaupt"
 		end if
 		write(*,*) "10 Becke atomic charge with atomic dipole moment correction"
 		write(*,*) "11 Atomic dipole corrected Hirshfeld atomic charge (ADCH) (recommended)"
-		write(*,*) "12 CHELPG ESP fitting atomic charge"
-		write(*,*) "13 Merz-Kollmann (MK) ESP fitting atomic charge"
-		write(*,*) "14 AIM atomic charge     15 Hirshfeld-I atomic charge"
-		write(*,*) "16 CM5 atomic charge    -16 Generate 1.2*CM5 atomic charge"
+		write(*,*) "12 CHELPG atomic charge          13 Merz-Kollmann (MK) atomic charge"
+		write(*,*) "14 AIM atomic charge             15 Hirshfeld-I atomic charge"
+		write(*,*) "16 CM5 atomic charge            -16 Generate 1.2*CM5 atomic charge"
 		write(*,*) "17 Electronegativity Equalization Method (EEM) atomic charge"
 		write(*,*) "18 Restrained ElectroStatic Potential (RESP) atomic charge"
         write(*,*) "19 Gasteiger (PEOE) charge"
         write(*,*) "20 Minimal Basis Iterative Stockholder (MBIS) charge"
-        write(*,*) "21 Constrained MBIS (cMBIS)     22 Elliptical MBIS (EMBIS)"
+        write(*,*) "21 Constrained MBIS (cMBIS)      22 Elliptical MBIS (EMBIS)"
         write(*,*) "23 Asymmetric elliptical EMBIS (AEMBIS)"
-        write(*,*) "24 Charge Equilibration (QEq) and EQEq atomic charges"
-        write(*,*) "25 Bond capacity electronegativity equilibration (EEQBC) atomic charge"
-        write(*,*) "26 Repeating Electrostatic Potential Extracted Atomic (REPEAT) charge"
-        write(*,*) "27 Hu-Lu-Yang (HLY) ESP fitting atomic charge"
-        write(*,*) "28 Merck Molecular Force Field 94 (MMFF94) atomic charge"
-        write(*,*) "29 AM1-BCC atomic charge        30 ABCG2 atomic charge"
+        write(*,*) "24 Charge Equilibration (QEq) and EQEq atomic charge"
+        write(*,*) "25 EEQBC atomic charge           26 REPEAT charge"
+        write(*,*) "27 HLY atomic charge             28 MMFF94 atomic charge"
+        write(*,*) "29 AM1-BCC atomic charge         30 ABCG2 atomic charge"
 		!write(*,*) "50 Generate input file of uESE code"
 		read(*,*) ipopsel
 		

@@ -1093,17 +1093,16 @@ subroutine genPGeqvcons
 use defvar
 use util
 implicit real*8 (a-h,o-z)
-character c2000tmp*2000,pglabel*3,c80tmp*80,selectyn
+character c2000tmp*2000,pglabel*5,c80tmp*80,selectyn
 real*8 coord(3,ncenter)
 integer atmlist(ncenter),atmindex(ncenter),classnatm(ncenter),classidx(ncenter,ncenter)
 toler=0.03D0 !loose
 open(10,file="eqvcons_PG.txt",status="replace")
-write(*,"(a)") " Note: You can change the tolerance for detecting point group to e.g. 0.02 by inputting ""t 0.02"". The default tolerance is 0.03. &
-&If Multiwfn shows ""ERROR: Too many symmetry operations"", you should set the tolerance to a smaller value and retry"
+write(*,"(a)") " Note: You can change the tolerance for detecting point group to e.g. 0.02 by inputting ""t 0.02"". The default tolerance is 0.03 Angstrom."
 do while(.true.)
     write(*,*)
     write(*,*) "Input indices of the atoms in the fragment, e.g. 3,6-10,12,14"
-    write(*,*) "To add all atoms in the system, input ""a"""
+    write(*,*) "To consider all atoms in the system, press ENTER button directly"
     write(*,*) "To exit, input ""q"""
     read(*,"(a)") c2000tmp
     if (index(c2000tmp,'q')/=0) then
@@ -1112,7 +1111,7 @@ do while(.true.)
         read(c2000tmp,*) c80tmp,toler
         write(*,"(' The tolerance has been set to',f8.4)") toler
     else
-        if (index(c2000tmp,'a')/=0) then
+        if (index(c2000tmp,'a')/=0.or.c2000tmp==" ") then
             nselatm=ncenter
             forall(iatm=1:ncenter) atmlist(iatm)=iatm
         else
@@ -1122,14 +1121,10 @@ do while(.true.)
         coord(1,1:nselatm)=a(atmlist(1:nselatm))%x*b2a
         coord(2,1:nselatm)=a(atmlist(1:nselatm))%y*b2a
         coord(3,1:nselatm)=a(atmlist(1:nselatm))%z*b2a
-        call PG_eqvatm(nselatm,atmindex(1:nselatm),coord(:,1:nselatm),toler,pglabel,nclass,classnatm(1:nselatm),classidx(1:nselatm,1:nselatm))
+        call sym_get_pg_and_eqvatm(nselatm,atmindex(1:nselatm),coord(:,1:nselatm),toler,pglabel,nclass,classnatm(1:nselatm),classidx(1:nselatm,1:nselatm))
         nwrite=count(classnatm(1:nclass)>1)
-        !Using loose tolerance, the equivalence atoms can also be detected, but sometimes point group is failed to recognized
         if (pglabel/=" ") then
-            write(*,"(' Detected point group: ',a)") pglabel
-        else
-            !Even in many cases point group cannot be recognized, the symmetry-equivalence atoms are still correctly recognized
-            !write(*,*) "Failed to detect point group"
+            write(*,"(' Detected point group: ',a)") trim(pglabel)
         end if
         if (nwrite==0) then
             write(*,*) "No symmetry-equivalence atoms were found"
@@ -1141,7 +1136,7 @@ do while(.true.)
             ntmp=classnatm(iclass)
             if (ntmp==1) cycle
             ic=ic+1
-            write(*,"(' Class',i5,a,':',i5,' atoms')") ic,' ('//a(classidx(1,iclass))%name//')',ntmp
+            write(*,"(' Class',i5,a,':',i5,' atoms')") ic,' ('//a(atmlist(classidx(1,iclass)))%name//')',ntmp
             do iatm=1,ntmp
                 write(*,"(i5)",advance="no") atmlist(classidx(iatm,iclass))
                 if (iatm/=ntmp) write(*,"(a)",advance="no") ','

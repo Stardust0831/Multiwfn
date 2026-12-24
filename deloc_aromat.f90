@@ -2379,7 +2379,7 @@ end subroutine
 
 !!------- Solve coupled CP-KS magnetic response directly from loaded AO wavefunction (.fch/.molden/.mwfn)
 ! Solves (A-B) U = b for the 6 purely imaginary CSGT perturbations (Lx,Ly,Lz,Dx,Dy,Dz) using batched
-! antisymmetric exchange contractions from 2eint.f90 (exact for pure GGA, global/range-separated hybrids, and HF).
+! antisymmetric exchange contractions from 1e2eint.f90 (exact for pure GGA, global/range-separated hybrids, and HF).
 subroutine AICD_solve_cpks(jtitle,natm,aZ,axyz,nmo_w,nprim_w,pcen,ptyp,pexp,occ0,occ,ene,mtyp,C7,ok)
 character(len=*),intent(out) :: jtitle
 integer,intent(out) :: natm,nmo_w,nprim_w
@@ -2756,7 +2756,7 @@ write(*,"(' CP-KS (',a,'): converged in ',i2,' PCG iterations (max residual: ',e
 deallocate(invgap,gap,rhs,res,zmat,pmat,qmat,D_arr,K_arr,K_lr,tmp)
 end subroutine
 
-!!------- Apply (A-B) magnetic response operator to a batch of nr MO-response matrices via 2eint.f90
+!!------- Apply (A-B) magnetic response operator to a batch of nr MO-response matrices via 1e2eint.f90
 subroutine AICD_cpks_apply_AB(env,c_hf,c_lr,omega_rs,nbas,nocc,nvirt,Cocc,Cvirt,gap,nr,ids,Xin,Yout,tmp,D_arr,K_arr,K_lr)
 type(eri_env_t),intent(in) :: env
 real*8,intent(in) :: c_hf,c_lr,omega_rs

@@ -251,7 +251,7 @@ else if ((isys==1.and.imodlayout==1).or.isys==2) then !Use different layout for 
 		call wgscl(idisright2,"Isovalue of orbital",0D0,0.1D0,sur_value_orb,3,idisisosurscl)
     end if
 end if
-call SWGCBK(idisgraph,mouse_rotate) !Make system rotatable by dragging mouse
+call bind_mouse_rotate(idisgraph) !Make system rotatable by dragging mouse
 call SWGCBK(idisorbinfo,showorbinfo1)
 if ((wfntype==0.or.wfntype==1.or.wfntype==2).and.allocated(CObasa)) then
 	call SWGCBK(idisorbinfo2,showorbinfo2)
@@ -403,7 +403,7 @@ else if (isavepic==0) then
 	write(tmpstring,"(f8.2)") YVU
 	call WGLAB(idisright,"Vertical angle:",idisYVU)
 	call WGTXT(idisright,tmpstring,idissetplaneYVU)
-	call SWGCBK(idisgraph,mouse_rotate) !Make system rotatable by dragging mouse
+	call bind_mouse_rotate(idisgraph) !Make system rotatable by dragging mouse
 	call SWGCBK(idisreturn,GUIreturn)
 	call SWGCBK(idisrotleft,rotleft)
 	call SWGCBK(idisrotright,rotright)
@@ -541,7 +541,7 @@ call wgscl(idisright,"Ratio of atomic size",0D0,5D0,1D0,2,idisatmsize)
 call SWGSTP(3D0)
 call wgscl(idisright,"Size of atomic labels",0D0,200D0,38D0,0,idislabelsize)
 CALL SWGSPC(4D0,0.5D0) !Reset the default widget spacing
-call SWGCBK(idisgraph,mouse_rotate) !Make system rotatable by dragging mouse
+call bind_mouse_rotate(idisgraph) !Make system rotatable by dragging mouse
 if (iallowsetstyle==1) then
 	call SWGCBK(idisisosur1solid,setisosur1solid)
 	call SWGCBK(idisisosur1mesh,setisosur1line)
@@ -696,7 +696,7 @@ call SWGSTP(2D0)
 call wgscl(idisright,"Size of labels",20D0,100D0,textheigh,0,idislabelsize)
 call SWGSTP(0.05D0)
 call wgscl(idisright,"Ratio of CP size",0D0,2.5D0,ratioCPsphere,2,idisCPsize)
-call SWGCBK(idisgraph,mouse_rotate) !Make system rotatable by dragging mouse
+call bind_mouse_rotate(idisgraph) !Make system rotatable by dragging mouse
 call SWGCBK(idissetangle,setviewangle)
 call SWGCBK(idissetcamrot,setcamrot)
 call SWGCBK(idissetzoom,setzoom)
@@ -797,7 +797,7 @@ call SWGSTP(0.02D0)
 call wgscl(idisright,"Radius of bonds",0D0,0.5D0,bondradius,2,idisbondradius)
 call SWGSTP(2D0)
 call wgscl(idisright,"Size of labels",0D0,80D0,textheigh,0,idislabelsize)
-call SWGCBK(idisgraph,mouse_rotate) !Make system rotatable by dragging mouse
+call bind_mouse_rotate(idisgraph) !Make system rotatable by dragging mouse
 call SWGCBK(idissetangle,setviewangle)
 call SWGCBK(idissetcamrot,setcamrot)
 call SWGCBK(idissetzoom,setzoom)
@@ -915,7 +915,7 @@ else if (isys==2) then
 end if
 
 !Widget response
-call SWGCBK(idisgraph,mouse_rotate) !Make system rotatable by dragging mouse
+call bind_mouse_rotate(idisgraph) !Make system rotatable by dragging mouse
 call SWGCBK(idissetangle,setviewangle)
 call SWGCBK(idissetcamrot,setcamrot)
 call SWGCBK(idissetzoom,setzoom)
@@ -1036,7 +1036,7 @@ else if (isys==2) then
 end if
 call SWGLIS(idisdomainplot,idrawdomainidx+1)
 !Widget response
-call SWGCBK(idisgraph,mouse_rotate) !Make system rotatable by dragging mouse
+call bind_mouse_rotate(idisgraph) !Make system rotatable by dragging mouse
 call SWGCBK(idissetangle,setviewangle)
 call SWGCBK(idissetcamrot,setcamrot)
 call SWGCBK(idissetzoom,setzoom)
@@ -1166,7 +1166,7 @@ write(ngridstr,"(i11)") ngrid
 call WGLAB(idisright,"Number of points:",idisnptlab)
 call WGLAB(idisright,ngridstr,idisnpt)
 
-call SWGCBK(idisgraph,mouse_rotate) !Make system rotatable by dragging mouse
+call bind_mouse_rotate(idisgraph) !Make system rotatable by dragging mouse
 call SWGCBK(idissetangle,setviewangle)
 call SWGCBK(idissetzoom,setzoom)
 call SWGCBK(idisortho,setorthoview)
@@ -1236,7 +1236,7 @@ call wgscl(idisright,"Ratio of atomic size",0D0,5D0,1D0,2,idisatmsize)
 call SWGSTP(2D0)
 call wgscl(idisright,"Size of labels",0D0,80D0,textheigh,0,idislabelsize)
 
-call SWGCBK(idisgraph,mouse_rotate) !Make system rotatable by dragging mouse
+call bind_mouse_rotate(idisgraph) !Make system rotatable by dragging mouse
 call SWGCBK(idissetangle,setviewangle)
 call SWGCBK(idissetzoom,setzoom)
 call SWGCBK(idisortho,setorthoview)

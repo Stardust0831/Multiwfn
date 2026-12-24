@@ -2683,6 +2683,293 @@ end function
 !close(10)
 !close(11)
 !close(12)
+
+
+
+!!--------- Lightweight evaluator for arithmetic expressions in variables x, y, z
+!Intended to replace the heavy fparser.f90 (used e.g. for CIF symmetry operations in readcif).
+!Supported: +, -, *, /, ^, **, unary +/-, parentheses (...), integer/real/scientific numbers,
+!           variables x/y/z (case-insensitive), and implicit multiplication (e.g. 1/2x, 2(x+y)).
+!expr: Expression string (e.g. "-x+1/2", "1/2*x+1/2*y+z", "(x-y)/2")
+!xyz(1:3): Values of (x, y, z)
+!res: Evaluated result (0D0 if ierr/=0)
+!ierr: 0 = success, 1 = syntax error, 2 = math error (division by zero or invalid power)
+subroutine eval_expr_xyz(expr,xyz,res,ierr)
+implicit none
+integer,parameter :: dp=kind(1.0d0),i8=selected_int_kind(18)
+character(len=*),intent(in) :: expr
+real(dp),intent(in) :: xyz(3)
+real(dp),intent(out) :: res
+integer,intent(out) :: ierr
+character(len=max(1,len_trim(expr))) :: s
+integer :: i,nlen,pos
+character(len=1) :: ch
+
+res=0.0_dp
+ierr=0
+
+!Strip whitespace (space, tab, CR, LF) into compact buffer s(1:nlen)
+nlen=0
+do i=1,len_trim(expr)
+    ch=expr(i:i)
+    if (ch==' '.or.ch==achar(9).or.ch==achar(13).or.ch==achar(10)) cycle
+    nlen=nlen+1
+    s(nlen:nlen)=ch
+end do
+if (nlen==0) then
+    ierr=1
+    return
+end if
+
+pos=1
+res=parse_expr()
+if (ierr==0.and.pos<=nlen) ierr=1
+if (ierr/=0) res=0.0_dp
+
+contains
+
+recursive function parse_expr() result(val)
+    real(dp) :: val,rhs
+    character(len=1) :: op
+    val=parse_term()
+    do while (ierr==0.and.pos<=nlen)
+        op=s(pos:pos)
+        if (op=='+'.or.op=='-') then
+            pos=pos+1
+            rhs=parse_term()
+            if (ierr/=0) return
+            if (op=='+') then
+                val=val+rhs
+            else
+                val=val-rhs
+            end if
+        else
+            exit
+        end if
+    end do
+end function parse_expr
+
+recursive function parse_term() result(val)
+    real(dp) :: val,rhs
+    character(len=1) :: op,prev
+    val=parse_unary()
+    do while (ierr==0.and.pos<=nlen)
+        op=s(pos:pos)
+        if (op=='*'.or.op=='/') then
+            if (op=='*'.and.pos<nlen) then
+                if (s(pos+1:pos+1)=='*') exit !Leave '**' to parse_power
+            end if
+            pos=pos+1
+            rhs=parse_unary()
+            if (ierr/=0) return
+            if (op=='*') then
+                val=val*rhs
+            else
+                if (rhs==0.0_dp) then
+                    ierr=2
+                    return
+                end if
+                val=val/rhs
+            end if
+        else if (op=='x'.or.op=='y'.or.op=='z'.or.op=='X'.or.op=='Y'.or.op=='Z'.or.op=='(') then
+            !Allow implicit multiplication after a number or ')', e.g. 1/2x, 2x, 2(x+y), (1/2)x
+            if (pos>1) then
+                prev=s(pos-1:pos-1)
+                if ((prev>='0'.and.prev<='9').or.prev=='.'.or.prev==')') then
+                    rhs=parse_power()
+                    if (ierr/=0) return
+                    val=val*rhs
+                    cycle
+                end if
+            end if
+            exit
+        else
+            exit
+        end if
+    end do
+end function parse_term
+
+recursive function parse_unary() result(val)
+    real(dp) :: val
+    character(len=1) :: op
+    if (pos>nlen) then
+        ierr=1
+        val=0.0_dp
+        return
+    end if
+    op=s(pos:pos)
+    if (op=='+'.or.op=='-') then
+        pos=pos+1
+        val=parse_unary()
+        if (op=='-') val=-val
+    else
+        val=parse_power()
+    end if
+end function parse_unary
+
+recursive function parse_power() result(val)
+    real(dp) :: val,expon
+    val=parse_primary()
+    if (ierr/=0.or.pos>nlen) return
+    if (s(pos:pos)=='^') then
+        pos=pos+1
+    else if (pos<nlen) then
+        if (s(pos:pos+1)=='**') then
+            pos=pos+2
+        else
+            return
+        end if
+    else
+        return
+    end if
+    expon=parse_unary()
+    if (ierr/=0) return
+    if (val==0.0_dp.and.expon<0.0_dp) then
+        ierr=2
+        val=0.0_dp
+    else if (val<0.0_dp) then
+        if (expon==anint(expon).and.abs(expon)<=2.0e9_dp) then
+            val=val**nint(expon)
+        else
+            ierr=2
+            val=0.0_dp
+        end if
+    else
+        val=val**expon
+    end if
+end function parse_power
+
+recursive function parse_primary() result(val)
+    real(dp) :: val
+    character(len=1) :: c
+    val=0.0_dp
+    if (pos>nlen) then
+        ierr=1
+        return
+    end if
+    c=s(pos:pos)
+    if (c=='(') then
+        pos=pos+1
+        val=parse_expr()
+        if (ierr/=0) return
+        if (pos>nlen) then
+            ierr=1
+            return
+        end if
+        if (s(pos:pos)/=')') then
+            ierr=1
+            return
+        end if
+        pos=pos+1
+    else if (c=='x'.or.c=='X') then
+        val=xyz(1)
+        pos=pos+1
+    else if (c=='y'.or.c=='Y') then
+        val=xyz(2)
+        pos=pos+1
+    else if (c=='z'.or.c=='Z') then
+        val=xyz(3)
+        pos=pos+1
+    else if ((c>='0'.and.c<='9').or.c=='.') then
+        val=parse_number()
+    else
+        ierr=1
+    end if
+end function parse_primary
+
+function parse_number() result(val)
+    real(dp) :: val
+    character(len=1) :: c
+    integer(i8) :: mant
+    integer :: ndig,nexp,expsign,expval
+    logical :: has_dot,has_dig,has_expdig
+
+    mant=0_i8
+    ndig=0
+    nexp=0
+    has_dot=.false.
+    has_dig=.false.
+    do while (pos<=nlen)
+        c=s(pos:pos)
+        if (c>='0'.and.c<='9') then
+            has_dig=.true.
+            if (ndig<18) then
+                if (ndig>0.or.c/='0') then
+                    mant=mant*10_i8+int(iachar(c)-48,i8)
+                    ndig=ndig+1
+                end if
+                if (has_dot) nexp=nexp-1
+            else
+                if (.not.has_dot) nexp=nexp+1
+            end if
+            pos=pos+1
+        else if (c=='.'.and..not.has_dot) then
+            has_dot=.true.
+            pos=pos+1
+        else
+            exit
+        end if
+    end do
+
+    if (.not.has_dig) then
+        ierr=1
+        val=0.0_dp
+        return
+    end if
+
+    if (pos<=nlen) then
+        c=s(pos:pos)
+        if (c=='e'.or.c=='E'.or.c=='d'.or.c=='D') then
+            pos=pos+1
+            expsign=1
+            if (pos<=nlen) then
+                if (s(pos:pos)=='+') then
+                    pos=pos+1
+                else if (s(pos:pos)=='-') then
+                    expsign=-1
+                    pos=pos+1
+                end if
+            end if
+            expval=0
+            has_expdig=.false.
+            do while (pos<=nlen)
+                c=s(pos:pos)
+                if (c>='0'.and.c<='9') then
+                    has_expdig=.true.
+                    if (expval<10000) expval=expval*10+(iachar(c)-48)
+                    pos=pos+1
+                else
+                    exit
+                end if
+            end do
+            if (.not.has_expdig) then
+                ierr=1
+                val=0.0_dp
+                return
+            end if
+            nexp=nexp+expsign*expval
+        end if
+    end if
+
+    if (mant==0_i8) then
+        val=0.0_dp
+    else if (nexp==0) then
+        val=real(mant,dp)
+    else if (nexp>0.and.nexp<=22) then
+        val=real(mant,dp)*(10.0_dp**nexp)
+    else if (nexp<0.and.nexp>=-22) then
+        val=real(mant,dp)/(10.0_dp**(-nexp))
+    else if (nexp<-350) then
+        val=0.0_dp
+    else if (nexp<-300) then
+        val=(real(mant,dp)*1.0e-300_dp)*(10.0_dp**(nexp+300))
+    else
+        val=real(mant,dp)*(10.0_dp**nexp)
+    end if
+end function parse_number
+
+end subroutine eval_expr_xyz
+
 end module
 
 
@@ -3010,4 +3297,53 @@ else
 		diralive=.false.
     end if
 end if
+end subroutine
+
+
+
+!!------- Delete files, cannot delete folder
+subroutine delfile(delname)
+use defvar
+character(len=*) delname
+character command*200
+if (isys==1) then
+    command="del /Q "//trim(delname)//" 2> NUL" !/Q means do not need to confirm when there is *. "2> NUL" redirects error (e.g. unable to find file) to black hole
+else if (isys==2) then
+    command="rm -f "//trim(delname)
+end if
+write(*,*) "Deleting "//trim(delname)
+call system(trim(command))
+end subroutine
+
+
+
+!!------- Delete directory
+subroutine deldir(delname)
+use defvar
+character(len=*) delname
+character command*200
+if (isys==1) then
+    command="rmdir /Q /S "//trim(delname)//" 2> NUL"
+else if (isys==2) then
+    command="rm -rf "//trim(delname)
+end if
+write(*,*) "Deleting "//trim(delname)
+call system(trim(command))
+end subroutine
+
+
+
+!!------- Copy a given file to another one
+subroutine copyfile(file1,file2)
+use defvar
+character(len=*) file1,file2
+character command*300
+
+if (isys==1) then
+	command="copy "//trim(file1)//' '//trim(file2)//" /Y > NUL"
+else if (isys==2) then
+	command="cp -f "//trim(file1)//' '//trim(file2)
+end if
+write(*,*) "Running: "//trim(command)
+call system(trim(command))
 end subroutine

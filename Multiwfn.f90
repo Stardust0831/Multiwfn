@@ -8,7 +8,7 @@ use eri_mod
 !use libreta
 !use function
 implicit real*8 (a-h,o-z)
-character nowdate*20,nowtime*20,c200tmp*200,c2000tmp*2000,lovername*80,settingpath*200,strtmp*3,selectyn
+character nowdate*20,nowtime*20,c200tmp*200,c2000tmp*2000,lovername*80,settingpath*200,pglabel*5,selectyn
 real*8,allocatable :: tmparr(:),tmparr2(:),tmpmat(:,:),tmpmat2(:,:),tmpmat3D(:,:,:) !For debug purpose
 integer,allocatable :: tmparri(:),tmparr2i(:),tmpmati(:,:),tmpmat2i(:,:)
 real*8 tmpv1(3),tmpv2(3)
@@ -36,7 +36,7 @@ call set_color(C_BRIGHT_MAGENTA)
 write(*,*) "Multiwfn -- A Multifunctional Wavefunction Analyzer"
 call reset_color()
 call set_color(C_GREEN)
-write(*,*) "Version 2026.12.11 (release date is the same as version name)"
+write(*,*) "Version 2026.12.24 (release date is the same as version name)"
 call reset_color()
 write(*,*) "Developer: Tian Lu (Beijing Kein Research Center for Natural Sciences)"
 write(*,*) "Multiwfn official website: http://sobereva.com/multiwfn"
@@ -232,31 +232,16 @@ if (allocated(a)) then
 	write(*,"(' Molecule weight:',f16.5,' Da')") totmass
     !-- Show point group
     if (ifPBC==0.and.ncenter<nPGmaxatm.and.all(a%index>0)) then !Too large system will take evidently cost
-        allocate(tmpmat(3,ncenter),tmpmat2i(ncenter,ncenter),tmparri(ncenter))
+        allocate(tmpmat(3,ncenter))
         tmpmat(1,:)=a%x*b2a;tmpmat(2,:)=a%y*b2a;tmpmat(3,:)=a%z*b2a
-        !Tolerance of 0.0025 is suitable for most systems. Though it may be too tight to detect point group for difficult case, &
-        !if the criterion is loosen, in rare case (e.g. C32) the SYVA routine will ceaselessly show &
-        !"ERROR: Too many symmetry operations. Try a lower tolerance" and doesn't work or even make Multiwfn crash
-        call PG_eqvatm(ncenter,a%index,tmpmat,0.0025D0,strtmp,ncls,tmparri,tmpmat2i)
-        if (strtmp==" ".and.ncenter<50) then
-            do i=1,20
-                !write(*,"(' Loosen the tolerance of determining point group to',f12.6)") i*0.003D0
-                call PG_eqvatm(ncenter,a%index,tmpmat,i*0.003D0,strtmp,ncls,tmparri,tmpmat2i)
-                if (strtmp/=" ") exit
-            end do
-        end if
-        if (strtmp==" ") then
+        !Tolerance of 0.01 Angstrom matches GaussView default; sym_get_pg always returns a verified closed point group
+        call sym_get_pg(ncenter,a%index,tmpmat,0.01D0,pglabel)
+        if (pglabel==" ") then
             write(*,*) "Failed to detect point group"
         else
-            write(*,"(' Point group: ',a)") strtmp
+            write(*,"(' Point group: ',a)") trim(pglabel)
         end if
-        !Test ability of detecting point group
-        !do i=1,500
-        !    val=i*0.00002D0
-        !    call PG_eqvatm(ncenter,a%index,tmpmat,val,strtmp,ncls,tmparri,tmpmat2i)
-        !    write(*,"(i6,f12.6,2x,a)") i,val,trim(strtmp)
-        !end do
-        deallocate(tmpmat,tmpmat2i,tmparri)
+        deallocate(tmpmat)
     end if
 end if
 
@@ -351,8 +336,16 @@ do while(.true.) !Main loop
 	    call outpdb_wrapper
     else if (c200tmp=="xyz") then
 	    call outxyz_wrapper
+    else if (c200tmp=="mol2") then
+	    call outmol2_wrapper
+    else if (c200tmp=="mwfn") then
+	    call outmwfn_wrapper
+    else if (c200tmp=="bmwfn") then
+	    call outbmwfn_wrapper
     else if (c200tmp=="cif") then
 	    call outcif_wrapper
+    else if (c200tmp=="opt".or.c200tmp=="OPT") then
+        call geomopt_main
     else
         read(c200tmp,*,iostat=ierror) isel
         if (ierror/=0) then
@@ -687,8 +680,8 @@ do while(.true.) !Main loop
             write(*,*) "17 Generate promolecular wavefunction by calculating and combining atomic ones"
             if (allocated(cubmat)) write(*,*) "18 Set box information of grid data as cell information"
             write(*,*) "19 Load grid data from a cube file (current system is not affected)"
+            write(*,*) "86 Generate initial guess orbitals via analytical SAP (sap_grasp_large)"
             write(*,*) "87 Calculate Hartree-Fock energy based on native two-electron integral code"
-            write(*,*) "88/89 Calculate two-electron integral between for four PGTFs/orbitals"
 		    write(*,*) "90 Calculate nuclear attractive energy between a fragment and an orbital"
 		    write(*,*) "91 Exchange orbital energies and occupations"
 		    write(*,*) "92 Calculate result of various kinetic energy functionals"
@@ -867,12 +860,10 @@ do while(.true.) !Main loop
 				call readcube(c200tmp,0,1)
                 write(*,*)
                 write(*,*) "Grid date has been successfully loaded!"
+            else if (i==86) then
+                call initguess_SAP_wrapper
             else if (i==87) then
 				call calc_HF_energy
-            else if (i==88) then
-				call showGTF_ERI
-            else if (i==89) then
-				call showorb_ERI
 		    else if (i==90) then
 			    call attene_orb_fragnuc
 		    else if (i==91) then

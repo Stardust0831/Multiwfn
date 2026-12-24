@@ -1,12 +1,11 @@
 SIMD = -msse3
 DISDIAG = -diag-disable 8290,8291,6371,10316,6178,6916,7416,5268,7342,7373,5120,5144,5082,5112,2554,5183,6182,7352
 OPT = -O2 -qopenmp -qopenmp-link=static -threads -qopt-matmul $(SIMD) $(DISDIAG) -fpscomp logicals -fpp -mkl -static-intel -DINTEL_MKL -stand f08
-OPT1 = -O1 -qopenmp -qopenmp-link=static -threads $(SIMD) $(DISDIAG) -fpscomp logicals -fpp -mkl -static-intel -DINTEL_MKL -stand f08
 #Options in the next line is for debugging purpose
 #OPT = -O0 -qopenmp -qopenmp-link=static -threads $(DISDIAG) -fpscomp logicals -fpp -mkl -static-intel -DINTEL_MKL -stand f08 -debug all -g -traceback -check all -fstack-protector
 
 LIB_base = 
-LIB_GUI = $(LIB_base) ./dislin_d-11.0.a -lXm -lXt -lX11 -lGL
+LIB_GUI = $(LIB_base) ./dislin_d-11.0.a -Wl,--wrap=XtCreateManagedWidget -Wl,--wrap=qqwini -lXm -lXt -lX11 -lGL
 LIB_noGUI = $(LIB_base)
 INCLUDE = -I./ -I./ext
 FC = ifort
@@ -15,12 +14,12 @@ EXE = Multiwfn
 EXE_noGUI = Multiwfn_noGUI
 LIBRETAPATH = ./libreta_hybrid
 
-objects = define.o util.o plot.o Bspline.o sym.o libreta.o function.o GUI.o sub.o integral.o Lebedev-Laikov.o \
-DFTxclib.o edflib.o fparser.o fileIO.o spectrum.o DOS.o Multiwfn.o 0123dim.o LSB.o \
-population.o population_ESP.o population_geom.o SCF.o frj.o orbcomp.o bondorder.o topology.o excittrans.o otherfunc.o \
-otherfunc2.o otherfunc3.o O1.o surfana.o procgriddata.o AdNDP.o fuzzy.o CDA.o basin.o \
+objects = define.o util.o plot.o Bspline.o symmetry.o libreta.o DFTxc.o function.o GUI.o sub.o integral.o Lebedev-Laikov.o \
+edflib.o fileI.o fileO.o spectrum.o DOS.o Multiwfn.o 0123dim.o LSB.o \
+population.o population_ESP.o population_geom.o semiempirical.o SCF.o frj.o orbcomp.o bondorder.o topology.o excittrans.o otherfunc.o \
+otherfunc2.o otherfunc3.o forcefield.o geomvar.o MD.o surfana.o procgriddata.o AdNDP.o fuzzy.o CDA.o basin.o \
 orbloc.o visweak.o EDA.o CDFT.o ETS_NOCV.o atmraddens.o NAONBO.o grid.o PBC.o hyper_polar.o deloc_aromat.o cp2kmate.o \
-minpack.o ean.o hrr_012345.o eanvrr_012345.o boysfunc.o naiveeri.o ryspoly.o 2eint.o 2F2.f90.o
+minpack.o ean.o hrr_012345.o eanvrr_012345.o boysfunc.o 1e2eint.o 2F2.f90.o
 
 objects_noGUI = noGUI/dislin_d_empty.o noGUI/mouse_rotate_empty.o #Dummy subroutines for noGUI version
 
@@ -78,10 +77,16 @@ define.o : define.f90 dislin.mod
 Bspline.o : Bspline.f90
 	$(FC) $(OPT) -c Bspline.f90
 
+symmetry.o : symmetry.f90 define.o util.o
+	$(FC) $(OPT) -c symmetry.f90
+
 util.o : util.f90 define.o
 	$(FC) $(OPT) -c util.f90
 
-function.o : function.f90 define.o util.o Bspline.o libreta.o 2F2.f90.o
+DFTxc.o : DFTxc.f90
+	$(FC) $(OPT) -c DFTxc.f90
+
+function.o : function.f90 define.o util.o Bspline.o libreta.o 2F2.f90.o DFTxc.o
 	$(FC) $(OPT) -c function.f90
 
 plot.o : plot.f90 function.o define.o util.o
@@ -99,19 +104,13 @@ noGUI/mouse_rotate_empty.o : noGUI/mouse_rotate_empty.f90
 2F2.f90.o : ext/2F2.f90 util.o Bspline.o
 	$(FC) $(OPT) -c ext/2F2.f90 -o 2F2.f90.o
 
-modules = define.o util.o function.o plot.o GUI.o libreta.o 2F2.f90.o
+modules = define.o util.o DFTxc.o function.o plot.o GUI.o libreta.o 2F2.f90.o
 
 
 #Library or adpated third-part codes
 
-DFTxclib.o : DFTxclib.F
-	$(FC) $(OPT) -c DFTxclib.F
-
 Lebedev-Laikov.o : Lebedev-Laikov.F
 	$(FC) $(OPT) -c Lebedev-Laikov.F
-
-sym.o : sym.F
-	$(FC) $(OPT) -c sym.F
 
 edflib.o : edflib.f90
 	$(FC) $(OPT) -c edflib.f90
@@ -121,9 +120,6 @@ atmraddens.o : atmraddens.f90
 
 minpack.o : minpack.f90
 	$(FC) $(OPT) -c minpack.f90
-	
-fparser.o : fparser.f90
-	$(FC) $(OPT) -c fparser.f90
 	
 2F2.c.o : ext/2F2.c
 	$(CC) $(INCLUDE) -c ext/2F2.c -o 2F2.c.o
@@ -142,8 +138,11 @@ sub.o : sub.f90 $(modules)
 integral.o : integral.f90 $(modules)
 	$(FC) $(OPT) -c integral.f90
 
-fileIO.o : fileIO.f90 $(modules)
-	$(FC) $(OPT) -c fileIO.f90
+fileI.o : fileI.f90 $(modules)
+	$(FC) $(OPT) -c fileI.f90
+
+fileO.o : fileO.f90 $(modules)
+	$(FC) $(OPT) -c fileO.f90
 
 spectrum.o : spectrum.f90 $(modules)
 	$(FC) $(OPT) -c spectrum.f90
@@ -151,11 +150,11 @@ spectrum.o : spectrum.f90 $(modules)
 DOS.o : DOS.f90 $(modules)
 	$(FC) $(OPT) -c DOS.f90
 
-Multiwfn.o : Multiwfn.f90 $(modules) 2eint.o
+Multiwfn.o : Multiwfn.f90 $(modules) 1e2eint.o
 	$(FC) $(OPT) -c Multiwfn.f90
 
-2eint.o : 2eint.f90 define.o util.o
-	$(FC) $(OPT) -c 2eint.f90
+1e2eint.o : 1e2eint.f90 define.o util.o
+	$(FC) $(OPT) -c 1e2eint.f90
 
 0123dim.o : 0123dim.f90 $(modules)
 	$(FC) $(OPT) -c 0123dim.f90
@@ -172,7 +171,10 @@ population_ESP.o : population_ESP.f90 $(modules)
 population_geom.o : population_geom.f90 $(modules)
 	$(FC) $(OPT) -c population_geom.f90
 
-SCF.o : SCF.f90
+semiempirical.o : semiempirical.f90
+	$(FC) $(OPT) -c semiempirical.f90
+
+SCF.o : SCF.f90 $(modules) 1e2eint.o
 	$(FC) $(OPT) -c SCF.f90
 
 frj.o : ext/frj.f90 $(modules)
@@ -196,11 +198,17 @@ otherfunc.o : otherfunc.f90 $(modules)
 otherfunc2.o : otherfunc2.f90 $(modules)
 	$(FC) $(OPT) -c otherfunc2.f90
 
-otherfunc3.o : otherfunc3.f90 $(modules)
+otherfunc3.o : otherfunc3.f90 $(modules) symmetry.o
 	$(FC) $(OPT) -c otherfunc3.f90
-	
-O1.o : O1.f90 $(modules)
-	$(FC) $(OPT1) -c O1.f90
+
+forcefield.o : forcefield.f90 define.o
+	$(FC) $(OPT) -c forcefield.f90
+
+geomvar.o : geomvar.f90 $(modules) forcefield.o
+	$(FC) $(OPT) -c geomvar.f90
+
+MD.o : MD.f90 $(modules) forcefield.o
+	$(FC) $(OPT) -c MD.f90
 
 surfana.o : surfana.f90 $(modules)
 	$(FC) $(OPT) -c surfana.f90
@@ -226,7 +234,7 @@ orbloc.o : orbloc.f90 $(modules)
 visweak.o : visweak.f90 $(modules)
 	$(FC) $(OPT) -c visweak.f90
 
-EDA.o : EDA.f90 $(modules)
+EDA.o : EDA.f90 $(modules) 1e2eint.o
 	$(FC) $(OPT) -c EDA.f90
 
 CDFT.o : CDFT.f90 $(modules)
@@ -247,7 +255,7 @@ PBC.o : PBC.f90 $(modules)
 hyper_polar.o : hyper_polar.f90 $(modules)
 	$(FC) $(OPT) -c hyper_polar.f90
 	
-deloc_aromat.o : deloc_aromat.f90 $(modules) 2eint.o
+deloc_aromat.o : deloc_aromat.f90 $(modules) 1e2eint.o
 	$(FC) $(OPT) -c deloc_aromat.f90
 	
 cp2kmate.o : cp2kmate.f90 $(modules)
@@ -273,15 +281,6 @@ eanvrr_012345.o: ${LIBRETAPATH}/eanvrr_012345.f90 boysfunc.o
 
 boysfunc.o: ${LIBRETAPATH}/boysfunc.f90 ${LIBRETAPATH}/boysfunc_data1.h
 	$(FC) $(OPT) -c ${LIBRETAPATH}/boysfunc.f90
-
-
-# libreta-ERI
-
-naiveeri.o: ${LIBRETAPATH}/naiveeri.f90 ryspoly.o
-	$(FC) $(OPT) -c ${LIBRETAPATH}/naiveeri.f90
-	
-ryspoly.o: ${LIBRETAPATH}/ryspoly.f90
-	$(FC) $(OPT) -c ${LIBRETAPATH}/ryspoly.f90
 
 
 # Fortran-xlib interface

@@ -21,7 +21,7 @@ do while(.true.)
 	write(*,*) "14 Domain analysis (Obtaining properties within isosurfaces of a function)"
 	write(*,*) "15 Calculate electron correlation index (PCCP, 18, 24015)"
 	write(*,*) "16 Generate natural orbitals based on the density matrix in .fch/.fchk file"
-    write(*,*) "17 Calculate Coulomb and exchange integrals between two orbitals"
+    write(*,*) "17 Output two-electron integrals between orbitals or basis functions"
     write(*,*) "18 Calculate bond length/order alternation (BLA/BOA)"
     write(*,*) "19 Calculate spatial delocalization index (SDI) for orbitals or a function"
     write(*,*) "20 Bond order density (BOD) and natural adaptive orbital (NAdO) analyses"
@@ -62,7 +62,7 @@ do while(.true.)
 	else if (isel==16) then
 		call fch_gennatorb
     else if (isel==17) then
-        call orb_coulexcint
+        call show_orb2eint
     else if (isel==18) then
         call BLABOA
     else if (isel==19) then
@@ -2488,156 +2488,6 @@ do while(.true.)
 end do
 
 end subroutine
-
-
-
-
-!!--------------------------------------------------------------------------------
-!!--------- Calculate Coulomb and exchange integral between two orbitals ---------
-!!--------------------------------------------------------------------------------
-subroutine orb_coulexcint
-use defvar
-use util
-implicit real*8 (a-h,o-z)
-character c200tmp*200
-real*8,allocatable :: cubx(:),cuby(:),cubz(:),rhoii(:,:,:),rhojj(:,:,:),rhoij(:,:,:)
-real*8 :: Coulcrit=1D-6,exccrit=1D-5 !Only leads to marginal error, speed may increase several times
-
-if (allocated(b)) then !cubmat and cubmattmp will record orbital wavefunction grid data of j and i orbitals
-    write(*,*) "Input index of two orbitals, e.g. 4,10"
-    read(*,*) iorb,jorb
-    call setgridfixspc
-    write(*,*) "Calculating grid data of orbital wavefunction..."
-	if (allocated(cubmat)) deallocate(cubmat)
-	if (allocated(cubmattmp)) deallocate(cubmattmp)
-	allocate(cubmat(nx,ny,nz),cubmattmp(nx,ny,nz))
-	call savecubmat(4,1,iorb)
-    cubmattmp=cubmat
-	call savecubmat(4,1,jorb)
-else
-    write(*,*) "Input path of another cube file recording wavefunction of an orbital"
-    write(*,*) "e.g. C:\otoboku\MO10.cub"
-    do while(.true.)
-	    read(*,"(a)") c200tmp
-	    inquire(file=c200tmp,exist=alive)
-	    if (alive) exit
-	    write(*,*) "Cannot find the file, input again!"
-    end do
-    call readcubetmp(c200tmp,1,itmp)
-end if
-call calc_dvol(dvol)
-
-allocate(rhoii(nx,ny,nz),rhojj(nx,ny,nz),rhoij(nx,ny,nz))
-rhoii=cubmattmp**2
-rhojj=cubmat**2
-rhoij=cubmattmp*cubmat
-
-allocate(cubx(nx),cuby(ny),cubz(nz))
-do i=1,nx
-	cubx(i)=orgx+(i-1)*dx
-end do
-do i=1,ny
-	cuby(i)=orgy+(i-1)*dy
-end do
-do i=1,nz
-	cubz(i)=orgz+(i-1)*dz
-end do
-
-do while(.true.)
-    write(*,*)
-    write(*,*) "------- Calculate Coulomb and exchange integrals based on uniform grid -------"
-    write(*,*) "0 Return"
-    write(*,*) "1 Calculate Coulomb integral"
-    write(*,"(a,f12.8)") " 2 Set truncation value of Coulomb integral, current:",Coulcrit
-    write(*,*) "3 Calculate exchange integral"
-    write(*,"(a,f12.8)") " 4 Set truncation value of exchange integral, current:",exccrit
-    read(*,*) isel
-    if (isel==0) then
-        exit
-    else if (isel==2) then
-        write(*,*) "Input a value, e.g. 1E-6"
-        read(*,*) Coulcrit
-    else if (isel==4) then
-        write(*,*) "Input a value, e.g. 1E-5"
-        read(*,*) exccrit
-    end if
-
-    if (isel==1.or.isel==3) then
-        write(*,*) "Calculating integrals, please wait..."
-        call walltime(iwalltime1)
-        coulene=0
-        excene=0
-        do k=1,nz
-			cubzk=cubz(k)
-	        do j=1,ny
-				cubyj=cuby(j)
-		        do i=1,nx
-					cubxi=cubx(i)
-                    if (isel==1) then !Coulomb integral
-			            if (rhoii(i,j,k)>Coulcrit) then
-			                !$OMP parallel shared(coulene) private(ii,jj,kk,distx2,disty2,distz2,dist,coulenetmp) num_threads(nthreads)
-			                coulenetmp=0
-			                !$OMP do schedule(DYNAMIC)
-					        do kk=1,nz
-						        distz2=(cubzk-cubz(kk))**2
-				                do jj=1,ny
-					                disty2=(cubyj-cuby(jj))**2
-			                        do ii=1,nx
-				                        distx2=(cubxi-cubx(ii))**2
-                                        dist=dsqrt(distx2+disty2+distz2)
-                                        if (dist==0) cycle
-						                coulenetmp=coulenetmp + rhojj(ii,jj,kk) /dist
-					                end do
-				                end do
-			                end do
-			                !$OMP END DO
-			                !$OMP CRITICAL
-			                coulene=coulene+rhoii(i,j,k)*coulenetmp
-			                !$OMP END CRITICAL
-			                !$OMP END PARALLEL
-                        end if
-                    else if (isel==3) then !Exchange integral
-			            if (abs(rhoij(i,j,k))>exccrit) then
-			                !$OMP parallel shared(excene) private(ii,jj,kk,distx2,disty2,distz2,dist,excenetmp) num_threads(nthreads)
-                            excenetmp=0
-			                !$OMP do schedule(DYNAMIC)
-					        do kk=1,nz
-						        distz2=(cubz(k)-cubz(kk))**2
-				                do jj=1,ny
-					                disty2=(cuby(j)-cuby(jj))**2
-			                        do ii=1,nx
-				                        distx2=(cubx(i)-cubx(ii))**2
-						                dist=dsqrt(distx2+disty2+distz2)
-                                        if (dist==0) cycle
-						                excenetmp=excenetmp + rhoij(ii,jj,kk) /dist
-					                end do
-				                end do
-			                end do
-			                !$OMP END DO
-			                !$OMP CRITICAL
-                            excene=excene+rhoij(i,j,k)*excenetmp
-			                !$OMP END CRITICAL
-			                !$OMP END PARALLEL
-                        end if
-                    end if
-                    
-		        end do
-	        end do
-	        call showprog(k,nz)
-        end do
-        
-        coulene=coulene*dvol*dvol
-        excene=excene*dvol*dvol
-        call walltime(iwalltime2)
-        write(*,"(' Calculation took up wall clock time',i10,' s')") iwalltime2-iwalltime1
-        write(*,*)
-        if (isel==1) write(*,"(' Coulomb integral (ii|jj): ',f12.6,' a.u.')") coulene
-        if (isel==3) write(*,"(' Exchange integral (ij|ji):',f12.6,' a.u.')") excene
-    end if
-    
-end do
-end subroutine
-
 
 
 

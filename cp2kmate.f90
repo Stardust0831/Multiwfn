@@ -834,13 +834,13 @@ do while(.true.)
         write(*,*) "1 Mulliken"
         write(*,*) "2 Lowdin"
         write(*,*) "3 Hirshfeld"
-        write(*,*) "4 Hirshfeld-I (its implementation in CP2K is not rigorous)"
+        write(*,*) "4 Hirshfeld-I (Its implementation in CP2K is not rigorous)"
         write(*,*) "5 Voronoi"
-        write(*,*) "6 RESP"
+        write(*,*) "6 RESP (This is not RESP for molecule systems in common sense)"
         write(*,*) "7 REPEAT"
         read(*,*) iatomcharge
         if ((ifPBC==0.or.PBCdir=="NONE").and.iatomcharge==7) then
-            write(*,*) "Error: REPEAT can only be used for periodic system"
+            write(*,*) "Error: REPEAT can only be used for periodic systems"
             write(*,*) "Press ENTER button to continue"
             read(*,*)
             iatomcharge=0
@@ -849,15 +849,18 @@ do while(.true.)
             write(*,"(a)") " Warning: The Hirshfeld-I charge calculated by CP2K is not in line with its standard definition. Rigorous Hirshfeld-I charges can be calculated by main function 7 of Multiwfn"
             write(*,*) "Press ENTER button to continue"
             read(*,*)
-        end if
-        if (iatomcharge==6) then
+        else if (iatomcharge==6) then
             if (ifPBC/=0) then
                 write(*,*) "Warning: REPEAT charge is a much better choice than RESP for periodic systems!"
             else
-                write(*,*) "Warning: The RESP charge calculated by CP2K is not in line with its standard definition in J. Phys. Chem., 97, 10269 (1993). Rigorous RESP charges can be calculated by main function 7 of Multiwfn"
+                write(*,*) "Warning: The RESP charge calculated by CP2K is not in line with its standard definition in J. Phys. Chem., 97, 10269 (1993) for molecules. &
+                &Rigorous RESP charges can be calculated by subfunction 18 of main function 7 of Multiwfn"
             end if
             write(*,*) "Press ENTER button to continue"
             read(*,*)
+        else if (iatomcharge==7) then
+            write(*,"(a)") " Note: Multiwfn has a very powerful REPEAT charge calculation function based on CP2K Hartree potential cube file, see Section 3.9.22 of Multiwfn manual, &
+            &in which the method is very detailedly documented, and the default setting is more reasonable than CP2K"
         end if
     else if (isel==-3) then
         write(*,*) "Output cube file for which real space function?"
@@ -4645,7 +4648,7 @@ use defvar
 use util
 implicit real*8 (a-h,o-z)
 character c200tmp*200
-real*8,allocatable :: eneall(:,:),eneallB(:,:),kpweight(:) !eneall(imo,ikp) is energy of imo at ikp k-point. kpweight is weight of k-point
+real*8,allocatable :: eneall(:,:),eneallB(:,:),kpweight_loc(:) !eneall(imo,ikp) is energy of imo at ikp k-point. kpweight_loc is weight of k-point
 real*8,allocatable :: xpos(:),DOS(:)
 integer :: ispin=0 !0=Both, 1=Alpha, 2=Beta
 
@@ -4678,11 +4681,11 @@ if (itype==2) then
     read(10,"(a)") c200tmp
     read(c200tmp(70:),*) nkp
     read(10,*)
-    allocate(kpweight(nkp))
+    allocate(kpweight_loc(nkp))
     do ikp=1,nkp
-        read(10,*) c200tmp,itmp,kpweight(ikp)
+        read(10,*) c200tmp,itmp,kpweight_loc(ikp)
     end do
-    write(*,"(a,f8.5)") " Sum of k-point weights:",sum(kpweight(:))
+    write(*,"(a,f8.5)") " Sum of k-point weights:",sum(kpweight_loc(:))
     allocate(eneall(nallorb,nkp))
     if (iopsh==1) allocate(eneallB(nallorbB,nkp))
 end if
@@ -4891,7 +4894,7 @@ do while(.true.)
     gauss_c=DOS_FWHM/2D0/sqrt(2*dlog(2D0))
     fac=2*gauss_c**2
     do ikp=1,nkp !Cycle k-point
-        gauss_a=kpweight(ikp)/(gauss_c*sqrt(2D0*pi))
+        gauss_a=kpweight_loc(ikp)/(gauss_c*sqrt(2D0*pi))
         if (iopsh==0.or.ispin==0.or.ispin==1) then
             do imo=1,nallorb !Cycle each orbital
                 ene=eneall(imo,ikp)+eneshift

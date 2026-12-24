@@ -4,7 +4,7 @@ implicit real*8 (a-h,o-z)
 
 do while(.true.)
 	write(*,*)
-	write(*,*) "              ============ Other functions (Part 3) ============ "
+    call menutitle("Other functions (Part 3)",10,2)
 	write(*,*) "0 Return"
 	write(*,*) "1 Viewing free regions and calculating free volume in a cell"
 	write(*,*) "2 Fitting atomic radial density as linear combination of multiple STOs or GTFs"
@@ -14,6 +14,10 @@ do while(.true.)
     write(*,*) "7 Geometry operation on the present system"
     write(*,*) "8 Plot surface distance projection map"
     write(*,*) "9 Determine Fermi level"
+    write(*,*) "10 Geometry optimization and vibrational analysis by UFF/MMFF94/GAFF2"
+    write(*,*) "11 Evaluate Dyson orbital between two single-determinant wavefunctions"
+    write(*,*) "12 Calculate charge transfer integral (electronic coupling)"
+    write(*,*) "13 Generate microsolvation clusters by molecular dynamics"
 	read(*,*) isel
 	if (isel==0) then
 		return
@@ -33,6 +37,14 @@ do while(.true.)
         call molsurf_distmap
     else if (isel==9) then
         call calc_Fermi_level
+    else if (isel==10) then
+        call geomopt_main
+    else if (isel==11) then
+        call calc_Dyson
+    else if (isel==12) then
+        call calc_transfer_integral
+    else if (isel==13) then
+        call solvater_main
 	end if
 end do
 end subroutine
@@ -1785,12 +1797,27 @@ write(*,"( ' Magnitude: |Q_3|=',f12.4)") dsqrt(R30**2+R3n1**2+R3p1**2+R3n2**2+R3
 !The outputting order is identical to Gaussian
 fac=1
 !fac=au2debye*b2a*b2a*b2a !If using this, result will be identical to "Hexadecapole moment (field-independent basis, Debye-Ang**3):" printed by Gaussian
-write(*,"(/,' Hexadecapole moments:')")
+write(*,"(/,' Hexadecapole moments (Cartesian form):')")
 write(*,"(' XXXX=',f16.4,'  YYYY=',f16.4,'  ZZZZ=',f16.4)") xxxxinttot*fac,yyyyinttot*fac,zzzzinttot*fac
 write(*,"(' XXXY=',f16.4,'  XXXZ=',f16.4,'  YYYX=',f16.4)") xxxyinttot*fac,xxxzinttot*fac,yyyxinttot*fac
 write(*,"(' YYYZ=',f16.4,'  ZZZX=',f16.4,'  ZZZY=',f16.4)") yyyzinttot*fac,zzzxinttot*fac,zzzyinttot*fac
 write(*,"(' XXYY=',f16.4,'  XXZZ=',f16.4,'  YYZZ=',f16.4)") xxyyinttot*fac,xxzzinttot*fac,yyzzinttot*fac
 write(*,"(' XXYZ=',f16.4,'  YYXZ=',f16.4,'  ZZXY=',f16.4)") xxyzinttot*fac,yyxzinttot*fac,zzxyinttot*fac
+R40=(8*zzzzinttot+3*xxxxinttot+3*yyyyinttot+6*xxyyinttot-24*xxzzinttot-24*yyzzinttot)/8D0
+R4n1=dsqrt(5D0/8D0)*(4*zzzyinttot-3*xxyzinttot-3*yyyzinttot)
+R4p1=dsqrt(5D0/8D0)*(4*zzzxinttot-3*xxxzinttot-3*yyxzinttot)
+R4n2=dsqrt(5D0)/2D0*(6*zzxyinttot-xxxyinttot-yyyxinttot)
+R4p2=dsqrt(5D0)/4D0*(6*xxzzinttot-6*yyzzinttot-xxxxinttot+yyyyinttot)
+R4n3=dsqrt(35D0/8D0)*(3*xxyzinttot-yyyzinttot)
+R4p3=dsqrt(35D0/8D0)*(xxxzinttot-3*yyxzinttot)
+R4n4=dsqrt(35D0)/2D0*(xxxyinttot-yyyxinttot)
+R4p4=dsqrt(35D0)/8D0*(xxxxinttot-6*xxyyinttot+yyyyinttot)
+write(*,"(' Hexadecapole moments (Spherical harmonic form):')")
+write(*,"(' Q_4,0 =',f14.4,'  Q_4,-1=',f14.4,'  Q_4,1 =',f14.4)") R40,R4n1,R4p1
+write(*,"(' Q_4,-2=',f14.4,'  Q_4,2 =',f14.4)") R4n2,R4p2
+write(*,"(' Q_4,-3=',f14.4,'  Q_4,3 =',f14.4)") R4n3,R4p3
+write(*,"(' Q_4,-4=',f14.4,'  Q_4,4 =',f14.4)") R4n4,R4p4
+write(*,"(' Magnitude: |Q_4|=',f15.4)") dsqrt(R40**2+R4n1**2+R4p1**2+R4n2**2+R4p2**2+R4n3**2+R4p3**2+R4n4**2+R4p4**2)
 
 if (allocated(b)) then
     ESE=ESEx+ESEy+ESEz
@@ -2045,6 +2072,8 @@ do while(.true.)
         write(*,*) "29 Transform to orthogonal cell   30 Transform cell by a matrix"
         write(*,*) "31 Reduce to primitive cell       32 Cleave surface slab"
         write(*,*) "33 Build heterostructure from two periodic structures"
+    else
+        write(*,*) "40 Symmetrizing to a point group"
     end if
     read(*,*) isel
     
@@ -2756,9 +2785,17 @@ do while(.true.)
         
     else if (isel==18) then !Generate randomly displaced geometries
         call displace_geom
+    else if (isel==40) then !Symmetrizing to a point group (isolated systems only)
+        if (ifPBC>0) then
+            write(*,*) "Error: This function is only available for isolated (non-periodic) systems!"
+            write(*,*) "Press ENTER button to continue"
+            read(*,*)
+            cycle
+        end if
+        call symm_geom_to_PG
     end if
     
-    if (isel>=19.and.ifPBC==0) then !The following functions need PBC information
+    if (isel>=19.and.isel<=39.and.ifPBC==0) then !The following functions need PBC information
         write(*,"(a)") " Error: To use this function, cell information must be provided by your input file! See Section 2.9.3 of Multiwfn manual for detail"
         write(*,*) "Press ENTER button to continue"
         read(*,*)
@@ -3633,6 +3670,369 @@ end subroutine
 
 
 
+!!---------- Symmetrize current isolated molecular geometry to a chosen point group
+! First determines the current point group using a tight tolerance (0.0001 Angstrom),
+! then progressively loosens the tolerance up to tol_max to discover any higher-order
+! point groups (pre-verified against atom collapse and re-checked at tight tolerance),
+! displays them with their RMSD and maximum atomic displacement, and lets the user
+! choose which point group to symmetrize the system into.
+subroutine symm_geom_to_PG
+use defvar
+use symmetry
+implicit real*8 (a-h,o-z)
+integer, parameter :: MAX_CAND = 64
+integer, parameter :: NBASE_TOL = 24
+real*8, parameter :: base_tols(NBASE_TOL) = (/ &
+    0.0002D0, 0.0005D0, 0.0010D0, 0.0020D0, 0.0030D0, 0.0050D0, &
+    0.0070D0, 0.0100D0, 0.0150D0, 0.0200D0, 0.0300D0, 0.0400D0, &
+    0.0500D0, 0.0700D0, 0.1000D0, 0.1300D0, 0.1600D0, 0.2000D0, &
+    0.2500D0, 0.3000D0, 0.3500D0, 0.4000D0, 0.4500D0, 0.5000D0 /)
+
+real*8, allocatable :: coord(:,:), sym_try(:,:), cand_xyz(:,:,:)
+integer, allocatable :: atnum(:)
+character(len=5) :: cand_pg(MAX_CAND), base_pg
+integer :: cand_ord(MAX_CAND), cand_fam(MAX_CAND), cand_rank(MAX_CAND)
+real*8 :: cand_tol(MAX_CAND), cand_rmsd(MAX_CAND), cand_maxd(MAX_CAND)
+logical :: cand_is_curr(MAX_CAND)
+real*8 :: tol_tight, tol_max, tol_k, d_min, d_min_sym, rmsd, maxd, dist
+real*8 :: tol_grid(128)
+integer :: ntol, itol, ncand, ic, jc, base_ord, base_fam, base_rank
+integer :: rk, rk_ver, idx_dup, isel, ierr, i, j, idx_best
+type(sym_info_t) :: info_base, info_k, info_ver
+
+if (ncenter <= 0) then
+    write(*,*) "Error: No atoms are present in the system!"
+    return
+end if
+
+if (ncenter == 1) then
+    write(*,*) "Current point group: Kh (single atom, no symmetrization is needed)"
+    return
+end if
+
+allocate(coord(3, ncenter), sym_try(3, ncenter), atnum(ncenter))
+allocate(cand_xyz(3, ncenter, MAX_CAND))
+do i = 1, ncenter
+    atnum(i) = a(i)%index
+    coord(1, i) = a(i)%x * b2a
+    coord(2, i) = a(i)%y * b2a
+    coord(3, i) = a(i)%z * b2a
+end do
+
+! Compute minimum pairwise interatomic distance (Angstrom) to guard against atom collapse
+d_min = 1.0D30
+do i = 1, ncenter - 1
+    do j = i + 1, ncenter
+        dist = dsqrt((coord(1,i)-coord(1,j))**2 + (coord(2,i)-coord(2,j))**2 + (coord(3,i)-coord(3,j))**2)
+        if (dist < d_min) d_min = dist
+    end do
+end do
+
+tol_tight = 1.0D-4 ! Tight tolerance (Angstrom) for current exact point group
+tol_max   = 0.50D0 ! Default upper limit (Angstrom) when loosening tolerance
+
+do while (.true.)
+    ! Determine current point group at tight tolerance
+    call sym_analyze(ncenter, atnum, coord, tol_tight, info_base, ierr)
+    base_pg   = info_base%pg_label
+    base_ord  = info_base%group_order
+    base_fam  = info_base%pg_family
+    base_rank = sym_pg_rank(base_fam, base_ord)
+
+    write(*,*)
+    if (base_ord > 0) then
+        write(*,"(a,f7.4,a,a,a,i0,a,es9.2,a)") &
+            " Current point group (tolerance = ", tol_tight, " Angstrom): ", trim(base_pg), &
+            " (order = ", base_ord, ", max deviation = ", info_base%max_sym_err, " Angstrom)"
+    else
+        write(*,"(a,f7.4,a,a,a,es9.2,a)") &
+            " Current point group (tolerance = ", tol_tight, " Angstrom): ", trim(base_pg), &
+            " (order = inf, max deviation = ", info_base%max_sym_err, " Angstrom)"
+    end if
+
+    ! Build progressive tolerance grid from > tol_tight up to tol_max
+    ntol = 0
+    do itol = 1, NBASE_TOL
+        if (base_tols(itol) > tol_tight .and. base_tols(itol) <= tol_max + 1.0D-12) then
+            ntol = ntol + 1
+            tol_grid(ntol) = base_tols(itol)
+        end if
+    end do
+    if (ntol == 0) then
+        if (tol_max > tol_tight) then
+            ntol = 1
+            tol_grid(1) = tol_max
+        end if
+    else
+        tol_k = tol_grid(ntol)
+        do while (tol_k < tol_max - 1.0D-9 .and. ntol < size(tol_grid))
+            tol_k = min(tol_max, tol_k * 1.25D0)
+            ntol = ntol + 1
+            tol_grid(ntol) = tol_k
+        end do
+    end if
+
+    ncand = 0
+    cand_is_curr = .false.
+
+    ! If current point group is already non-trivial (> C1) and has non-negligible residual,
+    ! offer polishing to exact symmetry in the current point group as candidate #1.
+    if (base_rank > 1 .and. info_base%max_sym_err > 1.0D-11) then
+        call sym_symmetrize_coords(info_base, coord, sym_try)
+        call calc_geom_disp(ncenter, coord, sym_try, rmsd, maxd)
+        ncand = 1
+        cand_pg(1)      = base_pg
+        cand_ord(1)     = base_ord
+        cand_fam(1)     = base_fam
+        cand_rank(1)    = base_rank
+        cand_tol(1)     = tol_tight
+        cand_rmsd(1)    = rmsd
+        cand_maxd(1)    = maxd
+        cand_xyz(:,:,1) = sym_try
+        cand_is_curr(1) = .true.
+    end if
+
+    ! Progressively loosen tolerance to discover verified higher-order point groups
+    if (base_fam /= PG_FAM_DINFH .and. base_fam /= PG_FAM_KH) then
+        do itol = 1, ntol
+            tol_k = tol_grid(itol)
+            call sym_analyze(ncenter, atnum, coord, tol_k, info_k, ierr)
+            if (ierr /= 0) then
+                call sym_free(info_k)
+                cycle
+            end if
+            rk = sym_pg_rank(info_k%pg_family, info_k%group_order)
+            if (rk <= base_rank) then
+                call sym_free(info_k)
+                cycle
+            end if
+
+            call sym_symmetrize_coords(info_k, coord, sym_try)
+
+            ! Reject if symmetrization collapses any pair of distinct atoms
+            d_min_sym = 1.0D30
+            do i = 1, ncenter - 1
+                do j = i + 1, ncenter
+                    dist = dsqrt((sym_try(1,i)-sym_try(1,j))**2 + &
+                                 (sym_try(2,i)-sym_try(2,j))**2 + &
+                                 (sym_try(3,i)-sym_try(3,j))**2)
+                    if (dist < d_min_sym) d_min_sym = dist
+                end do
+            end do
+            if (d_min > 1.0D-6 .and. d_min_sym < 0.5D0 * d_min) then
+                call sym_free(info_k)
+                cycle
+            end if
+
+            ! Re-verify that symmetrized coordinates genuinely realize at least this point group
+            call sym_analyze(ncenter, atnum, sym_try, tol_tight, info_ver, ierr)
+            rk_ver = sym_pg_rank(info_ver%pg_family, info_ver%group_order)
+            if (ierr /= 0 .or. rk_ver < rk .or. rk_ver <= base_rank) then
+                call sym_free(info_ver)
+                call sym_free(info_k)
+                cycle
+            end if
+
+            call calc_geom_disp(ncenter, coord, sym_try, rmsd, maxd)
+
+            ! Deduplicate by verified point-group label; keep lowest RMSD realization
+            idx_dup = 0
+            do ic = 1, ncand
+                if (.not. cand_is_curr(ic) .and. trim(cand_pg(ic)) == trim(info_ver%pg_label)) then
+                    idx_dup = ic
+                    exit
+                end if
+            end do
+
+            if (idx_dup > 0) then
+                if (rmsd < cand_rmsd(idx_dup) - 1.0D-10) then
+                    cand_tol(idx_dup)      = tol_k
+                    cand_rmsd(idx_dup)     = rmsd
+                    cand_maxd(idx_dup)     = maxd
+                    cand_xyz(:,:,idx_dup)  = sym_try
+                end if
+            else if (ncand < MAX_CAND) then
+                ncand = ncand + 1
+                cand_pg(ncand)      = info_ver%pg_label
+                cand_ord(ncand)     = info_ver%group_order
+                cand_fam(ncand)     = info_ver%pg_family
+                cand_rank(ncand)    = rk_ver
+                cand_tol(ncand)     = tol_k
+                cand_rmsd(ncand)    = rmsd
+                cand_maxd(ncand)    = maxd
+                cand_xyz(:,:,ncand) = sym_try
+                cand_is_curr(ncand) = .false.
+            end if
+
+            if (info_ver%pg_family == PG_FAM_DINFH .or. info_ver%pg_family == PG_FAM_KH) then
+                call sym_free(info_ver)
+                call sym_free(info_k)
+                exit
+            end if
+            call sym_free(info_ver)
+            call sym_free(info_k)
+        end do
+    end if
+    call sym_free(info_base)
+
+    ! Sort higher-order candidates by ascending rank, then ascending RMSD
+    do ic = 1, ncand - 1
+        if (cand_is_curr(ic)) cycle
+        idx_best = ic
+        do jc = ic + 1, ncand
+            if (cand_is_curr(jc)) cycle
+            if (cand_rank(jc) < cand_rank(idx_best) .or. &
+                (cand_rank(jc) == cand_rank(idx_best) .and. cand_rmsd(jc) < cand_rmsd(idx_best))) then
+                idx_best = jc
+            end if
+        end do
+        if (idx_best /= ic) call swap_cand(ic, idx_best)
+    end do
+
+    ! Display choices to user
+    write(*,*)
+    if (count(.not. cand_is_curr(1:ncand)) > 0) then
+        write(*,"(a,f6.3,a)") " Higher-order point group(s) found by loosening tolerance up to ", tol_max, " Angstrom:"
+    else
+        write(*,"(a,f6.3,a)") " No higher-order point group was found within tolerance up to ", tol_max, " Angstrom."
+    end if
+    write(*,"(a,f6.3,a)") " -1: Change maximum search tolerance (current: ", tol_max, " Angstrom)"
+    write(*,"(a)")        "  0: Return without modifying geometry"
+    do ic = 1, ncand
+        if (cand_is_curr(ic)) then
+            if (cand_ord(ic) > 0) then
+                write(*,"(i3,': ',a5,' (current, polish to exact; order = ',i4,', RMSD = ',f9.5,' A, max disp. = ',f9.5,' A)')") &
+                    ic, cand_pg(ic), cand_ord(ic), cand_rmsd(ic), cand_maxd(ic)
+            else
+                write(*,"(i3,': ',a5,' (current, polish to exact; order =  inf, RMSD = ',f9.5,' A, max disp. = ',f9.5,' A)')") &
+                    ic, cand_pg(ic), cand_rmsd(ic), cand_maxd(ic)
+            end if
+        else
+            if (cand_ord(ic) > 0) then
+                write(*,"(i3,': ',a5,' (order = ',i4,', tol = ',f7.4,' A, RMSD = ',f9.5,' A, max disp. = ',f9.5,' A)')") &
+                    ic, cand_pg(ic), cand_ord(ic), cand_tol(ic), cand_rmsd(ic), cand_maxd(ic)
+            else
+                write(*,"(i3,': ',a5,' (order =  inf, tol = ',f7.4,' A, RMSD = ',f9.5,' A, max disp. = ',f9.5,' A)')") &
+                    ic, cand_pg(ic), cand_tol(ic), cand_rmsd(ic), cand_maxd(ic)
+            end if
+        end if
+    end do
+
+    write(*,*)
+    write(*,*) "Input the index of the target point group to symmetrize to:"
+    read(*,*) isel
+
+    if (isel == 0) then
+        exit
+    else if (isel == -1) then
+        write(*,*) "Input new maximum search tolerance in Angstrom (e.g. 1.0):"
+        read(*,*) tol_k
+        if (tol_k > tol_tight) then
+            tol_max = tol_k
+        else
+            write(*,"(a,f7.4,a)") " Error: Maximum tolerance must be larger than ", tol_tight, " Angstrom"
+        end if
+        cycle
+    else if (isel < 1 .or. isel > ncand) then
+        write(*,*) "Error: Invalid selection!"
+        cycle
+    end if
+
+    ! Apply chosen symmetrization directly in current molecular orientation
+    sym_try = cand_xyz(:, :, isel)
+
+    ! Update Multiwfn global atomic coordinates (Bohr)
+    do i = 1, ncenter
+        a(i)%x = sym_try(1, i) / b2a
+        a(i)%y = sym_try(2, i) / b2a
+        a(i)%z = sym_try(3, i) / b2a
+    end do
+    if (allocated(connmat)) deallocate(connmat)
+
+    ! Deallocate wavefunction information if loaded, since atomic geometry has changed
+    if (allocated(b) .or. allocated(CObasa)) then
+        if (loadcharge == -99 .and. nelec > 0.0D0) then
+            loadcharge = nint(sum(a(:)%charge) - nelec)
+        end if
+        call dealloall(2)
+        write(*,"(a)") " Note: All wavefunction information has been deallocated because the geometry has been symmetrized"
+    end if
+
+    ! Re-verify final geometry at tight tolerance
+    call sym_analyze(ncenter, atnum, sym_try, tol_tight, info_ver, ierr)
+    write(*,*)
+    if (info_ver%group_order > 0) then
+        write(*,"(a,a,a,i0,a)") " Done! Geometry has been symmetrized to ", trim(info_ver%pg_label), &
+            " (order = ", info_ver%group_order, ")"
+    else
+        write(*,"(a,a,a)") " Done! Geometry has been symmetrized to ", trim(info_ver%pg_label), " (order = inf)"
+    end if
+    write(*,"(a,f10.6,a,f10.6,a)") " RMSD = ", cand_rmsd(isel), " Angstrom,  max atomic displacement = ", &
+        cand_maxd(isel), " Angstrom"
+    write(*,"(a,es10.3,a)") " Verified max symmetry deviation: ", info_ver%max_sym_err, " Angstrom"
+    call sym_free(info_ver)
+    exit
+end do
+
+deallocate(coord, sym_try, atnum, cand_xyz)
+
+contains
+
+integer function sym_pg_rank(fam, g_ord)
+    integer, intent(in) :: fam, g_ord
+    if (fam == PG_FAM_KH) then
+        sym_pg_rank = 1000003
+    else if (fam == PG_FAM_DINFH) then
+        sym_pg_rank = 1000002
+    else if (fam == PG_FAM_CINFV) then
+        sym_pg_rank = 1000001
+    else
+        sym_pg_rank = max(g_ord, 1)
+    end if
+end function sym_pg_rank
+
+subroutine calc_geom_disp(nat, c1, c2, rmsd_out, maxd_out)
+    integer, intent(in) :: nat
+    real*8, intent(in)  :: c1(3, nat), c2(3, nat)
+    real*8, intent(out) :: rmsd_out, maxd_out
+    real*8 :: d2, s2, dm
+    integer :: k
+    s2 = 0.0D0
+    dm = 0.0D0
+    do k = 1, nat
+        d2 = (c1(1,k)-c2(1,k))**2 + (c1(2,k)-c2(2,k))**2 + (c1(3,k)-c2(3,k))**2
+        s2 = s2 + d2
+        if (d2 > dm) dm = d2
+    end do
+    rmsd_out = dsqrt(s2 / dble(nat))
+    maxd_out = dsqrt(dm)
+end subroutine calc_geom_disp
+
+subroutine swap_cand(i1, i2)
+    integer, intent(in) :: i1, i2
+    character(len=5) :: t_pg
+    integer :: t_i
+    real*8 :: t_r
+    logical :: t_l
+    real*8, allocatable :: t_xyz(:,:)
+
+    t_pg = cand_pg(i1); cand_pg(i1) = cand_pg(i2); cand_pg(i2) = t_pg
+    t_i = cand_ord(i1); cand_ord(i1) = cand_ord(i2); cand_ord(i2) = t_i
+    t_i = cand_fam(i1); cand_fam(i1) = cand_fam(i2); cand_fam(i2) = t_i
+    t_i = cand_rank(i1); cand_rank(i1) = cand_rank(i2); cand_rank(i2) = t_i
+    t_r = cand_tol(i1); cand_tol(i1) = cand_tol(i2); cand_tol(i2) = t_r
+    t_r = cand_rmsd(i1); cand_rmsd(i1) = cand_rmsd(i2); cand_rmsd(i2) = t_r
+    t_r = cand_maxd(i1); cand_maxd(i1) = cand_maxd(i2); cand_maxd(i2) = t_r
+    t_l = cand_is_curr(i1); cand_is_curr(i1) = cand_is_curr(i2); cand_is_curr(i2) = t_l
+    allocate(t_xyz(3, ncenter))
+    t_xyz = cand_xyz(:,:,i1); cand_xyz(:,:,i1) = cand_xyz(:,:,i2); cand_xyz(:,:,i2) = t_xyz
+    deallocate(t_xyz)
+end subroutine swap_cand
+
+end subroutine symm_geom_to_PG
+
+
+
 !!---------- Extract a molecular cluster (central molecule + neighbouring ones)
 !The botteneck of cost is call genconnmat(1,0). In fact the cost of this routine can be reduced &
 !if directly constructing neighbouring list and then atmfrg
@@ -3820,7 +4220,7 @@ end if
 
 do while(.true.)
     write(*,*)
-    write(*,*) " ====================== Surface distance projection map ====================="
+    call menutitle("Surface distance projection map",10,1)
     write(*,*) "-1 Return"
     write(*,*) " 0 Start calculation"
     if (isurftype==1) write(*,"(a,f9.5,' a.u.')") "  1 Set definition of system surface, current: Promolecular density with isovalue of",rhoiso
@@ -4121,3 +4521,1637 @@ end do
 numelec=sum(occtmp)
 if (wfntype==0.or.wfntype==2) numelec=numelec*2 !For spatial orbitals, the occupation should be doubled
 end subroutine
+
+
+
+!!--------- Evaluate Dyson orbital between two single-determinant (DFT/HF) wavefunctions
+! For ionization (N -> N-1) or electron attachment (N -> N+1) between two single Slater determinants
+! sharing the same nuclear geometry and basis set, the Dyson orbital is evaluated analytically via
+! singular value decomposition (SVD) of the occupied MO overlap matrices:
+!   phi^D = (prod_k s_k^act) * (prod_k s_k^opp) * (C_H^act * v_{N_H^act})
+! where H is the N-electron state and L is the (N-1)-electron state.
+subroutine calc_Dyson
+use defvar
+use util
+implicit real*8 (a-h,o-z)
+character :: file1_bak*200,filename2*200,spinstr*5,spinch*1
+integer :: wfntype1,wfntype2,wfntypeH,ncenter1,nbasis1,nshell1,nprimshell1
+integer :: n1a,n1b,n2a,n2b,nHa,nHb,nLa,nLb,ntot1,ntot2,dna,dnb,idir,iactspin
+integer :: nH_act,nL_act,nH_opp,nL_opp,ierr,info,imax,isel,nprint
+real*8 :: totene1,totene2,toteneH,toteneL,prod_act,prod_opp,smin_act,smin_opp,smin_all
+real*8 :: pole_str,cnorm2,maxdev_xyz,maxdev_exp,maxdev_coe,dE_au
+integer,allocatable :: atm_idx1(:),shtype1(:),shcen1(:),shcon1(:)
+integer,allocatable :: idx1a(:),idx1b(:),idx2a(:),idx2b(:),idxH_act(:),sortidx(:)
+real*8,allocatable :: atm_xyz1(:,:),primshexp1(:),primshcoeff1(:)
+real*8,allocatable :: Ca1(:,:),Cb1(:,:),Ca2(:,:),Cb2(:,:)
+real*8,allocatable :: CH_act(:,:),CL_act(:,:),CH_opp(:,:),CL_opp(:,:)
+real*8,allocatable :: S_act(:,:),U_act(:,:),V_act(:,:),sing_act(:)
+real*8,allocatable :: S_opp(:,:),U_opp(:,:),V_opp(:,:),sing_opp(:)
+real*8,allocatable :: v_dyson(:),c_dyson(:),contri_pct(:)
+
+write(*,*)
+call menutitle("Dyson orbital analysis",15,2)
+
+! Validate State 1 (currently loaded wavefunction)
+if (.not.allocated(CObasa)) then
+    write(*,"(a)") " Error: The loaded file does not contain basis function information (e.g., .fch, .molden, .mwfn)!"
+    return
+end if
+if (ifPBC>0) then
+    write(*,"(a)") " Error: Periodic boundary condition (PBC) wavefunction is not supported!"
+    return
+end if
+if (wfntype/=0.and.wfntype/=1.and.wfntype/=2) then
+    write(*,"(a)") " Error: Only single-determinant wavefunctions (R/U/RO DFT or HF) are supported! &
+    &Post-HF/MCSCF natural orbital wavefunctions cannot be used to construct Dyson orbitals."
+    return
+end if
+
+call extract_occ_mo_dyson(Ca1,Cb1,idx1a,idx1b,n1a,n1b,ierr)
+if (ierr/=0) then
+    write(*,"(a)") " Error: Fractional or invalid orbital occupations detected in State 1! &
+    &Only integer-occupied single-determinant wavefunctions are supported."
+    return
+end if
+
+! Save State 1 metadata and geometry/basis definitions
+file1_bak=trim(filename)
+wfntype1=wfntype
+ncenter1=ncenter
+nbasis1=nbasis
+nshell1=nshell
+nprimshell1=nprimshell
+totene1=totenergy
+allocate(atm_idx1(ncenter1),atm_xyz1(3,ncenter1))
+atm_idx1(:)=a(:)%index
+atm_xyz1(1,:)=a(:)%x
+atm_xyz1(2,:)=a(:)%y
+atm_xyz1(3,:)=a(:)%z
+allocate(shtype1(nshell1),shcen1(nshell1),shcon1(nshell1))
+shtype1(:)=shtype(:)
+shcen1(:)=shcen(:)
+shcon1(:)=shcon(:)
+allocate(primshexp1(nprimshell1),primshcoeff1(nprimshell1))
+primshexp1(:)=primshexp(:)
+primshcoeff1(:)=primshcoeff(:)
+
+write(*,"(a,i5,a,i5,a,i5)") " State 1 (loaded): N_alpha =",n1a,",  N_beta =",n1b,",  N_total =",n1a+n1b
+write(*,"(a)") " Input path of State 2 (N-1 or N+1 state) wavefunction file. e.g. D:\Palaio\Faliro\N-1.mwfn"
+write(*,*) "Input 0 can return"
+write(*,"(a)") " Note: State 2 must have identical geometry & basis set and differ by 1 electron"
+do while(.true.)
+    read(*,"(a)") filename2
+    call remove_quotemark(filename2)
+    filename2=adjustl(filename2)
+    if (trim(filename2)=="0") return
+    inquire(file=trim(filename2),exist=alive)
+    if (alive) exit
+    write(*,*) "Cannot find the file, input again (or input 0 to return):"
+end do
+
+! Load State 2
+write(*,"(a)") " Loading State 2: "//trim(filename2)
+call dealloall(0)
+call readinfile(trim(filename2),1)
+
+! Validate State 2
+if (.not.allocated(CObasa)) then
+    write(*,"(a)") " Error: State 2 file does not contain basis function information!"
+    goto 900
+end if
+if (ifPBC>0) then
+    write(*,"(a)") " Error: Periodic boundary condition (PBC) wavefunction is not supported!"
+    goto 900
+end if
+if (wfntype/=0.and.wfntype/=1.and.wfntype/=2) then
+    write(*,"(a)") " Error: State 2 must be a single-determinant wavefunction (R/U/RO DFT or HF)!"
+    goto 900
+end if
+
+! Verify identical geometry and basis set
+if (ncenter/=ncenter1) then
+    write(*,"(a)") " Error: Number of atoms differs between State 1 and State 2!"
+    goto 900
+end if
+if (any(a(:)%index/=atm_idx1(:))) then
+    write(*,"(a)") " Error: Atom types or ordering differ between State 1 and State 2!"
+    goto 900
+end if
+maxdev_xyz=max(maxval(abs(a(:)%x-atm_xyz1(1,:))),maxval(abs(a(:)%y-atm_xyz1(2,:))),maxval(abs(a(:)%z-atm_xyz1(3,:))))
+if (maxdev_xyz>1D-3) then
+    write(*,"(a,f12.6,a)") " Error: Nuclear geometries differ (max deviation =",maxdev_xyz," Bohr)!"
+    write(*,"(a)") " Dyson orbitals require identical nuclear geometry (Born-Oppenheimer vertical transition)."
+    goto 900
+end if
+if (nbasis/=nbasis1.or.nshell/=nshell1.or.nprimshell/=nprimshell1) then
+    write(*,"(a)") " Error: Basis set dimensions differ between State 1 and State 2!"
+    goto 900
+end if
+maxdev_exp=maxval(abs(primshexp(:)-primshexp1(:)))
+maxdev_coe=maxval(abs(primshcoeff(:)-primshcoeff1(:)))
+if (any(shtype(:)/=shtype1(:)).or.any(shcen(:)/=shcen1(:)).or.any(shcon(:)/=shcon1(:)) &
+    .or.maxdev_exp>1D-5.or.maxdev_coe>1D-5) then
+    write(*,"(a)") " Error: Basis set definitions or shell ordering differ between State 1 and State 2!"
+    goto 900
+end if
+
+call extract_occ_mo_dyson(Ca2,Cb2,idx2a,idx2b,n2a,n2b,ierr)
+if (ierr/=0) then
+    write(*,"(a)") " Error: Fractional or invalid orbital occupations detected in State 2!"
+    goto 900
+end if
+wfntype2=wfntype
+totene2=totenergy
+
+! Verify electron count difference == 1 and determine H (N-electron) vs L ((N-1)-electron) state
+ntot1=n1a+n1b
+ntot2=n2a+n2b
+if (abs(ntot1-ntot2)/=1) then
+    write(*,"(a,i5,a,i5)") " Error: The two states must differ by exactly 1 electron! Found N1 =",ntot1,", N2 =",ntot2
+    goto 900
+end if
+
+if (ntot1==ntot2+1) then
+    idir=1 ! State 1 -> State 2: ionization (N -> N-1)
+    nHa=n1a; nHb=n1b; nLa=n2a; nLb=n2b
+    wfntypeH=wfntype1
+    toteneH=totene1; toteneL=totene2
+else
+    idir=2 ! State 1 -> State 2: attachment (N -> N+1)
+    nHa=n2a; nHb=n2b; nLa=n1a; nLb=n1b
+    wfntypeH=wfntype2
+    toteneH=totene2; toteneL=totene1
+end if
+
+dna=nHa-nLa
+dnb=nHb-nLb
+if (dna==1.and.dnb==0) then
+    iactspin=1
+    spinstr="Alpha"
+    spinch="A"
+    nH_act=nHa; nL_act=nLa
+    nH_opp=nHb; nL_opp=nLb
+else if (dna==0.and.dnb==1) then
+    iactspin=2
+    spinstr="Beta"
+    spinch="B"
+    nH_act=nHb; nL_act=nLb
+    nH_opp=nHa; nL_opp=nLa
+else
+    write(*,"(a,i4,a,i4,a)") " Error: Spin occupations are incompatible with a one-electron transition (dNa =", &
+        dna,", dNb =",dnb,")!"
+    write(*,"(a)") " For a non-zero Dyson orbital, (dNa, dNb) between the N and N-1 states must be (1, 0) or (0, 1)."
+    goto 900
+end if
+
+if (.not.allocated(Sbas)) call genSbas_curr
+
+! Assign active-spin and opposite-spin occupied MO blocks
+allocate(CH_act(nbasis,nH_act),CL_act(nbasis,nL_act),idxH_act(nH_act))
+allocate(CH_opp(nbasis,nH_opp),CL_opp(nbasis,nL_opp))
+if (idir==1) then
+    if (iactspin==1) then
+        CH_act=Ca1; CL_act=Ca2; idxH_act=idx1a
+        CH_opp=Cb1; CL_opp=Cb2
+    else
+        CH_act=Cb1; CL_act=Cb2; idxH_act=idx1b
+        CH_opp=Ca1; CL_opp=Ca2
+    end if
+else
+    if (iactspin==1) then
+        CH_act=Ca2; CL_act=Ca1; idxH_act=idx2a
+        CH_opp=Cb2; CL_opp=Cb1
+    else
+        CH_act=Cb2; CL_act=Cb1; idxH_act=idx2b
+        CH_opp=Ca2; CL_opp=Ca1
+    end if
+end if
+
+! Active-spin overlap matrix S_act = (CL_act)^T * Sbas * CH_act (dimension nL_act x nH_act)
+allocate(v_dyson(nH_act),c_dyson(nbasis))
+if (nL_act==0) then
+    prod_act=1D0
+    smin_act=1D0
+    v_dyson(1)=1D0
+else
+    allocate(S_act(nL_act,nH_act),U_act(nL_act,nL_act),V_act(nH_act,nH_act),sing_act(nL_act))
+    S_act=matmul(transpose(CL_act),matmul(Sbas,CH_act))
+    call SVDmat(1,S_act,U_act,V_act,sing_act,info)
+    if (info/=0) then
+        write(*,"(a,i6)") " Error: SVD failed for active-spin overlap matrix, info =",info
+        goto 900
+    end if
+    v_dyson(:)=V_act(:,nH_act)
+    prod_act=product(sing_act(1:nL_act))
+    smin_act=minval(sing_act(1:nL_act))
+end if
+
+! Opposite-spin overlap matrix S_opp = (CL_opp)^T * Sbas * CH_opp (dimension nL_opp x nH_opp)
+if (nL_opp==0) then
+    prod_opp=1D0
+    smin_opp=1D0
+else
+    allocate(S_opp(nL_opp,nH_opp),U_opp(nL_opp,nL_opp),V_opp(nH_opp,nH_opp),sing_opp(nL_opp))
+    S_opp=matmul(transpose(CL_opp),matmul(Sbas,CH_opp))
+    call SVDmat(1,S_opp,U_opp,V_opp,sing_opp,info)
+    if (info/=0) then
+        write(*,"(a,i6)") " Error: SVD failed for opposite-spin overlap matrix, info =",info
+        goto 900
+    end if
+    prod_opp=product(sing_opp(1:nL_opp))
+    smin_opp=minval(sing_opp(1:nL_opp))
+end if
+
+! Fix sign convention so the dominant canonical MO contribution is positive
+imax=maxloc(abs(v_dyson),1)
+if (v_dyson(imax)<0D0) v_dyson=-v_dyson
+
+! Construct normalized Dyson orbital in AO basis
+c_dyson=matmul(CH_act,v_dyson)
+cnorm2=dot_product(c_dyson,matmul(Sbas,c_dyson))
+if (cnorm2>1D-12) c_dyson=c_dyson/dsqrt(cnorm2)
+
+pole_str=(prod_act*prod_opp)**2
+smin_all=min(smin_act,smin_opp)
+
+! Print summary
+write(*,*)
+write(*,"(a,i5,a,i5,a,i5)") " State 1: N_alpha =",n1a,",  N_beta =",n1b,",  N_total =",ntot1
+write(*,"(a,i5,a,i5,a,i5)") " State 2: N_alpha =",n2a,",  N_beta =",n2b,",  N_total =",ntot2
+if (idir==1) then
+    write(*,"(a)") " Transition (State 1 -> State 2): Electron ionization (N -> N-1)"
+else
+    write(*,"(a)") " Transition (State 1 -> State 2): Electron attachment (N -> N+1)"
+end if
+write(*,"(a,a)") " Active spin of Dyson orbital: ",trim(spinstr)
+if (totene1/=0D0.and.totene2/=0D0) then
+    dE_au=toteneL-toteneH
+    if (idir==1) then
+        write(*,"(a,f12.6,a,f10.4,a)") " Vertical ionization energy E(N-1)-E(N):",dE_au," Hartree (",dE_au*au2eV," eV)"
+    else
+        write(*,"(a,f12.6,a,f10.4,a)") " Vertical electron affinity E(N)-E(N+1):",dE_au," Hartree (",dE_au*au2eV," eV)"
+    end if
+end if
+write(*,"(a,f12.6,a,f10.6,a)") " Active-spin remaining-orbital overlap product:   ",prod_act, &
+    "  (min orbital overlap:",smin_act,")"
+write(*,"(a,f12.6,a,f10.6,a)") " Opposite-spin remaining-orbital overlap product: ",prod_opp, &
+    "  (min orbital overlap:",smin_opp,")"
+write(*,"(a,f12.6)") " Pole strength (spectroscopic factor) ||phi^D||^2:",pole_str
+
+if (smin_all<1D-2.or.pole_str<1D-4) then
+    write(*,*)
+    write(*,"(a)") " Warning: At least one remaining-orbital overlap is nearly zero (||phi^D||^2 ~ 0)! &
+    &The two determinants are nearly orthogonal (e.g., multi-electron rearrangement or symmetry-forbidden transition), &
+    &so the Dyson orbital effectively vanishes and its spatial shape is not uniquely defined."
+else if (smin_all<0.8D0) then
+    write(*,*)
+    write(*,"(a,f8.4,a)") " Note: Significant relaxation of remaining orbitals detected (min orbital overlap =", &
+        smin_all,")."
+end if
+
+! Print MO composition of normalized Dyson orbital in occupied MOs of the N-electron state
+allocate(contri_pct(nH_act),sortidx(nH_act))
+do i=1,nH_act
+    contri_pct(i)=v_dyson(i)**2*100D0
+    sortidx(i)=i
+end do
+call sortr8(contri_pct,list=sortidx)
+write(*,*)
+if (idir==1) then
+    write(*,"(a)") " Composition of normalized Dyson orbital in occupied MOs of State 1 (N-electron state):"
+else
+    write(*,"(a)") " Composition of normalized Dyson orbital in occupied MOs of State 2 (N-electron state):"
+end if
+nprint=0
+do i=nH_act,1,-1
+    j=sortidx(i)
+    if (contri_pct(i)<0.001D0.and.nprint>=1) exit
+    if (contri_pct(i)<0.1D0.and.nprint>=5) exit
+    nprint=nprint+1
+    if (wfntypeH==1) then
+        write(*,"('   MO',i6,a,' :  coeff =',f11.6,'   contribution =',f8.3,'%')") idxH_act(j),spinch,v_dyson(j),contri_pct(i)
+    else
+        write(*,"('   MO',i6,'  :  coeff =',f11.6,'   contribution =',f8.3,'%')") idxH_act(j),v_dyson(j),contri_pct(i)
+    end if
+end do
+
+! Store the Dyson orbital in global Multiwfn wavefunction arrays (wfntype=3, orbital 1 = normalized Dyson orbital, occ = pole_str)
+wfntype=3
+nmo=nbasis
+nindbasis=1
+naelec=pole_str/2D0
+nbelec=pole_str/2D0
+nelec=pole_str
+totenergy=0D0
+virialratio=0D0
+if (allocated(CObasa)) deallocate(CObasa)
+if (allocated(CObasb)) deallocate(CObasb)
+if (allocated(MOocc)) deallocate(MOocc)
+if (allocated(MOene)) deallocate(MOene)
+if (allocated(MOtype)) deallocate(MOtype)
+allocate(CObasa(nbasis,nbasis),MOocc(nmo),MOene(nmo),MOtype(nmo))
+CObasa=0D0
+CObasa(:,1)=c_dyson(:)
+MOocc=0D0
+MOocc(1)=pole_str
+MOene=0D0
+MOtype=0
+if (allocated(MOsym)) then
+    deallocate(MOsym)
+    allocate(MOsym(nmo))
+    MOsym="?"
+end if
+call genP
+
+! Post-processing menu
+do while(.true.)
+    write(*,*)
+    write(*,*) "0 Return and reload initial wavefunction"
+    write(*,*) "1 Export Dyson orbital to Dyson.mwfn and then load it for subsequent analysis"
+    write(*,*) "2 Export Dyson orbital to Dyson.mwfn"
+    read(*,*) isel
+    if (isel==0) then
+        exit
+    else if (isel==1) then
+        call outmwfn("Dyson.mwfn",10,0)
+        call dealloall(0)
+        call readinfile("Dyson.mwfn",1)
+        filename="Dyson.mwfn"
+        write(*,*)
+        write(*,"(a)") " Dyson.mwfn has been exported and loaded into Multiwfn!"
+        write(*,"(a)") " Orbital 1 is the unit-normalized Dyson orbital with occupation = pole strength ||phi^D||^2. &
+        &Visualizing/analyzing orbital 1 gives phi^D_norm(r), while electron density gives |phi^D(r)|^2"
+        return
+    else if (isel==2) then
+        call outmwfn("Dyson.mwfn",10,0)
+        write(*,"(a)") " Exported to Dyson.mwfn in current folder (orbital 1 = normalized Dyson orbital, occ = ||phi^D||^2)"
+    end if
+end do
+
+900 continue
+write(*,*)
+write(*,"(a)") " Reloading "//trim(file1_bak)//" to recover initial status..."
+call dealloall(0)
+call readinfile(trim(file1_bak),1)
+filename=trim(file1_bak)
+
+contains
+
+subroutine extract_occ_mo_dyson(Ca_out,Cb_out,idxa_out,idxb_out,na_out,nb_out,istat)
+real*8,allocatable,intent(out) :: Ca_out(:,:),Cb_out(:,:)
+integer,allocatable,intent(out) :: idxa_out(:),idxb_out(:)
+integer,intent(out) :: na_out,nb_out,istat
+integer :: imo,iocc,ia,ib
+
+istat=0
+na_out=0
+nb_out=0
+if (wfntype==0.or.wfntype==2) then
+    do imo=1,nbasis
+        if (abs(MOocc(imo)-nint(MOocc(imo)))>1D-3) then
+            istat=1
+            return
+        end if
+        iocc=nint(MOocc(imo))
+        if (iocc==2) then
+            na_out=na_out+1
+            nb_out=nb_out+1
+        else if (iocc==1) then
+            if (MOtype(imo)==2) then
+                nb_out=nb_out+1
+            else
+                na_out=na_out+1
+            end if
+        else if (iocc/=0) then
+            istat=1
+            return
+        end if
+    end do
+    allocate(Ca_out(nbasis,na_out),Cb_out(nbasis,nb_out),idxa_out(na_out),idxb_out(nb_out))
+    ia=0; ib=0
+    do imo=1,nbasis
+        iocc=nint(MOocc(imo))
+        if (iocc==2) then
+            ia=ia+1; Ca_out(:,ia)=CObasa(:,imo); idxa_out(ia)=imo
+            ib=ib+1; Cb_out(:,ib)=CObasa(:,imo); idxb_out(ib)=imo
+        else if (iocc==1) then
+            if (MOtype(imo)==2) then
+                ib=ib+1; Cb_out(:,ib)=CObasa(:,imo); idxb_out(ib)=imo
+            else
+                ia=ia+1; Ca_out(:,ia)=CObasa(:,imo); idxa_out(ia)=imo
+            end if
+        end if
+    end do
+else if (wfntype==1) then
+    do imo=1,nbasis
+        if (abs(MOocc(imo)-nint(MOocc(imo)))>1D-3) then
+            istat=1
+            return
+        end if
+        iocc=nint(MOocc(imo))
+        if (iocc==1) then
+            na_out=na_out+1
+        else if (iocc/=0) then
+            istat=1
+            return
+        end if
+    end do
+    do imo=1,nbasis
+        if (abs(MOocc(nbasis+imo)-nint(MOocc(nbasis+imo)))>1D-3) then
+            istat=1
+            return
+        end if
+        iocc=nint(MOocc(nbasis+imo))
+        if (iocc==1) then
+            nb_out=nb_out+1
+        else if (iocc/=0) then
+            istat=1
+            return
+        end if
+    end do
+    allocate(Ca_out(nbasis,na_out),Cb_out(nbasis,nb_out),idxa_out(na_out),idxb_out(nb_out))
+    ia=0
+    do imo=1,nbasis
+        if (nint(MOocc(imo))==1) then
+            ia=ia+1; Ca_out(:,ia)=CObasa(:,imo); idxa_out(ia)=imo
+        end if
+    end do
+    ib=0
+    do imo=1,nbasis
+        if (nint(MOocc(nbasis+imo))==1) then
+            ib=ib+1; Cb_out(:,ib)=CObasb(:,imo); idxb_out(ib)=imo
+        end if
+    end do
+else
+    istat=1
+end if
+end subroutine extract_occ_mo_dyson
+
+end subroutine calc_Dyson
+
+
+
+!!--------- Calculate charge transfer integral (electronic coupling) via POD2L or DIPRO
+! Supports Nfrag >= 2 fragments, closed-shell (wfntype=0) and unrestricted open-shell (wfntype=1),
+! linear dependency (nindbasis < nbasis), automatic degenerate-subspace block Lowdin orthogonalization,
+! both noCP and CP monomer wavefunctions for DIPRO, and exporting POD2L diabatic orbitals to .mwfn
+subroutine calc_transfer_integral
+use defvar
+use util
+implicit real*8 (a-h,o-z)
+
+type :: t_dim_spin
+    real*8,allocatable :: T(:,:),E(:),occ(:) ! T = S * C_D (nbasis_D x nmo_eff_D)
+end type t_dim_spin
+
+type :: t_spin_ti
+    integer :: norb=0,idxH=0,idxL=0
+    real*8,allocatable :: ene(:),iso(:),occ(:),norm(:),gam(:,:),cloc(:,:)
+end type t_spin_ti
+
+type :: t_frag_ti
+    integer :: natm=0,nbas=0,wfntype=0
+    integer,allocatable :: atm(:),bas(:)
+    character(len=200) :: fname=" "
+    type(t_spin_ti) :: s(2)
+end type t_frag_ti
+
+real*8,parameter :: deg_thr_eV=0.05D0
+real*8 :: deg_thr_au,au2meV
+character(len=200) :: fileD_bak,c200tmp
+character(len=2000) :: c2000tmp
+integer :: nfrag,imethod,nspin,nspin_D,nmo_eff_D,ncenter_D,nbasis_D,nshell_D,nprimshell_D,wfntype_D
+integer :: nconn,ifrag,iatm,ibas,ish,isel,ierr,nshow,i1,i2,nrem,itmp,idx,ntmp
+integer,allocatable :: atmfrg(:),assigned(:),tmpidx(:),idxlist1(:)
+integer,allocatable :: atm_idx_D(:),bascen_D(:),bastype_D(:),shtype_D(:),shcen_D(:),shcon_D(:),shprim0_D(:)
+real*8,allocatable :: atm_xyz_D(:,:),primshexp_D(:),primshcoeff_D(:),Sbas_D(:,:)
+type(t_dim_spin) :: dim_s(2)
+type(t_frag_ti),allocatable :: frag(:)
+
+au2meV=au2eV*1000D0
+deg_thr_au=deg_thr_eV/au2eV
+
+write(*,*)
+call menutitle("Charge transfer integral (electronic coupling)",12,2)
+
+! Validate loaded whole-system wavefunction
+if (.not.allocated(CObasa)) then
+    write(*,"(a)") " Error: Loaded file lacks basis function info (.fch/.molden/.mwfn required)!"
+    return
+end if
+if (ifPBC>0) then
+    write(*,"(a)") " Error: Periodic boundary condition (PBC) wavefunction is not supported!"
+    return
+end if
+if (wfntype/=0.and.wfntype/=1) then
+    write(*,"(a)") " Error: Only single-determinant RHF/RKS and UHF/UKS wavefunctions supported!"
+    return
+end if
+nmo_eff_D=get_nmo_eff()
+if (nmo_eff_D<=0.or.all(MOene(1:nmo_eff_D)==0D0)) then
+    write(*,"(a)") " Error: Canonical molecular orbitals with non-zero energies are required!"
+    return
+end if
+if (nmo_eff_D<nbasis) then
+    write(*,"(a,i0,a,i0,a)") " Note: Linear dependency (",nmo_eff_D," active MOs / ",nbasis," basis funcs)."
+end if
+if (.not.allocated(Sbas)) call genSbas_curr
+
+! Snapshot whole-system data so DIPRO monomer loads never disturb complex matrices
+fileD_bak=trim(filename)
+ncenter_D=ncenter; nbasis_D=nbasis; nshell_D=nshell; nprimshell_D=nprimshell; wfntype_D=wfntype
+nspin_D=1; if (wfntype_D==1) nspin_D=2
+
+allocate(atm_idx_D(ncenter_D),atm_xyz_D(3,ncenter_D),bascen_D(nbasis_D),bastype_D(nbasis_D))
+atm_idx_D=a(:)%index
+atm_xyz_D(1,:)=a(:)%x; atm_xyz_D(2,:)=a(:)%y; atm_xyz_D(3,:)=a(:)%z
+bascen_D=bascen(1:nbasis_D); bastype_D=bastype(1:nbasis_D)
+
+allocate(shtype_D(nshell_D),shcen_D(nshell_D),shcon_D(nshell_D),shprim0_D(nshell_D))
+shtype_D=shtype(1:nshell_D); shcen_D=shcen(1:nshell_D); shcon_D=shcon(1:nshell_D)
+itmp=1
+do ish=1,nshell_D
+    shprim0_D(ish)=itmp; itmp=itmp+shcon_D(ish)
+end do
+allocate(primshexp_D(nprimshell_D),primshcoeff_D(nprimshell_D),Sbas_D(nbasis_D,nbasis_D))
+primshexp_D=primshexp(1:nprimshell_D); primshcoeff_D=primshcoeff(1:nprimshell_D)
+Sbas_D=Sbas(1:nbasis_D,1:nbasis_D)
+
+do i1=1,nspin_D
+    allocate(dim_s(i1)%T(nbasis_D,nmo_eff_D),dim_s(i1)%E(nmo_eff_D),dim_s(i1)%occ(nmo_eff_D))
+    if (i1==1) then
+        call dgemm('N','N',nbasis_D,nmo_eff_D,nbasis_D,1D0,Sbas_D,nbasis_D,CObasa,nbasis_D,0D0,dim_s(1)%T,nbasis_D)
+        dim_s(1)%E=MOene(1:nmo_eff_D); dim_s(1)%occ=MOocc(1:nmo_eff_D)
+    else
+        call dgemm('N','N',nbasis_D,nmo_eff_D,nbasis_D,1D0,Sbas_D,nbasis_D,CObasb,nbasis_D,0D0,dim_s(2)%T,nbasis_D)
+        dim_s(2)%E=MOene(nbasis_D+1:nbasis_D+nmo_eff_D); dim_s(2)%occ=MOocc(nbasis_D+1:nbasis_D+nmo_eff_D)
+    end if
+end do
+
+! ===== Step 1: Define fragments (initial stage only) =====
+allocate(atmfrg(ncenter_D),tmpidx(ncenter_D))
+call genconnfrag(atmfrg)
+nconn=maxval(atmfrg)
+write(*,"(/,a,i5,a)") " Detected",nconn," covalently connected molecular fragment(s):"
+nshow=min(nconn,20)
+do ifrag=1,nshow
+    ntmp=0
+    do iatm=1,ncenter_D
+        if (atmfrg(iatm)==ifrag) then; ntmp=ntmp+1; tmpidx(ntmp)=iatm; end if
+    end do
+    call arr2str_2(tmpidx(1:ntmp),c2000tmp)
+    write(*,"('   Molecule',i4,' (',i5,' atoms): ',a)") ifrag,ntmp,trim(c2000tmp)
+end do
+if (nconn>nshow) write(*,"('   ... (',i5,' more fragments omitted)')") nconn-nshow
+
+write(*,*)
+do while(.true.)
+    if (nconn>=2) then
+        write(*,"(a,i0,a)") " Input # of fragments (>=2), ENTER to use all ",nconn," detected (0 to return):"
+    else
+        write(*,"(a)") " Input number of fragments to define (>=2, or 0 to return), e.g. 2:"
+    end if
+    read(*,"(a)") c200tmp; c200tmp=adjustl(c200tmp)
+    if (len_trim(c200tmp)==0) then
+        if (nconn<2) then
+            write(*,"(a)") " Error: Only 1 molecule detected; please input number of fragments >= 2."
+            cycle
+        end if
+        nfrag=nconn
+        allocate(frag(nfrag))
+        do ifrag=1,nfrag
+            ntmp=count(atmfrg==ifrag); frag(ifrag)%natm=ntmp
+            allocate(frag(ifrag)%atm(ntmp))
+            itmp=0
+            do iatm=1,ncenter_D
+                if (atmfrg(iatm)==ifrag) then; itmp=itmp+1; frag(ifrag)%atm(itmp)=iatm; end if
+            end do
+        end do
+        exit
+    end if
+    read(c200tmp,*,iostat=ierr) nfrag
+    if (ierr/=0.or.nfrag<0.or.nfrag==1.or.nfrag>ncenter_D) then
+        write(*,*) "Error: Invalid number of fragments, please input again."
+        cycle
+    end if
+    if (nfrag==0) return
+    allocate(frag(nfrag),assigned(ncenter_D))
+    assigned=0
+    do ifrag=1,nfrag
+        nrem=count(assigned==0)
+        do while(.true.)
+            if (ifrag==nfrag.and.nrem>0) then
+                write(*,"(/,a,i0,a)") " Input atoms of fragment ",ifrag," (e.g. 13-24; ENTER for remaining):"
+            else
+                write(*,"(/,a,i0,a)") " Input atoms of fragment ",ifrag," (e.g. 1-12 or 1,3-6,8):"
+            end if
+            read(*,"(a)") c2000tmp; c2000tmp=adjustl(c2000tmp)
+            if (len_trim(c2000tmp)==0) then
+                if (ifrag==nfrag.and.nrem>0) then
+                    frag(ifrag)%natm=nrem; allocate(frag(ifrag)%atm(nrem))
+                    itmp=0
+                    do iatm=1,ncenter_D
+                        if (assigned(iatm)==0) then; itmp=itmp+1; frag(ifrag)%atm(itmp)=iatm; assigned(iatm)=ifrag; end if
+                    end do
+                    exit
+                end if
+                write(*,*) "Error: Empty input! Please input atom indices."
+                cycle
+            end if
+            call str2arr(trim(c2000tmp),ntmp)
+            if (ntmp<=0.or.ntmp>ncenter_D) then
+                write(*,*) "Error: Invalid atom selection, please input again."
+                cycle
+            end if
+            if (allocated(idxlist1)) deallocate(idxlist1)
+            allocate(idxlist1(ntmp))
+            call str2arr(trim(c2000tmp),ntmp,idxlist1)
+            ierr=0
+            do i1=1,ntmp
+                idx=idxlist1(i1)
+                if (idx<1.or.idx>ncenter_D) then
+                    write(*,"(a,i6,a)") " Error: Atom index",idx," is out of range!"; ierr=1; exit
+                else if (assigned(idx)/=0) then
+                    write(*,"(a,i6,a,i4,a)") " Error: Atom",idx," is already in fragment",assigned(idx),"!"; ierr=1; exit
+                end if
+                do i2=1,i1-1
+                    if (idxlist1(i2)==idx) then
+                        write(*,"(a,i6,a)") " Error: Duplicate atom index",idx,"!"; ierr=1; exit
+                    end if
+                end do
+                if (ierr/=0) exit
+            end do
+            if (ierr/=0) cycle
+            call sorti4(idxlist1)
+            frag(ifrag)%natm=ntmp; allocate(frag(ifrag)%atm(ntmp))
+            frag(ifrag)%atm=idxlist1; assigned(idxlist1)=ifrag
+            exit
+        end do
+    end do
+    if (allocated(idxlist1)) deallocate(idxlist1)
+    deallocate(assigned)
+    exit
+end do
+deallocate(atmfrg,tmpidx)
+
+! Map complex basis functions to each fragment via bascen_D
+ntmp=0
+write(*,"(/,a)") " Fragment summary:"
+do ifrag=1,nfrag
+    itmp=count([(any(frag(ifrag)%atm==bascen_D(ibas)),ibas=1,nbasis_D)])
+    if (itmp==0) then
+        write(*,"(a,i4,a)") " Error: Fragment",ifrag," has no basis functions!"
+        return
+    end if
+    frag(ifrag)%nbas=itmp; allocate(frag(ifrag)%bas(itmp))
+    itmp=0
+    do ibas=1,nbasis_D
+        if (any(frag(ifrag)%atm==bascen_D(ibas))) then; itmp=itmp+1; frag(ifrag)%bas(itmp)=ibas; end if
+    end do
+    ntmp=ntmp+frag(ifrag)%natm
+    call arr2str_2(frag(ifrag)%atm,c2000tmp)
+    write(*,"('  Frag',i3,':',i4,' atoms,',i5,' basis, Z =',f7.1,'  [',a,']')") &
+        ifrag,frag(ifrag)%natm,frag(ifrag)%nbas,sum(a(frag(ifrag)%atm)%charge),trim(c2000tmp)
+end do
+if (ntmp<ncenter_D) then
+    write(*,"(a,i0,a)") " Note: ",ncenter_D-ntmp," unassigned atom(s) act as electrostatic environment."
+end if
+
+! ===== Step 2: Select method, compute, and enter post-processing menu =====
+do while(.true.)
+    write(*,*)
+    write(*,"(a)") " Choose method to calculate charge transfer integral:"
+    write(*,"(a)") " 0 Return"
+    write(*,"(a)") " 1 POD2L (Projection-Operator Diabatization 2 + Lowdin; using current file only, recommended!)"
+    write(*,"(a)") " 2 DIPRO (Dimer Projection; requires wavefunction file of each fragment)"
+    read(*,*) imethod
+    if (imethod==0) return
+    if (imethod/=1.and.imethod/=2) cycle
+
+    call clear_frag_orbdata()
+    if (imethod==1) then
+        call run_POD2L(ierr)
+    else
+        call run_DIPRO(ierr)
+    end if
+    if (ierr==0) exit
+end do
+
+call print_default_results()
+
+do while(.true.)
+    write(*,*)
+    call menutitle("Post-processing menu",10,1)
+    write(*,"(a)") " 0 Return"
+    write(*,"(a)") " 1 Calculate transfer integral between specified orbitals (or subspaces)"
+    write(*,"(a)") " 2 Print frontier transfer integral matrix (HOMO-n ~ LUMO+m)"
+    if (imethod==1) write(*,"(a)") " 3 Export POD2L diabatic orbitals to .mwfn file"
+    read(*,*) isel
+    if (isel==0) then
+        return
+    else if (isel==1) then
+        call post_custom_coupling()
+    else if (isel==2) then
+        call post_frontier_matrix()
+    else if (isel==3.and.imethod==1) then
+        call post_export_pod2l_mwfn(ierr)
+        if (ierr==2) return
+    end if
+end do
+
+contains
+
+integer function get_nmo_eff()
+integer :: jmo
+if (nindbasis>0.and.nindbasis<=nbasis) then
+    get_nmo_eff=nindbasis
+else
+    get_nmo_eff=0
+    do jmo=1,nbasis
+        if (any(CObasa(:,jmo)/=0D0)) get_nmo_eff=jmo
+    end do
+end if
+end function get_nmo_eff
+
+subroutine clear_frag_orbdata()
+integer :: kf,sp
+do kf=1,nfrag
+    do sp=1,2
+        frag(kf)%s(sp)%norb=0; frag(kf)%s(sp)%idxH=0; frag(kf)%s(sp)%idxL=0
+        if (allocated(frag(kf)%s(sp)%ene)) deallocate(frag(kf)%s(sp)%ene)
+        if (allocated(frag(kf)%s(sp)%iso)) deallocate(frag(kf)%s(sp)%iso)
+        if (allocated(frag(kf)%s(sp)%occ)) deallocate(frag(kf)%s(sp)%occ)
+        if (allocated(frag(kf)%s(sp)%norm)) deallocate(frag(kf)%s(sp)%norm)
+        if (allocated(frag(kf)%s(sp)%gam)) deallocate(frag(kf)%s(sp)%gam)
+        if (allocated(frag(kf)%s(sp)%cloc)) deallocate(frag(kf)%s(sp)%cloc)
+    end do
+end do
+end subroutine clear_frag_orbdata
+
+! Symmetric/canonical Lowdin X = S^(-1/2) (dim n x nkeep) for arbitrary symmetric S
+subroutine lowdin_invsqrt(Smat,n,thr,Xmat,nkeep,istat)
+integer,intent(in) :: n
+real*8,intent(in) :: Smat(n,n),thr
+real*8,allocatable,intent(out) :: Xmat(:,:)
+integer,intent(out) :: nkeep,istat
+real*8,allocatable :: W(:,:),U(:,:),sval(:),Uscl(:,:)
+integer :: k,jkeep
+
+istat=0
+allocate(W(n,n),U(n,n),sval(n))
+W=0.5D0*(Smat+transpose(Smat))
+call diagsymat(W,U,sval,istat)
+if (istat/=0) return
+nkeep=count(sval>thr)
+if (nkeep==0) then; istat=2; return; end if
+if (nkeep==n) then
+    allocate(Uscl(n,n),Xmat(n,n))
+    do k=1,n
+        Uscl(:,k)=U(:,k)/dsqrt(sval(k))
+    end do
+    call dgemm('N','T',n,n,n,1D0,Uscl,n,U,n,0D0,Xmat,n)
+else
+    allocate(Xmat(n,nkeep))
+    jkeep=0
+    do k=1,n
+        if (sval(k)>thr) then
+            jkeep=jkeep+1; Xmat(:,jkeep)=U(:,k)/dsqrt(sval(k))
+        end if
+    end do
+end if
+end subroutine lowdin_invsqrt
+
+! POD2L: block-diagonalize H_KS within each fragment's local orthogonal AO basis
+subroutine run_POD2L(istat)
+integer,intent(out) :: istat
+integer :: sp,kf,nb,nk,k,j,iH
+real*8 :: occmax,focc
+logical :: has_partial
+real*8,allocatable :: Tscl(:,:),Hks(:,:),Hff(:,:),Sff(:,:),Xf(:,:),tmp1(:,:),Htil(:,:),Ctil(:,:),Tsub(:,:)
+
+istat=0
+write(*,"(/,a)") " Original paper of POD2L: J. Chem. Theory Comput. 16, 7431-7443 (2020)"
+write(*,"(/,a)") " Running POD2L block-diagonalization..."
+
+nspin=nspin_D
+allocate(Tscl(nbasis_D,nmo_eff_D),Hks(nbasis_D,nbasis_D))
+
+do sp=1,nspin
+    occmax=2D0; if (wfntype_D==1) occmax=1D0
+    do k=1,nmo_eff_D
+        Tscl(:,k)=dim_s(sp)%T(:,k)*dim_s(sp)%E(k)
+    end do
+    call dgemm('N','T',nbasis_D,nbasis_D,nmo_eff_D,1D0,Tscl,nbasis_D,dim_s(sp)%T,nbasis_D,0D0,Hks,nbasis_D)
+    Hks=0.5D0*(Hks+transpose(Hks))
+
+    do kf=1,nfrag
+        nb=frag(kf)%nbas
+        allocate(Hff(nb,nb),Sff(nb,nb))
+        Hff=Hks(frag(kf)%bas,frag(kf)%bas)
+        Sff=Sbas_D(frag(kf)%bas,frag(kf)%bas)
+        call lowdin_invsqrt(Sff,nb,1D-7,Xf,nk,istat)
+        if (istat/=0) then
+            write(*,"(a,i4,a)") " Error: Overlap orthogonalization failed for fragment",kf,"!"
+            deallocate(Hff,Sff); return
+        end if
+        if (nk<nb) write(*,"(a,i4,a,i5,a)") " Note: Fragment",kf," dropped",nb-nk," near-singular intra-fragment AOs."
+
+        frag(kf)%s(sp)%norb=nk
+        allocate(frag(kf)%s(sp)%ene(nk),frag(kf)%s(sp)%occ(nk),frag(kf)%s(sp)%norm(nk), &
+            frag(kf)%s(sp)%gam(nk,nmo_eff_D),frag(kf)%s(sp)%cloc(nb,nk))
+        allocate(tmp1(nk,nb),Htil(nk,nk),Ctil(nk,nk),Tsub(nb,nmo_eff_D))
+
+        call dgemm('T','N',nk,nb,nb,1D0,Xf,nb,Hff,nb,0D0,tmp1,nk)
+        call dgemm('N','N',nk,nk,nb,1D0,tmp1,nk,Xf,nb,0D0,Htil,nk)
+        Htil=0.5D0*(Htil+transpose(Htil))
+        call diagsymat(Htil,Ctil,frag(kf)%s(sp)%ene,istat)
+        if (istat/=0) then
+            write(*,"(a,i4,a)") " Error: Local Hamiltonian diagonalization failed for fragment",kf,"!"
+            deallocate(Hff,Sff,Xf,tmp1,Htil,Ctil,Tsub); return
+        end if
+        call dgemm('N','N',nb,nk,nk,1D0,Xf,nb,Ctil,nk,0D0,frag(kf)%s(sp)%cloc,nb)
+
+        Tsub=dim_s(sp)%T(frag(kf)%bas,:)
+        call dgemm('T','N',nk,nmo_eff_D,nb,1D0,frag(kf)%s(sp)%cloc,nb,Tsub,nb,0D0,frag(kf)%s(sp)%gam,nk)
+
+        has_partial=.false.
+        do j=1,nk
+            frag(kf)%s(sp)%occ(j)=sum(dim_s(sp)%occ*frag(kf)%s(sp)%gam(j,:)**2)
+            frag(kf)%s(sp)%norm(j)=sum(frag(kf)%s(sp)%gam(j,:)**2)
+            focc=frag(kf)%s(sp)%occ(j)/occmax
+            if (focc>=0.25D0.and.focc<0.75D0) has_partial=.true.
+        end do
+        iH=0
+        do j=nk,1,-1
+            focc=frag(kf)%s(sp)%occ(j)/occmax
+            if ((has_partial.and.focc>=0.25D0).or.(.not.has_partial.and.focc>=0.5D0)) then
+                iH=j; exit
+            end if
+        end do
+        if (has_partial.and.iH>0) then
+            write(*,"(a,i0,a,i0,a,f6.3,a)") " Note: Partial occ on frag ",kf," (orb ",iH,", occ=", &
+                frag(kf)%s(sp)%occ(iH),"); set as HOMO/SOMO."
+        end if
+        frag(kf)%s(sp)%idxH=iH
+        frag(kf)%s(sp)%idxL=0; if (iH<nk) frag(kf)%s(sp)%idxL=iH+1
+
+        deallocate(Hff,Sff,Xf,tmp1,Htil,Ctil,Tsub)
+    end do
+end do
+deallocate(Tscl,Hks)
+end subroutine run_POD2L
+
+! DIPRO: load each fragment wavefunction (auto noCP/CP), validate, project onto complex MOs, restore complex
+subroutine run_DIPRO(istat)
+integer,intent(out) :: istat
+integer :: kf,jf,sp,sd,nmo_m,nb_m,im,id,j,k,sh_m,sh_d,ib_d,icnt,nsh_m,nsh_d,p0_m,p0_d,nshc
+integer,allocatable :: map_atm(:),map_bas(:),used_atm(:),shprim0_m(:),shlist_m(:),shlist_d(:)
+real*8 :: dist2,bestd2,eH,eL
+real*8,allocatable :: Tsub(:,:)
+character(len=200) :: fpath
+
+istat=0
+write(*,"(/,a)") " Citation of DIPRO method: Phys. Chem. Chem. Phys., 12, 11103-11113 (2010)"
+
+do kf=1,nfrag
+    do while(.true.)
+        write(*,"(/,a,i0)") " Input wavefunction path of fragment ",kf
+        write(*,*) "e.g. D:\test\mono.fch. Input 0 can return"
+        read(*,"(a)") fpath
+        call remove_quotemark(fpath); fpath=adjustl(fpath)
+        if (trim(fpath)=="0") then; istat=1; return; end if
+        inquire(file=trim(fpath),exist=alive)
+        if (alive) then; frag(kf)%fname=trim(fpath); exit; end if
+        write(*,*) "Error: File not found, please input again"
+    end do
+end do
+
+nspin=nspin_D
+do kf=1,nfrag
+    write(*,"(/,a,i4,a)") " Loading fragment",kf," wavefunction: "//trim(frag(kf)%fname)
+    call dealloall(0)
+    call readinfile(trim(frag(kf)%fname),1)
+    if (.not.allocated(CObasa).or.ifPBC>0.or.(wfntype/=0.and.wfntype/=1)) then
+        write(*,"(a,i0,a)") " Error: Fragment ",kf," must be non-PBC single-det (R/U) with basis info!"
+        istat=1; goto 800
+    end if
+    frag(kf)%wfntype=wfntype
+    nmo_m=get_nmo_eff(); nb_m=nbasis
+    if (nmo_m<=0) then
+        write(*,"(a,i4,a)") " Error: No valid MOs found in fragment",kf,"!"; istat=1; goto 800
+    end if
+
+    allocate(shprim0_m(nshell),map_bas(nb_m))
+    icnt=1
+    do sh_m=1,nshell
+        shprim0_m(sh_m)=icnt; icnt=icnt+shcon(sh_m)
+    end do
+    map_bas=0
+
+    if (ncenter==frag(kf)%natm) then
+        ! Standard noCP monomer: match atoms by element + coordinates and verify shells/basis
+        if (nb_m/=frag(kf)%nbas) then
+            write(*,"(a,i4,a,i6,a,i6,a)") " Error: Fragment",kf," has",nb_m," AOs, complex has",frag(kf)%nbas," on those atoms!"
+            deallocate(shprim0_m,map_bas); istat=1; goto 800
+        end if
+        allocate(map_atm(ncenter),used_atm(frag(kf)%natm))
+        used_atm=0
+        do im=1,ncenter
+            bestd2=1D99; k=0
+            do j=1,frag(kf)%natm
+                if (used_atm(j)/=0.or.a(im)%index/=atm_idx_D(frag(kf)%atm(j))) cycle
+                dist2=(a(im)%x-atm_xyz_D(1,frag(kf)%atm(j)))**2 + &
+                      (a(im)%y-atm_xyz_D(2,frag(kf)%atm(j)))**2 + &
+                      (a(im)%z-atm_xyz_D(3,frag(kf)%atm(j)))**2
+                if (dist2<bestd2) then; bestd2=dist2; k=j; end if
+            end do
+            if (k==0.or.bestd2>=1D-6) then
+                write(*,"(a,i0,a,i0,a)") " Error: Coords/element of frag ",kf," atom ",im," mismatch complex!"
+                if (k>0) write(*,"(a,f10.5,a)") "        Nearest deviation =",dsqrt(bestd2)*b2a," Angstrom."
+                write(*,"(a)") "        Hint: Use identical unrotated coords (NoSymm in Gaussian)."
+                deallocate(map_atm,used_atm,shprim0_m,map_bas); istat=1; goto 800
+            end if
+            used_atm(k)=1; map_atm(im)=frag(kf)%atm(k)
+        end do
+
+        do im=1,ncenter
+            id=map_atm(im)
+            nsh_m=count(shcen(1:nshell)==im); nsh_d=count(shcen_D==id)
+            if (nsh_m/=nsh_d) then
+                write(*,"(a,i4,a,i5,a)") " Error: Basis shell count mismatch on fragment",kf," atom",im,"!"
+                deallocate(map_atm,used_atm,shprim0_m,map_bas); istat=1; goto 800
+            end if
+            allocate(shlist_m(nsh_m),shlist_d(nsh_d))
+            shlist_m=pack([(j,j=1,nshell)],shcen(1:nshell)==im)
+            shlist_d=pack([(j,j=1,nshell_D)],shcen_D==id)
+            do k=1,nsh_m
+                sh_m=shlist_m(k); sh_d=shlist_d(k)
+                p0_m=shprim0_m(sh_m); p0_d=shprim0_D(sh_d); nshc=shcon(sh_m)
+                if (shtype(sh_m)/=shtype_D(sh_d).or.shcon(sh_m)/=shcon_D(sh_d) &
+                    .or.maxval(abs(primshexp(p0_m:p0_m+nshc-1)-primshexp_D(p0_d:p0_d+nshc-1)))>1D-5 &
+                    .or.maxval(abs(primshcoeff(p0_m:p0_m+nshc-1)-primshcoeff_D(p0_d:p0_d+nshc-1)))>1D-5) then
+                    write(*,"(a,i4,a,i5,a)") " Error: Basis set mismatch on fragment",kf," atom",im,"!"
+                    deallocate(shlist_m,shlist_d,map_atm,used_atm,shprim0_m,map_bas); istat=1; goto 800
+                end if
+            end do
+            deallocate(shlist_m,shlist_d)
+            ib_d=0
+            do j=1,nb_m
+                if (bascen(j)/=im) cycle
+                do
+                    ib_d=ib_d+1
+                    if (ib_d>nbasis_D) exit
+                    if (bascen_D(ib_d)==id) exit
+                end do
+                if (ib_d>nbasis_D.or.bastype(j)/=bastype_D(ib_d)) then
+                    write(*,"(a,i4,a,i5,a)") " Error: Basis ordering mismatch on fragment",kf," atom",im,"!"
+                    deallocate(map_atm,used_atm,shprim0_m,map_bas); istat=1; goto 800
+                end if
+                map_bas(j)=ib_d
+            end do
+        end do
+        deallocate(map_atm,used_atm)
+
+    else if (ncenter==ncenter_D.and.nb_m==nbasis_D) then
+        ! Counterpoise (CP) monomer with ghost atoms
+        write(*,"(a,i4,a)") "   Detected counterpoise (CP) basis set for fragment",kf,"."
+        if (any(a(:)%index/=atm_idx_D.and.a(:)%index/=0) &
+            .or.maxval(abs(a(:)%x-atm_xyz_D(1,:)))>1D-3 &
+            .or.maxval(abs(a(:)%y-atm_xyz_D(2,:)))>1D-3 &
+            .or.maxval(abs(a(:)%z-atm_xyz_D(3,:)))>1D-3 &
+            .or.nshell/=nshell_D.or.nprimshell/=nprimshell_D &
+            .or.any(shtype(1:nshell)/=shtype_D).or.any(shcen(1:nshell)/=shcen_D).or.any(shcon(1:nshell)/=shcon_D) &
+            .or.maxval(abs(primshexp(1:nprimshell)-primshexp_D))>1D-5 &
+            .or.maxval(abs(primshcoeff(1:nprimshell)-primshcoeff_D))>1D-5) then
+            write(*,"(a,i4,a)") " Error: Geometry or basis mismatch in CP fragment",kf,"!"
+            deallocate(shprim0_m,map_bas); istat=1; goto 800
+        end if
+        map_bas=[(j,j=1,nbasis_D)]
+    else
+        write(*,"(a,i4,a,i5,a,i5,a,i5,a)") " Error: Fragment",kf," has",ncenter," atoms, expected", &
+            frag(kf)%natm," (noCP) or",ncenter_D," (CP)!"
+        deallocate(shprim0_m,map_bas); istat=1; goto 800
+    end if
+    deallocate(shprim0_m)
+
+    ! Promote to unrestricted mode if this monomer is open-shell while previous ones were closed-shell
+    if (wfntype==1.and.nspin==1) then
+        nspin=2
+        do jf=1,kf-1
+            frag(jf)%s(1)%occ=0.5D0*frag(jf)%s(1)%occ
+            frag(jf)%s(2)=frag(jf)%s(1)
+        end do
+    end if
+
+    allocate(Tsub(nb_m,nmo_eff_D))
+    do sp=1,nspin
+        sd=min(sp,nspin_D)
+        Tsub=dim_s(sd)%T(map_bas,:)
+        frag(kf)%s(sp)%norb=nmo_m
+        allocate(frag(kf)%s(sp)%ene(nmo_m),frag(kf)%s(sp)%iso(nmo_m),frag(kf)%s(sp)%occ(nmo_m), &
+            frag(kf)%s(sp)%norm(nmo_m),frag(kf)%s(sp)%gam(nmo_m,nmo_eff_D))
+        if (sp==2.and.wfntype==1) then
+            call dgemm('T','N',nmo_m,nmo_eff_D,nb_m,1D0,CObasb,nb_m,Tsub,nb_m,0D0,frag(kf)%s(sp)%gam,nmo_m)
+            frag(kf)%s(sp)%iso=MOene(nb_m+1:nb_m+nmo_m); frag(kf)%s(sp)%occ=MOocc(nb_m+1:nb_m+nmo_m)
+        else
+            call dgemm('T','N',nmo_m,nmo_eff_D,nb_m,1D0,CObasa,nb_m,Tsub,nb_m,0D0,frag(kf)%s(sp)%gam,nmo_m)
+            frag(kf)%s(sp)%iso=MOene(1:nmo_m)
+            if (nspin==2.and.wfntype==0) then
+                frag(kf)%s(sp)%occ=0.5D0*MOocc(1:nmo_m)
+            else
+                frag(kf)%s(sp)%occ=MOocc(1:nmo_m)
+            end if
+        end if
+        eH=-1D99; eL=1D99
+        frag(kf)%s(sp)%idxH=0; frag(kf)%s(sp)%idxL=0
+        do j=1,nmo_m
+            frag(kf)%s(sp)%ene(j)=sum(dim_s(sd)%E*frag(kf)%s(sp)%gam(j,:)**2)
+            frag(kf)%s(sp)%norm(j)=sum(frag(kf)%s(sp)%gam(j,:)**2)
+            if (frag(kf)%s(sp)%occ(j)>0.5D0) then
+                if (frag(kf)%s(sp)%iso(j)>=eH) then; eH=frag(kf)%s(sp)%iso(j); frag(kf)%s(sp)%idxH=j; end if
+            else
+                if (frag(kf)%s(sp)%iso(j)<eL) then; eL=frag(kf)%s(sp)%iso(j); frag(kf)%s(sp)%idxL=j; end if
+            end if
+        end do
+    end do
+    deallocate(Tsub,map_bas)
+
+    if (frag(kf)%s(1)%idxH>0) then
+        if (abs(frag(kf)%s(1)%norm(frag(kf)%s(1)%idxH)-1D0)>1D-2) then
+            write(*,"(a,i4,a,f10.6,a)") " Warning: Projection norm ||gamma||^2 of fragment",kf, &
+                " HOMO is",frag(kf)%s(1)%norm(frag(kf)%s(1)%idxH)," (deviates from 1.0)!"
+        end if
+    end if
+end do
+
+800 continue
+write(*,"(/,a)") " Reloading initial complex wavefunction "//trim(fileD_bak)//"..."
+call dealloall(0)
+call readinfile(trim(fileD_bak),1)
+filename=trim(fileD_bak)
+if (.not.allocated(Sbas)) call genSbas_curr
+end subroutine run_DIPRO
+
+! Build (n1+n2) x (n1+n2) subspace Hamiltonian and overlap matrices for fragments f1, f2
+subroutine build_subspace_HS(f1,f2,sp,idx1,n1,idx2,n2,Hsub,Ssub)
+integer,intent(in) :: f1,f2,sp,n1,n2,idx1(n1),idx2(n2)
+real*8,intent(out) :: Hsub(n1+n2,n1+n2),Ssub(n1+n2,n1+n2)
+integer :: i,j,ntot,sd,nb1,nb2
+real*8,allocatable :: G1(:,:),G2(:,:),C1(:,:),C2(:,:),S12_ao(:,:),tmp(:,:)
+
+ntot=n1+n2; sd=min(sp,nspin_D)
+Hsub=0D0; Ssub=0D0
+allocate(G1(n1,nmo_eff_D),G2(n2,nmo_eff_D))
+G1=frag(f1)%s(sp)%gam(idx1,:)
+G2=frag(f2)%s(sp)%gam(idx2,:)
+
+do i=1,n1
+    do j=1,n2
+        Hsub(i,n1+j)=sum(G1(i,:)*dim_s(sd)%E*G2(j,:))
+        Hsub(n1+j,i)=Hsub(i,n1+j)
+    end do
+end do
+
+if (imethod==1) then
+    do i=1,n1; Hsub(i,i)=frag(f1)%s(sp)%ene(idx1(i)); Ssub(i,i)=1D0; end do
+    do j=1,n2; Hsub(n1+j,n1+j)=frag(f2)%s(sp)%ene(idx2(j)); Ssub(n1+j,n1+j)=1D0; end do
+    nb1=frag(f1)%nbas; nb2=frag(f2)%nbas
+    allocate(C1(nb1,n1),C2(nb2,n2),S12_ao(nb1,nb2),tmp(n1,nb2))
+    C1=frag(f1)%s(sp)%cloc(:,idx1); C2=frag(f2)%s(sp)%cloc(:,idx2)
+    S12_ao=Sbas_D(frag(f1)%bas,frag(f2)%bas)
+    call dgemm('T','N',n1,nb2,nb1,1D0,C1,nb1,S12_ao,nb1,0D0,tmp,n1)
+    call dgemm('N','N',n1,n2,nb2,1D0,tmp,n1,C2,nb2,0D0,Ssub(1:n1,n1+1:ntot),n1)
+    Ssub(n1+1:ntot,1:n1)=transpose(Ssub(1:n1,n1+1:ntot))
+    deallocate(C1,C2,S12_ao,tmp)
+else
+    do i=1,n1
+        do j=i,n1
+            Hsub(i,j)=sum(G1(i,:)*dim_s(sd)%E*G1(j,:)); Ssub(i,j)=sum(G1(i,:)*G1(j,:))
+            Hsub(j,i)=Hsub(i,j); Ssub(j,i)=Ssub(i,j)
+        end do
+    end do
+    do i=1,n2
+        do j=i,n2
+            Hsub(n1+i,n1+j)=sum(G2(i,:)*dim_s(sd)%E*G2(j,:)); Ssub(n1+i,n1+j)=sum(G2(i,:)*G2(j,:))
+            Hsub(n1+j,n1+i)=Hsub(n1+i,n1+j); Ssub(n1+j,n1+i)=Ssub(n1+i,n1+j)
+        end do
+    end do
+    do i=1,n1
+        do j=1,n2
+            Ssub(i,n1+j)=sum(G1(i,:)*G2(j,:)); Ssub(n1+j,i)=Ssub(i,n1+j)
+        end do
+    end do
+end if
+deallocate(G1,G2)
+end subroutine build_subspace_HS
+
+! Symmetric Lowdin orthogonalization: H_eff = S^(-1/2) * H * S^(-1/2)
+subroutine eval_lowdin_subspace(Hsub,Ssub,n1,n2,Heff,Sinvsqrt,sv,Jeff_12,Jeff_21,Jrss,istat)
+integer,intent(in) :: n1,n2
+real*8,intent(in) :: Hsub(n1+n2,n1+n2),Ssub(n1+n2,n1+n2)
+real*8,intent(out) :: Heff(n1+n2,n1+n2),Sinvsqrt(n1+n2,n1+n2),sv(min(n1,n2)),Jeff_12,Jeff_21,Jrss
+integer,intent(out) :: istat
+integer :: ntot,nkeep
+real*8 :: frob2
+real*8,allocatable :: Xtmp(:,:),tmp(:,:),Jblk(:,:),Usvd(:,:),Vsvd(:,:)
+
+ntot=n1+n2
+Heff=0D0; Sinvsqrt=0D0; sv=0D0; Jeff_12=0D0; Jeff_21=0D0; Jrss=0D0
+call lowdin_invsqrt(Ssub,ntot,1D-8,Xtmp,nkeep,istat)
+if (istat/=0.or.nkeep/=ntot) then
+    istat=1; if (allocated(Xtmp)) deallocate(Xtmp); return
+end if
+Sinvsqrt=Xtmp; deallocate(Xtmp)
+
+allocate(tmp(ntot,ntot),Jblk(n1,n2))
+call dgemm('N','N',ntot,ntot,ntot,1D0,Sinvsqrt,ntot,Hsub,ntot,0D0,tmp,ntot)
+call dgemm('N','N',ntot,ntot,ntot,1D0,tmp,ntot,Sinvsqrt,ntot,0D0,Heff,ntot)
+Heff=0.5D0*(Heff+transpose(Heff))
+Jblk=Heff(1:n1,n1+1:ntot)
+frob2=sum(Jblk**2)
+Jrss=dsqrt(frob2); Jeff_12=dsqrt(frob2/dble(n1)); Jeff_21=dsqrt(frob2/dble(n2))
+if (min(n1,n2)==1) then
+    sv(1)=Jrss
+else
+    allocate(Usvd(n1,n1),Vsvd(n2,n2))
+    call SVDmat(1,Jblk,Usvd,Vsvd,sv,istat)
+    deallocate(Usvd,Vsvd)
+end if
+deallocate(tmp,Jblk)
+end subroutine eval_lowdin_subspace
+
+! Collect near-degenerate orbitals within deg_thr_au of iref on same occ/vir side
+subroutine find_deg_subspace(kf,sp,iref,is_occ,idx_out,ng)
+integer,intent(in) :: kf,sp,iref
+logical,intent(in) :: is_occ
+integer,allocatable,intent(out) :: idx_out(:)
+integer,intent(out) :: ng
+integer :: j,jmin,jmax,norb_f,icnt
+real*8 :: eref,ej
+
+norb_f=frag(kf)%s(sp)%norb
+if (iref<=0.or.iref>norb_f) then; ng=0; allocate(idx_out(0)); return; end if
+if (imethod==2) then; eref=frag(kf)%s(sp)%iso(iref); else; eref=frag(kf)%s(sp)%ene(iref); end if
+if (is_occ) then
+    jmin=1; jmax=max(frag(kf)%s(sp)%idxH,iref)
+else
+    jmin=min(max(frag(kf)%s(sp)%idxL,1),iref); jmax=norb_f
+end if
+ng=0
+do j=jmin,jmax
+    if (imethod==2) then; ej=frag(kf)%s(sp)%iso(j); else; ej=frag(kf)%s(sp)%ene(j); end if
+    if (abs(ej-eref)<=deg_thr_au) ng=ng+1
+end do
+allocate(idx_out(ng))
+icnt=0
+do j=jmin,jmax
+    if (imethod==2) then; ej=frag(kf)%s(sp)%iso(j); else; ej=frag(kf)%s(sp)%ene(j); end if
+    if (abs(ej-eref)<=deg_thr_au) then; icnt=icnt+1; idx_out(icnt)=j; end if
+end do
+end subroutine find_deg_subspace
+
+character(len=5) function orb_rel_label(iorb,iH,iL)
+integer,intent(in) :: iorb,iH,iL
+character(len=16) :: buf
+if (iH>0.and.iorb==iH) then
+    orb_rel_label="H    "
+else if (iL>0.and.iorb==iL) then
+    orb_rel_label="L    "
+else if (iH>0.and.iorb<iH) then
+    write(buf,"('H-',i0)") iH-iorb; orb_rel_label=buf(1:5)
+else if (iL>0.and.iorb>iL) then
+    write(buf,"('L+',i0)") iorb-iL; orb_rel_label=buf(1:5)
+else
+    write(buf,"(i0)") iorb; orb_rel_label=buf(1:5)
+end if
+end function orb_rel_label
+
+subroutine print_one_pair(f1,f2,sp,o1,o2,H2,S2,Heff2)
+integer,intent(in) :: f1,f2,sp,o1,o2
+real*8,intent(in) :: H2(2,2),S2(2,2),Heff2(2,2)
+write(*,"('  Orbitals          : Frag',i2,' orb',i4,' (',a,') <--> Frag',i2,' orb',i4,' (',a,')')") &
+    f1,o1,trim(orb_rel_label(o1,frag(f1)%s(sp)%idxH,frag(f1)%s(sp)%idxL)), &
+    f2,o2,trim(orb_rel_label(o2,frag(f2)%s(sp)%idxH,frag(f2)%s(sp)%idxL))
+write(*,"('  Raw site energies : e_1 =',f10.4,' eV,  e_2 =',f10.4,' eV')") H2(1,1)*au2eV,H2(2,2)*au2eV
+write(*,"('  Raw coupling/ovlp : J_12 =',f11.4,' meV,  S_12 =',f10.6)") H2(1,2)*au2meV,S2(1,2)
+write(*,"('  Eff. site energies: e_1^eff =',f10.4,' eV,  e_2^eff =',f10.4,' eV')") Heff2(1,1)*au2eV,Heff2(2,2)*au2eV
+write(*,"('  Site energy diff. : Delta_e =',f11.4,' meV  (',f9.4,' eV)')") &
+    (Heff2(1,1)-Heff2(2,2))*au2meV,(Heff2(1,1)-Heff2(2,2))*au2eV
+write(*,"('  J_eff (signed)    :',f12.4,' meV')") Heff2(1,2)*au2meV
+write(*,"('  |J_eff|           :',f12.4,' meV |',f10.6,' eV |',f12.8,' a.u.')") &
+    abs(Heff2(1,2))*au2meV,abs(Heff2(1,2))*au2eV,abs(Heff2(1,2))
+end subroutine print_one_pair
+
+subroutine print_subspace_report(f1,f2,sp,idx1,n1,idx2,n2,Heff,sv,Jeff12,Jeff21,Jrss)
+integer,intent(in) :: f1,f2,sp,n1,n2,idx1(n1),idx2(n2)
+real*8,intent(in) :: Heff(n1+n2,n1+n2),sv(min(n1,n2)),Jeff12,Jeff21,Jrss
+integer :: i,j
+write(*,"('  Block-Lowdin J_eff matrix [meV] (rows: Frag',i2,', cols: Frag',i2,'):')") f1,f2
+write(*,"(10x,100(i6,1x,a5))") (idx2(j),orb_rel_label(idx2(j),frag(f2)%s(sp)%idxH,frag(f2)%s(sp)%idxL),j=1,n2)
+do i=1,n1
+    write(*,"(i5,1x,a4,100f12.4)") idx1(i),orb_rel_label(idx1(i),frag(f1)%s(sp)%idxH,frag(f1)%s(sp)%idxL), &
+        (Heff(i,n1+j)*au2meV,j=1,n2)
+end do
+write(*,"('  Principal couplings (SVD) [meV]:',4f10.4)") sv(1:min(min(n1,n2),10))*au2meV
+write(*,"('  State-avg J_eff (1->2):',f11.4,' meV |',f10.6,' eV')") Jeff12*au2meV,Jeff12*au2eV
+if (n1/=n2) write(*,"('  State-avg J_eff (2->1):',f11.4,' meV |',f10.6,' eV')") Jeff21*au2meV,Jeff21*au2eV
+write(*,"('  Root-sum-square J_RSS :',f11.4,' meV |',f10.6,' eV')") Jrss*au2meV,Jrss*au2eV
+end subroutine print_subspace_report
+
+! Print default summary for all fragments and pairs
+subroutine print_default_results()
+integer :: sp,kf,f1,f2,j,j1,j2,iH,iL,nwin,g1,g2,istat,o1,o2
+integer,allocatable :: sub1(:),sub2(:)
+real*8 :: H2(2,2),S2(2,2),Heff2(2,2),X2(2,2),sv1(1),Jeff12,Jeff21,Jrss
+real*8,allocatable :: Hsub(:,:),Ssub(:,:),Heff(:,:),Xsub(:,:),sv(:)
+character(len=24) :: spintag,mname
+
+mname="POD2L"; if (imethod==2) mname="DIPRO"
+nwin=2; if (nfrag>3) nwin=1
+
+do sp=1,nspin
+    if (nspin==1) then; spintag="Restricted (Alpha&Beta)"
+    else if (sp==1) then; spintag="Alpha spin"
+    else; spintag="Beta spin"
+    end if
+    write(*,*)
+    call menutitle(trim(mname)//" Results ["//trim(spintag)//"]",12,1)
+
+    do kf=1,nfrag
+        iH=frag(kf)%s(sp)%idxH; iL=frag(kf)%s(sp)%idxL
+        j1=max(1,iH-nwin); if (iH<=0) j1=1
+        j2=min(frag(kf)%s(sp)%norb,max(iL,iH+1)+nwin)
+        write(*,"(/,' Fragment',i3,' frontier orbitals (HOMO =',i5,', LUMO =',i5,'):')") kf,iH,iL
+        if (imethod==1) then
+            write(*,"(a)") "    Orb  Label   Site_E(eV)    Proj.Occ   ||gamma||^2"
+            do j=j1,j2
+                write(*,"(i7,2x,a5,f13.4,f11.4,f13.6)") j,orb_rel_label(j,iH,iL), &
+                    frag(kf)%s(sp)%ene(j)*au2eV,frag(kf)%s(sp)%occ(j),frag(kf)%s(sp)%norm(j)
+            end do
+        else
+            write(*,"(a)") "    Orb  Label   Iso_E(eV)    Site_E(eV)     Occ    ||gamma||^2"
+            do j=j1,j2
+                write(*,"(i7,2x,a5,2f13.4,f9.3,f13.6)") j,orb_rel_label(j,iH,iL), &
+                    frag(kf)%s(sp)%iso(j)*au2eV,frag(kf)%s(sp)%ene(j)*au2eV, &
+                    frag(kf)%s(sp)%occ(j),frag(kf)%s(sp)%norm(j)
+            end do
+        end if
+    end do
+
+    do j=1,2
+        write(*,*)
+        if (j==1) then; call menutitle("Hole Transfer Integral (HOMO - HOMO)",8,1)
+        else;           call menutitle("Electron Transfer Integral (LUMO - LUMO)",8,1)
+        end if
+        if (nfrag>2) write(*,"(a)") " Pair   J_raw(meV)     S_12   e1_eff(eV) e2_eff(eV)  J_eff(meV) |J_eff|(eV)"
+        do f1=1,nfrag-1
+            do f2=f1+1,nfrag
+                if (j==1) then; o1=frag(f1)%s(sp)%idxH; o2=frag(f2)%s(sp)%idxH
+                else;           o1=frag(f1)%s(sp)%idxL; o2=frag(f2)%s(sp)%idxL
+                end if
+                if (o1<=0.or.o2<=0) then
+                    if (nfrag==2) then; write(*,"(a)") "  Not available (missing occupied/virtual orbital)."
+                    else; write(*,"(' ',i2,'-',i2,'  (not available)')") f1,f2; end if
+                    cycle
+                end if
+                call build_subspace_HS(f1,f2,sp,[o1],1,[o2],1,H2,S2)
+                call eval_lowdin_subspace(H2,S2,1,1,Heff2,X2,sv1,Jeff12,Jeff21,Jrss,istat)
+                if (istat/=0) then
+                    write(*,"('  Pair',i2,'-',i2,': Lowdin orthogonalization failed (|S| ~ 1).')") f1,f2
+                    cycle
+                end if
+                if (nfrag==2) then
+                    call print_one_pair(f1,f2,sp,o1,o2,H2,S2,Heff2)
+                else
+                    write(*,"(' ',i2,'-',i2,f12.4,f11.6,2f11.4,f12.4,f12.6)") f1,f2, &
+                        H2(1,2)*au2meV,S2(1,2),Heff2(1,1)*au2eV,Heff2(2,2)*au2eV, &
+                        Heff2(1,2)*au2meV,abs(Heff2(1,2))*au2eV
+                end if
+                call find_deg_subspace(f1,sp,o1,(j==1),sub1,g1)
+                call find_deg_subspace(f2,sp,o2,(j==1),sub2,g2)
+                if (g1>1.or.g2>1) then
+                    allocate(Hsub(g1+g2,g1+g2),Ssub(g1+g2,g1+g2),Heff(g1+g2,g1+g2),Xsub(g1+g2,g1+g2),sv(min(g1,g2)))
+                    call build_subspace_HS(f1,f2,sp,sub1,g1,sub2,g2,Hsub,Ssub)
+                    call eval_lowdin_subspace(Hsub,Ssub,g1,g2,Heff,Xsub,sv,Jeff12,Jeff21,Jrss,istat)
+                    if (istat==0) then
+                        if (nfrag==2) then
+                            write(*,"(/,'  * Near-degenerate subspace (<=',f4.2,' eV): Frag 1 (',i0,') x Frag 2 (',i0,')')") &
+                                deg_thr_eV,g1,g2
+                            call print_subspace_report(f1,f2,sp,sub1,g1,sub2,g2,Heff,sv,Jeff12,Jeff21,Jrss)
+                        else
+                            write(*,"('  [Deg ',i0,'x',i0,' <=',f4.2,' eV] J_eff(1->2)=',f9.3,' meV, J_RSS=',f9.3,' meV')") &
+                                g1,g2,deg_thr_eV,Jeff12*au2meV,Jrss*au2meV
+                            write(*,"('  SVD couplings [meV]:',5f10.3)") sv(1:min(min(g1,g2),10))*au2meV
+                        end if
+                    end if
+                    deallocate(Hsub,Ssub,Heff,Xsub,sv)
+                end if
+                deallocate(sub1,sub2)
+            end do
+        end do
+    end do
+end do
+end subroutine print_default_results
+
+! Parse orbital selection string for one fragment: supports integers, ranges ("20-21", "h-1:h"), and h/l labels
+subroutine parse_frag_orbsel(inpstr,iH,iL,norb_f,idx_out,nsel,istat)
+character(len=*),intent(in) :: inpstr
+integer,intent(in) :: iH,iL,norb_f
+integer,allocatable,intent(out) :: idx_out(:)
+integer,intent(out) :: nsel,istat
+character(len=200) :: s,tok
+integer :: pos1,pos2,icol,idash,v1,v2,k,cap
+integer,allocatable :: buf(:)
+
+istat=0; nsel=0; s=adjustl(inpstr)
+call struc2lc(s)
+if (len_trim(s)==0) then; istat=1; allocate(idx_out(0)); return; end if
+cap=max(16,norb_f); allocate(buf(cap))
+
+pos1=1
+do while(pos1<=len_trim(s))
+    pos2=index(s(pos1:len_trim(s)),',')
+    if (pos2==0) then
+        tok=adjustl(s(pos1:len_trim(s))); pos1=len_trim(s)+1
+    else
+        tok=adjustl(s(pos1:pos1+pos2-2)); pos1=pos1+pos2
+    end if
+    if (len_trim(tok)==0) cycle
+    icol=index(tok,':')
+    if (icol>0) then
+        call parse_one_orbtok(tok(1:icol-1),iH,iL,v1,istat)
+        if (istat==0) call parse_one_orbtok(tok(icol+1:len_trim(tok)),iH,iL,v2,istat)
+    else if (index(tok,'h')==0.and.index(tok,'l')==0.and.index(tok,'-')>1) then
+        idash=index(tok,'-')
+        read(tok(1:idash-1),*,iostat=istat) v1
+        if (istat==0) read(tok(idash+1:len_trim(tok)),*,iostat=istat) v2
+    else
+        call parse_one_orbtok(tok,iH,iL,v1,istat); v2=v1
+    end if
+    if (istat/=0) exit
+    if (v1>v2) then; k=v1; v1=v2; v2=k; end if
+    do k=v1,v2
+        if (k<1.or.k>norb_f) then; istat=1; exit; end if
+        if (any(buf(1:nsel)==k)) cycle
+        if (nsel>=cap) then; istat=1; exit; end if
+        nsel=nsel+1; buf(nsel)=k
+    end do
+    if (istat/=0) exit
+end do
+
+if (istat/=0.or.nsel==0) then
+    istat=1; allocate(idx_out(0))
+else
+    allocate(idx_out(nsel)); idx_out=buf(1:nsel)
+end if
+deallocate(buf)
+end subroutine parse_frag_orbsel
+
+subroutine parse_one_orbtok(tok,iH,iL,idx_out,istat)
+character(len=*),intent(in) :: tok
+integer,intent(in) :: iH,iL
+integer,intent(out) :: idx_out,istat
+character(len=64) :: s
+integer :: off,lt
+istat=0; idx_out=0; s=adjustl(tok); lt=len_trim(s)
+if (lt==0) then; istat=1; return; end if
+if (s(1:1)=='h'.or.s(1:1)=='l') then
+    if ((s(1:1)=='h'.and.iH<=0).or.(s(1:1)=='l'.and.iL<=0)) then; istat=1; return; end if
+    off=0
+    if (lt>1) then
+        if (s(2:2)/='-'.and.s(2:2)/='+') then; istat=1; return; end if
+        read(s(2:lt),*,iostat=istat) off
+        if (istat/=0) return
+    end if
+    if (s(1:1)=='h') then; idx_out=iH+off; else; idx_out=iL+off; end if
+else
+    read(s(1:lt),*,iostat=istat) idx_out
+end if
+end subroutine parse_one_orbtok
+
+subroutine ask_frag_pair(f1,f2,istat)
+integer,intent(out) :: f1,f2,istat
+istat=0
+if (nfrag==2) then; f1=1; f2=2; return; end if
+write(*,"(a,i3,a)") " Input indices of two fragments (1 to",nfrag,"), e.g. 1,2 (0 to cancel):"
+read(*,"(a)") c200tmp; c200tmp=adjustl(c200tmp)
+if (trim(c200tmp)=="0".or.len_trim(c200tmp)==0) then; istat=1; return; end if
+read(c200tmp,*,iostat=istat) f1,f2
+if (istat/=0.or.f1<1.or.f1>nfrag.or.f2<1.or.f2>nfrag.or.f1==f2) then
+    write(*,*) "Error: Invalid fragment pair!"; istat=1
+end if
+end subroutine ask_frag_pair
+
+subroutine post_custom_coupling()
+integer :: f1,f2,sp,sp1,sp2,m1,m2,istat
+integer,allocatable :: s1(:),s2(:)
+real*8,allocatable :: Hsub(:,:),Ssub(:,:),Heff(:,:),Xsub(:,:),sv(:)
+real*8 :: Jeff12,Jeff21,Jrss
+character(len=200) :: str1,str2
+
+call ask_frag_pair(f1,f2,istat)
+if (istat/=0) return
+if (nspin==1) then
+    sp1=1; sp2=1
+else
+    write(*,*) "Choose spin channel:  1=Alpha,  2=Beta,  3=Both"
+    read(*,*) sp
+    sp1=1; sp2=2
+    if (sp==1) sp2=1
+    if (sp==2) sp1=2
+end if
+write(*,"(a,i0,a)") " Input orbital(s) of frag ",f1," (e.g. h, l, h-1, 21, h-1:h, 20-21):"
+read(*,"(a)") str1
+write(*,"(a,i0,a)") " Input orbital(s) of frag ",f2," (e.g. h, l, h-1, 21, h-1:h, 20-21):"
+read(*,"(a)") str2
+
+do sp=sp1,sp2
+    call parse_frag_orbsel(str1,frag(f1)%s(sp)%idxH,frag(f1)%s(sp)%idxL,frag(f1)%s(sp)%norb,s1,m1,istat)
+    if (istat/=0) then; write(*,"(a,i3,a)") " Error: Invalid orbital selection for fragment",f1,"!"; deallocate(s1); cycle; end if
+    call parse_frag_orbsel(str2,frag(f2)%s(sp)%idxH,frag(f2)%s(sp)%idxL,frag(f2)%s(sp)%norb,s2,m2,istat)
+    if (istat/=0) then; write(*,"(a,i3,a)") " Error: Invalid orbital selection for fragment",f2,"!"; deallocate(s1,s2); cycle; end if
+
+    write(*,*)
+    if (nspin==2) then
+        if (sp==1) write(*,"(a)") " [Alpha spin]"
+        if (sp==2) write(*,"(a)") " [Beta spin]"
+    end if
+    allocate(Hsub(m1+m2,m1+m2),Ssub(m1+m2,m1+m2),Heff(m1+m2,m1+m2),Xsub(m1+m2,m1+m2),sv(min(m1,m2)))
+    call build_subspace_HS(f1,f2,sp,s1,m1,s2,m2,Hsub,Ssub)
+    call eval_lowdin_subspace(Hsub,Ssub,m1,m2,Heff,Xsub,sv,Jeff12,Jeff21,Jrss,istat)
+    if (istat/=0) then
+        write(*,"(a)") " Error: Lowdin orthogonalization failed (linearly dependent orbitals)."
+    else if (m1==1.and.m2==1) then
+        call print_one_pair(f1,f2,sp,s1(1),s2(1),Hsub,Ssub,Heff)
+    else
+        call print_subspace_report(f1,f2,sp,s1,m1,s2,m2,Heff,sv,Jeff12,Jeff21,Jrss)
+    end if
+    deallocate(Hsub,Ssub,Heff,Xsub,sv,s1,s2)
+end do
+end subroutine post_custom_coupling
+
+subroutine post_frontier_matrix()
+integer :: f1,f2,sp,kwin,i,j,a1,a2,b1,b2,nr,nc,istat
+real*8 :: H2(2,2),S2(2,2),Heff2(2,2),X2(2,2),sv1(1),Jeff12,Jeff21,Jrss
+real*8,allocatable :: Jmat(:,:)
+
+call ask_frag_pair(f1,f2,istat)
+if (istat/=0) return
+write(*,"(a)") " Orbitals below HOMO / above LUMO to show (ENTER for default 2, H-2~L+2):"
+read(*,"(a)") c200tmp; c200tmp=adjustl(c200tmp)
+kwin=2
+if (len_trim(c200tmp)>0) then
+    read(c200tmp,*,iostat=istat) kwin
+    if (istat/=0.or.kwin<0) kwin=2
+end if
+
+do sp=1,nspin
+    a1=max(1,frag(f1)%s(sp)%idxH-kwin); a2=min(frag(f1)%s(sp)%norb,max(frag(f1)%s(sp)%idxL,frag(f1)%s(sp)%idxH+1)+kwin)
+    b1=max(1,frag(f2)%s(sp)%idxH-kwin); b2=min(frag(f2)%s(sp)%norb,max(frag(f2)%s(sp)%idxL,frag(f2)%s(sp)%idxH+1)+kwin)
+    nr=a2-a1+1; nc=b2-b1+1
+    if (nr<=0.or.nc<=0) cycle
+    allocate(Jmat(nr,nc)); Jmat=0D0
+    do i=1,nr
+        do j=1,nc
+            call build_subspace_HS(f1,f2,sp,[a1+i-1],1,[b1+j-1],1,H2,S2)
+            call eval_lowdin_subspace(H2,S2,1,1,Heff2,X2,sv1,Jeff12,Jeff21,Jrss,istat)
+            if (istat==0) Jmat(i,j)=abs(Heff2(1,2))*au2meV
+        end do
+    end do
+    write(*,*)
+    if (nspin==1) then
+        write(*,"(' Pairwise |J_eff| matrix [meV] (rows: Frag',i2,', cols: Frag',i2,'):')") f1,f2
+    else if (sp==1) then
+        write(*,"(' Pairwise |J_eff| matrix [meV] [Alpha] (rows: Frag',i2,', cols: Frag',i2,'):')") f1,f2
+    else
+        write(*,"(' Pairwise |J_eff| matrix [meV] [Beta] (rows: Frag',i2,', cols: Frag',i2,'):')") f1,f2
+    end if
+    write(*,"(11x,100(i5,1x,a4))") (b1+j-1,orb_rel_label(b1+j-1,frag(f2)%s(sp)%idxH,frag(f2)%s(sp)%idxL),j=1,nc)
+    do i=1,nr
+        write(*,"(i5,1x,a4,1x,100f10.3)") a1+i-1,orb_rel_label(a1+i-1,frag(f1)%s(sp)%idxH,frag(f1)%s(sp)%idxL), &
+            (Jmat(i,j),j=1,nc)
+    end do
+    deallocate(Jmat)
+end do
+end subroutine post_frontier_matrix
+
+! Export orthogonalized POD2L diabatic orbitals to POD2L_diab.mwfn (istat=2 if loaded into Multiwfn)
+subroutine post_export_pod2l_mwfn(istat)
+integer,intent(out) :: istat
+integer :: f1,f2,sp,ichoice,iact,m1,m2,ntot,k,ierr_sub,wfntype_bak,nmo_bak,nind_bak
+real*8 :: na_bak,nb_bak,ne_bak,Jeff12,Jeff21,Jrss
+integer,allocatable :: s1(:),s2(:),MOtype_bak(:)
+real*8,allocatable :: Hsub(:,:),Ssub(:,:),Heff(:,:),Xsub(:,:),sv(:),C_raw(:,:),C_orth(:,:)
+real*8,allocatable :: COa_bak(:,:),MOene_bak(:),MOocc_bak(:)
+character(len=4),allocatable :: MOsym_bak(:)
+character(len=200) :: str1,str2
+character(len=4) :: lab1,lab2
+logical :: had_MOsym
+
+istat=0
+call ask_frag_pair(f1,f2,istat)
+if (istat/=0) return
+sp=1
+if (nspin==2) then
+    write(*,*) "Choose spin channel to export:  1=Alpha,  2=Beta"
+    read(*,*) sp
+    if (sp/=1.and.sp/=2) return
+end if
+write(*,"(a)") " Select POD2L diabatic orbitals to orthogonalize and export:"
+write(*,"(a)") " 0 Cancel"
+write(*,"(a)") " 1 HOMO diabatic orbitals (hole transfer; includes degenerate subspace)"
+write(*,"(a)") " 2 LUMO diabatic orbitals (electron transfer; includes degenerate subspace)"
+write(*,"(a)") " 3 Custom specified orbital(s) / subspace"
+read(*,*) ichoice
+if (ichoice==1) then
+    if (frag(f1)%s(sp)%idxH<=0.or.frag(f2)%s(sp)%idxH<=0) then; write(*,*) "Error: HOMO unavailable!"; return; end if
+    call find_deg_subspace(f1,sp,frag(f1)%s(sp)%idxH,.true.,s1,m1)
+    call find_deg_subspace(f2,sp,frag(f2)%s(sp)%idxH,.true.,s2,m2)
+else if (ichoice==2) then
+    if (frag(f1)%s(sp)%idxL<=0.or.frag(f2)%s(sp)%idxL<=0) then; write(*,*) "Error: LUMO unavailable!"; return; end if
+    call find_deg_subspace(f1,sp,frag(f1)%s(sp)%idxL,.false.,s1,m1)
+    call find_deg_subspace(f2,sp,frag(f2)%s(sp)%idxL,.false.,s2,m2)
+else if (ichoice==3) then
+    write(*,"(a,i3,a)") " Input orbital(s) of fragment",f1,' (e.g. "h", "l", "h-1:h", "21"):'
+    read(*,"(a)") str1
+    call parse_frag_orbsel(str1,frag(f1)%s(sp)%idxH,frag(f1)%s(sp)%idxL,frag(f1)%s(sp)%norb,s1,m1,ierr_sub)
+    if (ierr_sub/=0) then; write(*,*) "Error: Invalid orbital selection!"; deallocate(s1); return; end if
+    write(*,"(a,i3,a)") " Input orbital(s) of fragment",f2,' (e.g. "h", "l", "h-1:h", "21"):'
+    read(*,"(a)") str2
+    call parse_frag_orbsel(str2,frag(f2)%s(sp)%idxH,frag(f2)%s(sp)%idxL,frag(f2)%s(sp)%norb,s2,m2,ierr_sub)
+    if (ierr_sub/=0) then; write(*,*) "Error: Invalid orbital selection!"; deallocate(s1,s2); return; end if
+else
+    return
+end if
+
+ntot=m1+m2
+allocate(Hsub(ntot,ntot),Ssub(ntot,ntot),Heff(ntot,ntot),Xsub(ntot,ntot),sv(min(m1,m2)))
+call build_subspace_HS(f1,f2,sp,s1,m1,s2,m2,Hsub,Ssub)
+call eval_lowdin_subspace(Hsub,Ssub,m1,m2,Heff,Xsub,sv,Jeff12,Jeff21,Jrss,ierr_sub)
+if (ierr_sub/=0) then
+    write(*,*) "Error: Lowdin orthogonalization failed!"
+    deallocate(Hsub,Ssub,Heff,Xsub,sv,s1,s2); return
+end if
+
+allocate(C_raw(nbasis_D,ntot),C_orth(nbasis_D,ntot))
+C_raw=0D0
+C_raw(frag(f1)%bas,1:m1)=frag(f1)%s(sp)%cloc(:,s1)
+C_raw(frag(f2)%bas,m1+1:ntot)=frag(f2)%s(sp)%cloc(:,s2)
+call dgemm('N','N',nbasis_D,ntot,ntot,1D0,C_raw,nbasis_D,Xsub,ntot,0D0,C_orth,nbasis_D)
+
+write(*,*)
+write(*,"(a)") " 0 Cancel"
+write(*,"(a)") " 1 Export to POD2L_diab.mwfn and load into Multiwfn for visualization"
+write(*,"(a)") " 2 Export to POD2L_diab.mwfn only (stay in current menu)"
+read(*,*) iact
+if (iact/=1.and.iact/=2) then
+    deallocate(Hsub,Ssub,Heff,Xsub,sv,s1,s2,C_raw,C_orth); return
+end if
+
+wfntype_bak=wfntype; nmo_bak=nmo; nind_bak=nindbasis
+na_bak=naelec; nb_bak=nbelec; ne_bak=nelec
+call move_alloc(CObasa,COa_bak); call move_alloc(MOene,MOene_bak)
+call move_alloc(MOocc,MOocc_bak); call move_alloc(MOtype,MOtype_bak)
+had_MOsym=allocated(MOsym); if (had_MOsym) call move_alloc(MOsym,MOsym_bak)
+
+wfntype=3; nmo=ntot; nindbasis=ntot
+naelec=dble(ntot)/2D0; nbelec=dble(ntot)/2D0; nelec=dble(ntot)
+allocate(CObasa(nbasis_D,ntot),MOene(ntot),MOocc(ntot),MOtype(ntot),MOsym(ntot))
+CObasa=C_orth; MOene=0D0; MOocc=0D0; MOtype=0; MOsym="?"
+write(lab1,"('F',i0)") f1; write(lab2,"('F',i0)") f2
+do k=1,ntot
+    MOene(k)=Heff(k,k); MOocc(k)=1D0
+    if (k<=m1) then; MOsym(k)=lab1; else; MOsym(k)=lab2; end if
+end do
+call outmwfn("POD2L_diab.mwfn",10,0)
+
+write(*,"(/,a)") " Exported orthogonalized POD2L diabatic orbitals to POD2L_diab.mwfn:"
+do k=1,m1
+    write(*,"('   Orbital',i4,': POD2L Frag',i3,' orb',i5,' (',a,')   e_eff =',f11.4,' eV')") &
+        k,f1,s1(k),trim(orb_rel_label(s1(k),frag(f1)%s(sp)%idxH,frag(f1)%s(sp)%idxL)),Heff(k,k)*au2eV
+end do
+do k=1,m2
+    write(*,"('   Orbital',i4,': POD2L Frag',i3,' orb',i5,' (',a,')   e_eff =',f11.4,' eV')") &
+        m1+k,f2,s2(k),trim(orb_rel_label(s2(k),frag(f2)%s(sp)%idxH,frag(f2)%s(sp)%idxL)),Heff(m1+k,m1+k)*au2eV
+end do
+
+if (iact==1) then
+    deallocate(COa_bak,MOene_bak,MOocc_bak,MOtype_bak)
+    if (had_MOsym) deallocate(MOsym_bak)
+    call dealloall(0)
+    call readinfile("POD2L_diab.mwfn",1)
+    filename="POD2L_diab.mwfn"
+    write(*,"(a)") " POD2L_diab.mwfn loaded! Visualize orbitals via main function 0."
+    istat=2
+else
+    deallocate(CObasa,MOene,MOocc,MOtype,MOsym)
+    wfntype=wfntype_bak; nmo=nmo_bak; nindbasis=nind_bak
+    naelec=na_bak; nbelec=nb_bak; nelec=ne_bak
+    call move_alloc(COa_bak,CObasa); call move_alloc(MOene_bak,MOene)
+    call move_alloc(MOocc_bak,MOocc); call move_alloc(MOtype_bak,MOtype)
+    if (had_MOsym) call move_alloc(MOsym_bak,MOsym)
+end if
+deallocate(Hsub,Ssub,Heff,Xsub,sv,s1,s2,C_raw,C_orth)
+end subroutine post_export_pod2l_mwfn
+
+end subroutine calc_transfer_integral

@@ -1,3 +1,9 @@
+!=========================================================================================
+! This file contains hand-written legacy and miscellaneous codes for evaluating one electron integrals, &
+! used by various functions irrelevant to energy calculation.
+! In contrast, 1e2eint.f90 contains subroutines used in quantum chemistry calculations and analyses related to electronic energy
+!=========================================================================================
+    
 !!!------------- Evaluate overlap integral for two unnormalized GTFs, a warpper of doSintactual for simplicity
 real*8 function doSint(iGTF,jGTF)
 integer iGTF,jGTF
@@ -1084,7 +1090,7 @@ real*8 conv5d6d(6,5),conv7f10f(10,7),conv9g15g(15,9),conv11h21h(21,11)
 real*8 conv5d6dtr(5,6),conv7f10ftr(7,10),conv9g15gtr(9,15),conv11h21htr(11,21)
 real*8 matCar(nbasisCar,nbasisCar),matcurr(nbasis,nbasis)
 
-if (ifiletype==1.or.ifiletype==14) then !Fch or mwfn case
+if (ifiletype==1.or.ifiletype==14.or.ifiletype==20) then !Fch, mwfn or mokp case
     call gensphcartab(1,conv5d6d,conv7f10f,conv9g15g,conv11h21h)
 else if (ifiletype==9) then !Molden case
     call gensphcartab(2,conv5d6d,conv7f10f,conv9g15g,conv11h21h)
@@ -1220,111 +1226,4 @@ else
 end if
 
 result=16*(za*zb*zc*zd)**1.5D0*(za+zb+zc+zd)*tmpval/(za+zb)**3/(zc+zd)**3
-end subroutine
-
-
-
-
-!!---------- Print two-electron integral of (ij|kl) for four orbitals by inputting their indices
-!Cost is fairly high even for phenol, because calcGTF_ERI is too naive to calculate all ERIs 
-subroutine showorb_ERI
-use defvar
-use util
-implicit real*8 (a-h,o-z)
-character c80tmp*80
-
-allocate(COtr(nprims,nmo))
-COtr=transpose(CO)
-
-write(*,"(/,a)") " Note: Please note only cite original paper of Multiwfn but also cite LIBRETA library (Jun Zhang, J. Chem. Theory Comput., 14, 572 (2018)), &
-&which provides two-electron integral for this function"
-do while(.true.)
-    write(*,*)
-    write(*,*) "Input four indices of orbitals, e.g. 3,9,6,10"
-    write(*,*) "Pressing ENTER button directly can return"
-    read(*,"(a)") c80tmp
-    if (c80tmp==" ") then
-        return
-    else
-        read(c80tmp,*) iorb,jorb,korb,lorb
-    end if
-    write(*,*) "Calculating..."
-    ERIval=0
-    ifinish=0
-    !$OMP parallel shared(ifinish) private(ERIvaltmp,iGTF,jGTF,kGTF,lGTF,tmpj,tmpk,tmpl,valtmp) num_threads(nthreads)
-    ERIvaltmp=0
-    !$OMP do schedule(dynamic)
-    do iGTF=1,nprims
-        tmpj=0
-        do jGTF=1,nprims
-            tmpk=0
-            do kGTF=1,nprims
-                tmpl=0
-                do lGTF=1,nprims
-                    call calcGTF_ERI(iGTF,jGTF,kGTF,lGTF,valtmp)
-                    !ERIval=ERIval+COtr(iGTF,iorb)*COtr(jGTF,jorb)*COtr(kGTF,korb)*COtr(lGTF,lorb)*valtmp
-                    tmpl=tmpl+COtr(lGTF,lorb)*valtmp
-                end do
-                tmpk=tmpk+COtr(kGTF,korb)*tmpl
-            end do
-            tmpj=tmpj+COtr(jGTF,jorb)*tmpk
-        end do
-        ERIval=ERIval+COtr(iGTF,iorb)*tmpj
-        ifinish=ifinish+1
-        call showprog(ifinish,nprims)
-    end do
-    !$OMP END DO
-    !$OMP CRITICAL
-    ERIval=ERIval+ERIvaltmp
-    !$OMP END CRITICAL
-    !$OMP END PARALLEL
-    write(*,"(/,' Two-electron integral is',1PE16.8,' a.u.')") ERIval
-end do
-end subroutine
-
-    
-
-
-!!---------- Print two-electron integral of (ij|kl) for four GTFs by inputting their GTF indices
-subroutine showGTF_ERI
-use defvar
-integer iGTF,jGTF,kGTF,lGTF
-real*8 ERIval
-character c80tmp*80
-
-write(*,"(/,a)") " Note: Please note only cite original paper of Multiwfn but also cite LIBRETA library (Jun Zhang, J. Chem. Theory Comput., 14, 572 (2018)), &
-&which provides two-electron integral for this function"
-do while(.true.)
-    write(*,*)
-    write(*,*) "Input four indices of GTFs, e.g. 3,9,6,10"
-    write(*,*) "Pressing ENTER button directly can return"
-    read(*,"(a)") c80tmp
-    if (c80tmp==" ") then
-        return
-    else
-        read(c80tmp,*) iGTF,jGTF,kGTF,lGTF
-    end if
-    call calcGTF_ERI(iGTF,jGTF,kGTF,lGTF,ERIval)
-    write(*,"(' Two-electron integral is',1PE16.8,' a.u.')") ERIval
-end do
-end subroutine
-
-!!---------- Calculate two-electron integral of (ij|kl) for four GTFs
-!Supporting angular moment from s to h
-subroutine calcGTF_ERI(iGTF,jGTF,kGTF,lGTF,ERIval)
-use defvar
-integer iGTF,jGTF,kGTF,lGTF
-real*8 ERIval,Ri(3),Rj(3),Rk(3),Rl(3)
-
-Ri(:)=(/ a(b(iGTF)%center)%x, a(b(iGTF)%center)%y, a(b(iGTF)%center)%z /)
-Rj(:)=(/ a(b(jGTF)%center)%x, a(b(jGTF)%center)%y, a(b(jGTF)%center)%z /)
-Rk(:)=(/ a(b(kGTF)%center)%x, a(b(kGTF)%center)%y, a(b(kGTF)%center)%z /)
-Rl(:)=(/ a(b(lGTF)%center)%x, a(b(lGTF)%center)%y, a(b(lGTF)%center)%z /)
-
-call naive_eri(&
-b(iGTF)%exp, Ri(:), type2ix(b(iGTF)%type), type2iy(b(iGTF)%type), type2iz(b(iGTF)%type), &
-b(jGTF)%exp, Rj(:), type2ix(b(jGTF)%type), type2iy(b(jGTF)%type), type2iz(b(jGTF)%type), &
-b(kGTF)%exp, Rk(:), type2ix(b(kGTF)%type), type2iy(b(kGTF)%type), type2iz(b(kGTF)%type), &
-b(lGTF)%exp, Rl(:), type2ix(b(lGTF)%type), type2iy(b(lGTF)%type), type2iz(b(lGTF)%type), &
-ERIval)
 end subroutine

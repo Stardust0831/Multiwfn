@@ -67,6 +67,11 @@ do while(.true.) !Find how many centers and how many NAOs. We need to carefully 
 			exit
 		end if
 		ilastspc=1 !last line is space
+    else if (index(c80tmp,"non-physical")/=0) then !Skip the following two lines
+        ! Warning: non-physical NAO occupancy (2.00031 electrons) in orbital 144
+        ! Check input data or try FIXDM; program will continue
+        read(10,*)
+        cycle
 	else
 		read(c80tmp,*,iostat=ierror) iNAO,c80tmp2,iatm
         !Sometimes the content is " 940    H127  s      Ryd( 2s)...", there is no spacing between element symbol and atom index, use special treatment
@@ -97,6 +102,13 @@ ilastspc=1
 do while(.true.)
 	read(10,"(a)") c80tmp
 	if (c80tmp/=' ') then
+        if (index(c80tmp,"non-physical")/=0) then !Skip the following two lines
+            ! Warning: non-physical NAO occupancy (2.00031 electrons) in orbital 144
+            ! Check input data or try FIXDM; program will continue
+            read(10,*)
+            cycle
+        end if
+        
 		read(c80tmp,*,iostat=ierror) iNAO,c80tmp2,iatm
         !Sometimes the content is " 940    H127  s      Ryd( 2s)...", there is no spacing between element symbol and atom index, use special treatment
         if (ierror/=0) then
@@ -139,6 +151,14 @@ do iatm=1,ncenter_NAO
             call uc2lc(NAOtype(iNAO)(ic:ic))
         end do
         !For total electron part, load orbital energies for closed shell case, while for open shell case the NAO energies will be loaded later
+        
+        if (index(c80tmp,"non-physical")/=0) then !Skip the following two lines
+            ! Warning: non-physical NAO occupancy (2.00031 electrons) in orbital 144
+            ! Check input data or try FIXDM; program will continue
+            read(10,*)
+            cycle
+        end if
+        
         i2=index(c80tmp,')',back=.true.)
 		NAOshname(iNAO)=c80tmp(i2-3:i2-1)
         do ic=1,len_trim(NAOshname(iNAO)) !Make sure that shell name is always in lower case
@@ -240,6 +260,14 @@ read(10,*);read(10,*);read(10,*);read(10,*)
 do while(.true.)
 	read(10,"(a)") c80tmp
 	if (c80tmp/=' ') then
+        
+        if (index(c80tmp,"non-physical")/=0) then !Skip the following two lines
+            ! Warning: non-physical NAO occupancy (2.00031 electrons) in orbital 144
+            ! Check input data or try FIXDM; program will continue
+            read(10,*)
+            cycle
+        end if
+        
 		read(c80tmp,*,iostat=ierror) inao,c80tmp2,iatm
         
         !Sometimes the content is " 940    H127  s      Ryd( 2s)...", there is no spacing between element symbol and atom index, use special treatment

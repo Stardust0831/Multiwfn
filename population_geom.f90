@@ -4,7 +4,7 @@
 !QEq !Calculate Charge Equilibration (QEq) and EQEq charges, including interface and shared PBC/solver helpers
 !EEQBC !Calculate EEQBC charges, including interface (calcEEQBC_core, genEEQBCparm, eeqbc_rvdw)
 !MMFF94 !Calculate MMFF94 atomic charges from elements, 3D coordinates, and net charge (calcMMFF94_core, mmff94_to_sybyl, mmff94_perceive_3d, mmff94_core, mmff94_load_params)
-!AM1BCC !ABCG2 !Calculate AM1-BCC and ABCG2 (AmberTools 26) atomic charges using native AM1 NDDO SCF (SCF.f90) (AM1BCC, ABCG2, am1bcc_ui, calcAM1BCC_core, calcAM1BCC_engine, am1bcc_load_params_ver, am1bcc_set_aromaticity, am1bcc_assign_bond_types, am1bcc_assign_atom_types_ver, am1bcc_find_equiv_groups)
+!AM1BCC !ABCG2 !Calculate AM1-BCC and ABCG2 (AmberTools 26) atomic charges using native AM1 NDDO SCF (semiempirical.f90) (AM1BCC, ABCG2, am1bcc_ui, calcAM1BCC_core, calcAM1BCC_engine, am1bcc_load_params_ver, am1bcc_set_aromaticity, am1bcc_assign_bond_types, am1bcc_assign_atom_types_ver, am1bcc_find_equiv_groups)
 
 
 !!----------------------------------------
@@ -2850,9 +2850,8 @@ end function
 
 
 !!--------- Calculate Bond Capacity Electronegativity Equilibration (EEQBC) atomic charges ---------
-!! Reference: T. Froitzheim, M. Mueller, A. Hansen, S. Grimme, J. Chem. Phys., 162, 214109 (2025)
-!! Parameters (Z = 1..103) and pairwise DFT-D3 vdW radii are taken from the open-source
-!! multicharge and mctc-lib packages (Apache-2.0 License, github.com/grimme-lab/multicharge).
+!!  J. Chem. Phys., 162, 214109 (2025)
+!! Parameters and pairwise DFT-D3 vdW radii are taken from github.com/grimme-lab/multicharge
 !!------------------------------------------------------------------------------------------------
 subroutine EEQBC
 use defvar
@@ -2979,6 +2978,7 @@ subroutine calcEEQBC_core(natm,eleidx,xyz_bohr,maxele,chiparm,etaparm,radparm,&
 kcnchiparm,kqchiparm,kqetaparm,capparm,rcovparm,avgcnparm,enparm,&
 chgnet,ifpbc_in,cellv,nthr,qarr,rlambda,ierr)
 use util,only:invmatsub_3x3
+!$ use omp_lib
 implicit none
 integer,intent(in) :: natm,maxele,ifpbc_in,nthr
 integer,intent(in) :: eleidx(natm)
@@ -2995,14 +2995,14 @@ real*8,parameter :: rcut_cn=25.0D0,rcut_cn2=625.0D0
 real*8,parameter :: sqrt2pi=0.79788456080286535588D0 !sqrt(2/pi)
 real*8,parameter :: invsqrt2=0.70710678118654752440D0
 
-integer i,j,iL,nL,iL0,iz,jz,noverlap,nclamped,isolerr
+integer i,j,iL,nL,iL0,iz,jz,noverlap,nclamped,isolerr,nthr_use,tid
 real*8 cn(natm),qloc(natm),rad_eff(natm),eta_eff(natm),chi_tmp(natm)
 real*8 cdiag(natm),bvec(natm),aii_img(natm),atmqmin(natm),atmqmax(natm)
 real*8 cellv_eff(3,3),Hinv(3,3),hperp(3),u1(3),d0(3),ds(3),rij(3),dv(3)
 real*8 rvdw_max,rcut_bc,rcut_pair2,rc,inv_rcn,den,r2,r,cf
 real*8 rvdw,gam,cap_ij,cpair,c_sum,a_sum,dchi,chieq
 logical clamped(natm),elem_present(103)
-real*8,allocatable :: Amat(:,:),sfrac(:,:),Lvec(:,:)
+real*8,allocatable :: Amat(:,:),sfrac(:,:),Lvec(:,:),buf_thr(:,:,:)
 
 ierr=0
 qarr=0D0
@@ -3052,14 +3052,18 @@ else
 end if
 
 !Pass 1: Error-function coordination numbers (CN) and EN-weighted local charges (qloc)
-cn=0D0
-qloc=0D0
+nthr_use=1
+!$ nthr_use=max(1,nthr)
+allocate(buf_thr(natm,2,nthr_use))
+buf_thr=0D0
 noverlap=0
-!$OMP parallel do shared(natm,eleidx,xyz_bohr,rcovparm,enparm,ifpbc_in,cellv_eff,&
+!$OMP parallel do shared(buf_thr,natm,eleidx,xyz_bohr,rcovparm,enparm,ifpbc_in,cellv_eff,&
 !$OMP hperp,u1,sfrac,Lvec,nL,iL0) &
-!$OMP private(i,j,iL,iz,jz,d0,ds,rij,dv,rc,inv_rcn,den,r2,r,cf) &
-!$OMP reduction(+:cn,qloc,noverlap) schedule(dynamic) num_threads(nthr)
+!$OMP private(tid,i,j,iL,iz,jz,d0,ds,rij,dv,rc,inv_rcn,den,r2,r,cf) &
+!$OMP reduction(+:noverlap) schedule(dynamic) num_threads(nthr_use)
 do i=1,natm
+    tid=1
+    !$ tid=omp_get_thread_num()+1
     iz=eleidx(i)
     if (ifpbc_in>0) then
         rc=2D0*rcovparm(iz)
@@ -3073,7 +3077,7 @@ do i=1,natm
             end if
             if (r2<=rcut_cn2) then
                 r=sqrt(r2)
-                cn(i)=cn(i)+0.5D0*(1D0+erf(-cn_exp*(r-rc)*inv_rcn))
+                buf_thr(i,1,tid)=buf_thr(i,1,tid)+0.5D0*(1D0+erf(-cn_exp*(r-rc)*inv_rcn))
             end if
         end do
     end if
@@ -3104,10 +3108,10 @@ do i=1,natm
             if (r2<=rcut_cn2) then
                 r=sqrt(r2)
                 cf=0.5D0*(1D0+erf(-cn_exp*(r-rc)*inv_rcn))
-                cn(i)=cn(i)+cf
-                cn(j)=cn(j)+cf
-                qloc(i)=qloc(i)+den*cf
-                qloc(j)=qloc(j)-den*cf
+                buf_thr(i,1,tid)=buf_thr(i,1,tid)+cf
+                buf_thr(j,1,tid)=buf_thr(j,1,tid)+cf
+                buf_thr(i,2,tid)=buf_thr(i,2,tid)+den*cf
+                buf_thr(j,2,tid)=buf_thr(j,2,tid)-den*cf
             end if
         end do
     end do
@@ -3115,12 +3119,17 @@ end do
 !$OMP end parallel do
 
 if (noverlap>0) then
-    deallocate(Lvec)
+    deallocate(Lvec,buf_thr)
     if (allocated(sfrac)) deallocate(sfrac)
     ierr=2
     return
 end if
 
+cn=0D0; qloc=0D0
+do tid=1,nthr_use
+    cn=cn+buf_thr(:,1,tid)
+    qloc=qloc+buf_thr(:,2,tid)
+end do
 qloc(:)=qloc(:)+chgnet/dble(natm)
 
 !Compute environment-dependent atomic widths, hardnesses, and base electronegativities
@@ -3134,14 +3143,15 @@ end do
 !Pass 2: Assemble symmetric EEQBC matrix A and RHS vector b = C*chi (without storing C)
 allocate(Amat(natm,natm))
 Amat=0D0
-cdiag=0D0
-bvec=0D0
+buf_thr=0D0
 aii_img=0D0
-!$OMP parallel do shared(Amat,aii_img,natm,eleidx,xyz_bohr,capparm,rad_eff,chi_tmp,&
+!$OMP parallel do shared(Amat,aii_img,buf_thr,natm,eleidx,xyz_bohr,capparm,rad_eff,chi_tmp,&
 !$OMP ifpbc_in,cellv_eff,hperp,u1,sfrac,Lvec,nL,iL0) &
-!$OMP private(i,j,iL,iz,jz,d0,ds,rij,dv,rvdw,rcut_pair2,gam,cap_ij,r2,r,cpair,c_sum,a_sum,dchi) &
-!$OMP reduction(+:cdiag,bvec) schedule(dynamic) num_threads(nthr)
+!$OMP private(tid,i,j,iL,iz,jz,d0,ds,rij,dv,rvdw,rcut_pair2,gam,cap_ij,r2,r,cpair,c_sum,a_sum,dchi) &
+!$OMP schedule(dynamic) num_threads(nthr_use)
 do i=1,natm
+    tid=1
+    !$ tid=omp_get_thread_num()+1
     iz=eleidx(i)
     if (ifpbc_in>0) then
         rvdw=eeqbc_rvdw(iz,iz)
@@ -3159,7 +3169,7 @@ do i=1,natm
             c_sum=c_sum+cpair
             a_sum=a_sum-cpair*erf(gam*r)/r
         end do
-        cdiag(i)=cdiag(i)+c_sum
+        buf_thr(i,1,tid)=buf_thr(i,1,tid)+c_sum
         aii_img(i)=a_sum
     end if
     do j=i+1,natm
@@ -3194,14 +3204,21 @@ do i=1,natm
         end do
         Amat(i,j)=a_sum
         Amat(j,i)=a_sum
-        cdiag(i)=cdiag(i)+c_sum
-        cdiag(j)=cdiag(j)+c_sum
+        buf_thr(i,1,tid)=buf_thr(i,1,tid)+c_sum
+        buf_thr(j,1,tid)=buf_thr(j,1,tid)+c_sum
         dchi=chi_tmp(i)-chi_tmp(j)
-        bvec(i)=bvec(i)+c_sum*dchi
-        bvec(j)=bvec(j)-c_sum*dchi
+        buf_thr(i,2,tid)=buf_thr(i,2,tid)+c_sum*dchi
+        buf_thr(j,2,tid)=buf_thr(j,2,tid)-c_sum*dchi
     end do
 end do
 !$OMP end parallel do
+
+cdiag=0D0; bvec=0D0
+do tid=1,nthr_use
+    cdiag=cdiag+buf_thr(:,1,tid)
+    bvec=bvec+buf_thr(:,2,tid)
+end do
+deallocate(buf_thr)
 
 do i=1,natm
     Amat(i,i)=1D0+cdiag(i)*(eta_eff(i)+sqrt2pi/rad_eff(i))+aii_img(i)
@@ -9049,7 +9066,7 @@ end subroutine
 !!==============================================================================
 !! Native AM1-BCC and ABCG2 Atomic Charges (0D isolated molecules & ions)
 !!
-!! Uses the native AM1 NDDO SCF engine in SCF.f90 (am1_scf_core) to compute
+!! Uses the native AM1 NDDO SCF engine in semiempirical.f90 (am1_scf_core) to compute
 !! single-point AM1 NDDO Mulliken/Coulson charges at the input geometry,
 !! reuses Multiwfn's 3D topology/Kekule/ring perception engine, applies either
 !! the classic Jakalian et al. (2002) AM1-BCC rules/table (BCCPARM.DAT) or the
@@ -9125,9 +9142,7 @@ else
     &J. Comput. Chem., 23, 1623-1641 (2002)"
 end if
 write(*,"(a)") " Supported BCC elements: H, C, N, O, F, Si, P, S, Cl, Br, I (extended AM1 s/sp &
-&elements are also supported in SCF with BCC=0 for unparameterized bonds)."
-write(*,"(a)") " Note: Single-point AM1 NDDO SCF is performed directly at the loaded geometry &
-&(no geometry optimization is performed)."
+&elements are also supported in SCF with BCC=0 for unparameterized bonds)"
 
 ! Determine default net charge from loaded file information if available
 if (loadcharge /= -99) then
@@ -9473,7 +9488,7 @@ end subroutine
 !!     bcc_tname(0:62) ('--' for non-BCC, '11'..'91', '1A', '2X', '3X', '7X', etc.).
 !!     Error codes (ierr):
 !!       0 = Success (SCF ran; check scf_conv for tight convergence status)
-!!       1 = Unsupported element (missing AM1 parameters in SCF.f90)
+!!       1 = Unsupported element (missing AM1 parameters in semiempirical.f90)
 !!       2 = Invalid total electron count or spin multiplicity
 !!       3 = Overlapping atoms (< 0.25 Angstrom)
 !!       4 = Perceived number of bonds exceeded maxbond buffer
@@ -9530,7 +9545,7 @@ end if
 allocate(bcc_tab(ntype_max, ntype_max, 11), bcc_has(ntype_max, ntype_max, 11))
 call am1bcc_load_params_ver(ibcc_ver, bcc_tab, bcc_has, bcc_parent, bcc_tint, bcc_tname)
 
-! Step 1: Run native AM1 NDDO SCF (SCF.f90) to get baseline AM1 Mulliken/Coulson charges
+! Step 1: Run native AM1 NDDO SCF (semiempirical.f90) to get baseline AM1 Mulliken/Coulson charges
 call am1_scf_core(natm, eleidx, xyz_bohr, chgnet_int, mult_int, verbose, &
                   q_am1, e_elec, e_core, e_tot, niter_scf, scf_conv, ierr_scf)
 if (ierr_scf == 1 .or. ierr_scf == 2 .or. ierr_scf == 3 .or. ierr_scf == 5 .or. ierr_scf == 6) then
@@ -10018,8 +10033,24 @@ integer,intent(in) :: nnb(natm), nb_atm(maxnb, natm), nb_bnd(maxnb, natm)
 integer,intent(in) :: nring, maxrlen, ring_len(max(1, nring)), ring_atms(maxrlen, max(1, nring))
 logical,intent(out) :: atm_ar1(natm), atm_ar2(natm), atm_ar3(natm)
 logical,intent(out) :: ring_ar1(max(1, nring)), ring_ar2(max(1, nring)), bnd_ar12(max(1, nbond))
+call am1bcc_set_aromaticity_ex(natm, eleidx, nbond, b_i, b_j, bo_kek, fchg, &
+     maxnb, nnb, nb_atm, nb_bnd, nring, ring_len, ring_atms, maxrlen, &
+     .true., atm_ar1, atm_ar2, atm_ar3, ring_ar1, ring_ar2, bnd_ar12)
+end subroutine
 
-integer :: r, r2, j, k, u, v, nxt, e, rlen, ndbl_in, ndonor, nshared, zu, du
+subroutine am1bcc_set_aromaticity_ex(natm, eleidx, nbond, b_i, b_j, bo_kek, fchg, &
+                                     maxnb, nnb, nb_atm, nb_bnd, nring, ring_len, ring_atms, maxrlen, &
+                                     suppress_fused_5ring, atm_ar1, atm_ar2, atm_ar3, ring_ar1, ring_ar2, bnd_ar12)
+implicit none
+integer,intent(in) :: natm, eleidx(natm), nbond, b_i(max(1, nbond)), b_j(max(1, nbond))
+integer,intent(in) :: bo_kek(max(1, nbond)), fchg(natm), maxnb
+integer,intent(in) :: nnb(natm), nb_atm(maxnb, natm), nb_bnd(maxnb, natm)
+integer,intent(in) :: nring, maxrlen, ring_len(max(1, nring)), ring_atms(maxrlen, max(1, nring))
+logical,intent(in) :: suppress_fused_5ring
+logical,intent(out) :: atm_ar1(natm), atm_ar2(natm), atm_ar3(natm)
+logical,intent(out) :: ring_ar1(max(1, nring)), ring_ar2(max(1, nring)), bnd_ar12(max(1, nbond))
+
+integer :: r, r2, j, k, u, v, nxt, e, rlen, ndbl_in, ndonor, nshared, zu, du, n_pi_atm
 logical :: has_exo_dbl, all_ar1_ok, all_sp2, is_donor
 logical,allocatable :: in_any_ring(:), in_this_ring(:), has_in_dbl(:), ring_ar3(:)
 
@@ -10076,6 +10107,7 @@ do r = 1, nring
     all_ar1_ok = .true.
     ndbl_in = 0
     ndonor = 0
+    n_pi_atm = 0
 
     do j = 1, rlen
         u = ring_atms(j, r)
@@ -10136,6 +10168,7 @@ do r = 1, nring
                    (zu == 15 .and. du == 3 .and. fchg(u) == 0) .or. &
                    (zu == 6 .and. du == 3 .and. fchg(u) == -1)
         if (is_donor .and. (.not. has_in_dbl(u))) ndonor = ndonor + 1
+        if (has_in_dbl(u)) n_pi_atm = n_pi_atm + 1
     end do
 
     if (.not. all_sp2) cycle
@@ -10144,14 +10177,15 @@ do r = 1, nring
         ring_ar3(r) = .true.
     else if (rlen == 6 .and. all_ar1_ok .and. ndbl_in >= 2) then
         ring_ar1(r) = .true.
-    else if ((rlen == 5 .or. rlen == 6) .and. ndbl_in >= 2 .and. ndonor >= 1) then
+    else if (((rlen == 5 .or. rlen == 6) .and. ndbl_in >= 2 .and. ndonor >= 1) .or. &
+             ((.not. suppress_fused_5ring) .and. rlen == 5 .and. ndbl_in >= 1 .and. &
+              ndonor >= 1 .and. n_pi_atm >= 4)) then
         ring_ar2(r) = .true.
     end if
 end do
 
-! Pass 2: Enforce Note 6 of ATOMTYPE_BCC.DEF / ATOMTYPE_ABCG2.DEF:
-! A 5-membered ring fused (sharing >=2 atoms) to a 6-membered AR1 aromatic ring
-! (e.g. indole, benzimidazole, benzofuran, adenine) is NOT considered AR2.
+! Pass 2: Enforce Note 6 of ATOMTYPE_BCC.DEF / ATOMTYPE_ABCG2.DEF when suppress_fused_5ring=.true.
+if (suppress_fused_5ring) then
 do r = 1, nring
     if (.not. ring_ar2(r)) cycle
     if (ring_len(r) /= 5) cycle
@@ -10174,6 +10208,7 @@ do r = 1, nring
         end if
     end do
 end do
+end if
 
 ! Mark aromatic atoms and aromatic bonds from surviving AR1 and AR2 rings
 do r = 1, nring

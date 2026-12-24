@@ -5,6 +5,7 @@
 module functions
 use defvar
 use libreta
+use DFTxc
 implicit real*8 (a-h,o-z)
 
 contains
@@ -5486,58 +5487,6 @@ end subroutine
 
 
 
-!!----- Integrand of LSDA exchange functional
-real*8 function xLSDA(x,y,z)
-real*8 x,y,z
-call gendensgradab(x,y,z,adens,bdens,tdens,agrad,bgrad,tgrad,abgrad)
-xLSDA=-3D0/2D0*(3D0/4D0/pi)**(1D0/3D0)*(adens**(4D0/3D0)+bdens**(4D0/3D0))
-end function
-
-!!----- Integrand of Becke88 exchange functional
-real*8 function xBecke88(x,y,z)
-real*8 x,y,z
-call gendensgradab(x,y,z,adens,bdens,tdens,agrad,bgrad,tgrad,abgrad)
-adens4d3=adens**(4D0/3D0)
-bdens4d3=bdens**(4D0/3D0)
-slatercoeff=-3D0/2D0*(3D0/4D0/pi)**(1D0/3D0)
-slaterxa=slatercoeff*adens4d3
-slaterxb=slatercoeff*bdens4d3
-slaterx=slaterxa+slaterxb
-redagrad=agrad/adens4d3 !Reduced density gradient
-redbgrad=bgrad/bdens4d3
-arshredagrad=log(redagrad+dsqrt(redagrad**2+1))
-Beckexa=adens4d3*redagrad**2/(1+6*0.0042D0*redagrad*arshredagrad)
-arshredbgrad=log(redbgrad+dsqrt(redbgrad**2+1))
-Beckexb=bdens4d3*redbgrad**2/(1+6*0.0042D0*redbgrad*arshredbgrad)
-Beckex=-0.0042D0*(Beckexa+Beckexb)
-xBecke88=slaterx+Beckex
-end function
-
-!!------ Integrand of LYP corelation functional
-real*8 function cLYP(x,y,z)
-real*8 x,y,z
-call gendensgradab(x,y,z,adens,bdens,tdens,agrad,bgrad,tgrad,abgrad)
-parma=0.04918D0
-parmb=0.132D0
-parmc=0.2533D0
-parmd=0.349D0
-densn1d3=tdens**(-1D0/3D0)
-parmw=exp(-parmc*densn1d3) / (1+parmd*densn1d3) * tdens**(-11D0/3D0)
-parmdel=parmc*densn1d3+parmd*densn1d3/(1+parmd*densn1d3)
-parmCf=3D0/10D0*(3*pi*pi)**(2D0/3D0)
-tmp1=-parma*4D0/(1+parmd*densn1d3)*adens*bdens/tdens
-tmp2a=2**(11D0/3D0)*parmCf*(adens**(8D0/3D0)+bdens**(8D0/3D0))
-tmp2b=(47D0/18D0-7D0/18D0*parmdel)*tgrad**2
-tmp2c=-(2.5D0-parmdel/18D0)*(agrad**2+bgrad**2)
-tmp2d=-(parmdel-11D0)/9D0*(adens/tdens*agrad**2+bdens/tdens*bgrad**2)
-tmp2=adens*bdens*(tmp2a+tmp2b+tmp2c+tmp2d)
-tmp3=-2D0/3D0*tdens**2*tgrad**2+(2D0/3D0*tdens**2-adens**2)*bgrad**2+(2D0/3D0*tdens**2-bdens**2)*agrad**2
-cLYP=tmp1-parma*parmb*parmw*(tmp2+tmp3)
-end function
-
-
-
-
 !!------ Integrand of Weizsacker kinetic functional (steric energy)
 ! DO NOT consider EDF, because the kinetic energy outputted by quantum chemistry programs is always only for explicitly represented electrons!
 real*8 function weizsacker(x,y,z)
@@ -6324,8 +6273,12 @@ end function
 
 
 !!-------- Calculate various kinds of integrand of DFT exchange-correlation functionals
-!The routines are provided by DFT repository (ftp://ftp.dl.ac.uk/qcg/dft_library/index.html)
-!The global variable "iDFTxcsel" is used to select the XC functional, see manual
+!The functionals are natively implemented in DFTxc.f90 (module DFTxc)
+!The global variable "iDFTxcsel" is used to select the XC functional:
+!  Exchange    : 0=LDA, 1=B88, 2=PBE, 3=PW91, 4=TPSS, 5=revTPSS, 6=r2SCAN, 7=MN15-L
+!  Correlation : 30=VWN5, 31=P86, 32=LYP, 33=PW91, 34=PBE, 35=TPSS, 36=revTPSS, 37=r2SCAN, 38=MN15-L
+!  Combined XC : 70=B97, 71=HCTH/407, 72=MN15-L
+!  X+C pairs   : 80=SVWN5, 81=BP86, 82=BLYP, 83=BPW91, 84=PBE, 85=PW91, 86=TPSS, 87=revTPSS, 88=r2SCAN
 !Note that the inner core density represented by EDF field is not taken into account
 real*8 function DFTxcfunc(x,y,z)
 real*8 x,y,z
@@ -6339,22 +6292,40 @@ end function
 !ispin=0: Closed-shell form, =1: Alpha spin, =2: Beta spin
 real*8 function DFTxcpot(x,y,z,ispin)
 real*8 x,y,z
-integer ispin
+integer ispin,func_id,ierr
+character(len=24) xcname
+call DFTxc_sel_to_id(iDFTxcsel,func_id,ierr)
+if (ierr/=0) then
+	write(*,"(a,i0,a)") " Error: Unsupported iDFTxcsel value (",iDFTxcsel,") in DFTxcpot!"
+	write(*,*) "Press ENTER button to exit program"
+	read(*,*)
+	stop
+end if
+if (DFTxc_is_mgga(func_id)) then
+	call DFTxc_info(func_id,name=xcname)
+	write(*,"(a)") " Error: Selected functional ("//trim(xcname)//") is a meta-GGA functional."
+	write(*,"(a)") " Multiplicative local Kohn-Sham XC potential v_xc(r) is not defined for meta-GGAs"
+	write(*,"(a)") " (their potential is non-multiplicative in generalized Kohn-Sham theory)."
+	write(*,"(a)") " Please select an LDA or GGA functional in iDFTxcsel for XC potential calculation."
+	write(*,*) "Press ENTER button to exit program"
+	read(*,*)
+	stop
+end if
 if ((wfntype==0.or.wfntype==3).and.ispin/=0) then !Closed-shell system but calculate alpha or beta spin
-	write(*,"(a)") " Error: This is a closed-shell system, but you request to calculate potential of alpha or beta spin, &
-    this is not meaningless. Please use the 1100th user-defined function instead"
-    write(*,*) "Press ENTER button to exit program"
-    read(*,*)
-    stop
+	write(*,"(a)") " Error: This is a closed-shell system, but you request to calculate potential of alpha or beta spin,"
+	write(*,"(a)") " this is meaningless. Please use the 1100th user-defined function instead"
+	write(*,*) "Press ENTER button to exit program"
+	read(*,*)
+	stop
 end if
 if ((wfntype==1.or.wfntype==2.or.wfntype==4).and.ispin==0) then !Open-shell system but calculate all-electron potential
-	write(*,"(a)") " Error: This is an open-shell system, but you request to calculate potential of all electrons, &
-    this is not meaningless. Please use the 1101th or 1102th user-defined function instead"
-    write(*,*) "Press ENTER button to exit program"
-    read(*,*)
-    stop
+	write(*,"(a)") " Error: This is an open-shell system, but you request to calculate potential of all electrons,"
+	write(*,"(a)") " this is meaningless. Please use the 1101th or 1102th user-defined function instead"
+	write(*,*) "Press ENTER button to exit program"
+	read(*,*)
+	stop
 end if
-	
+
 if (ispin==0) then !Closed-shell
 	DFTxcpot=DFTxcpot_close(x,y,z)
 else !Open-shell
@@ -6365,373 +6336,301 @@ end function
 
 
 
-!!----- Closed-shell form of DFTxcfunc routine
+!!----- Closed-shell form of DFTxcfunc routine (supports LDA, GGA, and meta-GGA)
 real*8 function DFTxcfunc_close(x,y,z)
-real*8 x,y,z
-call gendensgradab(x,y,z,adens,bdens,tdens,agrad,bgrad,tgrad,abgrad)
-call getXCdata_close(0,tdens,tgrad**2,DFTxcfunc_close,rnouse,rnouse,rnouse,rnouse,rnouse)
-end function
-
-!!----- Closed-shell form of DFTxcpot routine
-real*8 function DFTxcpot_close(x,y,z)
-real*8 x,y,z,wfnval(nmo),wfnderv(3,nmo),wfnhess(3,3,nmo),gradrho(3),hessrho(3,3),tmparr(3,1),tmpval(1,1),lapltot
+real*8 x,y,z,wfnval(nmo),wfnderv(3,nmo),gradrho(3),rho,sigma,tau,dum(5)
+integer i
+call orbderv(2,1,nmo,x,y,z,wfnval,wfnderv)
 rho=0D0
 gradrho=0D0
-call orbderv(4,1,nmo,x,y,z,wfnval,wfnderv,wfnhess)
+tau=0D0
 do i=1,nmo
+	if (MOocc(i)==0D0) cycle
 	rho=rho+MOocc(i)*wfnval(i)**2
 	gradrho(:)=gradrho(:)+MOocc(i)*wfnval(i)*wfnderv(:,i)
+	tau=tau+MOocc(i)*sum(wfnderv(:,i)**2)
 end do
-gradrho=2*gradrho
-hessrho(1,1)=2*sum( MOocc(1:nmo)*( wfnderv(1,1:nmo)**2 + wfnval(1:nmo)*wfnhess(1,1,1:nmo) ) )
-hessrho(2,2)=2*sum( MOocc(1:nmo)*( wfnderv(2,1:nmo)**2 + wfnval(1:nmo)*wfnhess(2,2,1:nmo) ) )
-hessrho(3,3)=2*sum( MOocc(1:nmo)*( wfnderv(3,1:nmo)**2 + wfnval(1:nmo)*wfnhess(3,3,1:nmo) ) )
-hessrho(1,2)=2*sum( MOocc(1:nmo)*( wfnderv(1,1:nmo)*wfnderv(2,1:nmo)+wfnhess(1,2,1:nmo)*wfnval(1:nmo) ) )
-hessrho(2,3)=2*sum( MOocc(1:nmo)*( wfnderv(2,1:nmo)*wfnderv(3,1:nmo)+wfnhess(2,3,1:nmo)*wfnval(1:nmo) ) )
-hessrho(1,3)=2*sum( MOocc(1:nmo)*( wfnderv(1,1:nmo)*wfnderv(3,1:nmo)+wfnhess(1,3,1:nmo)*wfnval(1:nmo) ) )
-hessrho(2,1)=hessrho(1,2)
-hessrho(3,2)=hessrho(2,3)
-hessrho(3,1)=hessrho(1,3)
+gradrho=2D0*gradrho
+sigma=sum(gradrho(:)**2)
+tau=0.5D0*tau
+call getXCdata_close(0,rho,sigma,DFTxcfunc_close,dum(1),dum(2),dum(3),dum(4),dum(5),tau=tau)
+end function
+
+!!----- Closed-shell form of DFTxcpot routine (exact analytical LDA/GGA potential)
+real*8 function DFTxcpot_close(x,y,z)
+real*8 x,y,z,wfnval(nmo),wfnderv(3,nmo),wfnhess(3,3,nmo),gradrho(3),hessrho(3,3),gradsig(3)
+real*8 rho,sigma,lapltot,value,d1rho,d1sig,d2rho,d2rhosig,d2sig
+integer i
+rho=0D0
+gradrho=0D0
+hessrho=0D0
+call orbderv(4,1,nmo,x,y,z,wfnval,wfnderv,wfnhess)
+do i=1,nmo
+	if (MOocc(i)==0D0) cycle
+	rho=rho+MOocc(i)*wfnval(i)**2
+	gradrho(:)=gradrho(:)+MOocc(i)*wfnval(i)*wfnderv(:,i)
+	hessrho(1,1)=hessrho(1,1)+MOocc(i)*(wfnderv(1,i)**2+wfnval(i)*wfnhess(1,1,i))
+	hessrho(2,2)=hessrho(2,2)+MOocc(i)*(wfnderv(2,i)**2+wfnval(i)*wfnhess(2,2,i))
+	hessrho(3,3)=hessrho(3,3)+MOocc(i)*(wfnderv(3,i)**2+wfnval(i)*wfnhess(3,3,i))
+	hessrho(1,2)=hessrho(1,2)+MOocc(i)*(wfnderv(1,i)*wfnderv(2,i)+wfnval(i)*wfnhess(1,2,i))
+	hessrho(2,3)=hessrho(2,3)+MOocc(i)*(wfnderv(2,i)*wfnderv(3,i)+wfnval(i)*wfnhess(2,3,i))
+	hessrho(1,3)=hessrho(1,3)+MOocc(i)*(wfnderv(1,i)*wfnderv(3,i)+wfnval(i)*wfnhess(1,3,i))
+end do
+gradrho=2D0*gradrho
+hessrho(1,1)=2D0*hessrho(1,1); hessrho(2,2)=2D0*hessrho(2,2); hessrho(3,3)=2D0*hessrho(3,3)
+hessrho(1,2)=2D0*hessrho(1,2); hessrho(2,3)=2D0*hessrho(2,3); hessrho(1,3)=2D0*hessrho(1,3)
+hessrho(2,1)=hessrho(1,2);     hessrho(3,2)=hessrho(2,3);     hessrho(3,1)=hessrho(1,3)
 lapltot=hessrho(1,1)+hessrho(2,2)+hessrho(3,3)
 sigma=sum(gradrho(:)**2)
-tmparr(:,1)=gradrho
-tmpval=matmul(2*matmul(transpose(tmparr),hessrho),tmparr) !dot product between grad(sigma) and grad(rho)
+gradsig=2D0*matmul(hessrho,gradrho)
 call getXCdata_close(2,rho,sigma,value,d1rho,d1sig,d2rho,d2rhosig,d2sig)
-DFTxcpot_close=d1rho-2*(d2rhosig*sigma+d2sig*tmpval(1,1)+d1sig*lapltot)
+DFTxcpot_close=d1rho-2D0*(d2rhosig*sigma+d2sig*sum(gradsig(:)*gradrho(:))+d1sig*lapltot)
 end function
 
 
 
 
-!!---- For closed-shell cases. Input rho and gradrho^2, return the value and its derivative of selected XC (or X/C only) functional
-!The global variable "iDFTxcsel" is used to select the XC functional, see manual
-!ixcderv=0: only get value, =1: also get d1rho and d1sig, =2: also get d2rho, d2rhosig and d2sig
-!rho, sigma: inputted rho and gradrho^2
-!value: outputted integrand of functional
-!d1rho, d1sig: 1st derivative of functional w.r.t. rho and sigma, respectively
-!d2rho, d2sig: 2nd derivative of functional w.r.t. rho and sigma, respectively
-!d2rhosig: 1st derv w.r.t. rho and 1st derv w.r.t. sigma
-subroutine getXCdata_close(ixcderv,rho,sigma,value,d1rho,d1sig,d2rho,d2rhosig,d2sig)
-integer ixcderv
-real*8 rho,sigma,value,d1rho,d1sig,d2rho,d2rhosig,d2sig,rhoa1(1),sigmaaa1(1)
-real*8 XCzk(1),Xzk(1),Czk(1),XCvrhoa(1),Xvrhoa(1),Cvrhoa(1),XCvsigmaaa(1),Xvsigmaaa(1),Cvsigmaaa(1)
-real*8 XCv2rhoa2(1),Xv2rhoa2(1),Cv2rhoa2(1),XCv2rhoasigmaaa(1),Xv2rhoasigmaaa(1),Cv2rhoasigmaaa(1)
-real*8 XCv2sigmaaa2(1),Xv2sigmaaa2(1),Cv2sigmaaa2(1)
-rhoa1(1)=rho
-sigmaaa1(1)=sigma
-!X part
-if (iDFTxcsel==0.or.iDFTxcsel==80) then
-	call rks_x_lda(ixcderv,1,rhoa1,sigmaaa1,Xzk,Xvrhoa,Xvsigmaaa,Xv2rhoa2,Xv2rhoasigmaaa,Xv2sigmaaa2)
-else if (iDFTxcsel==1.or.iDFTxcsel==81.or.iDFTxcsel==82.or.iDFTxcsel==83) then
-	call rks_x_b88(ixcderv,1,rhoa1,sigmaaa1,Xzk,Xvrhoa,Xvsigmaaa,Xv2rhoa2,Xv2rhoasigmaaa,Xv2sigmaaa2)
-else if (iDFTxcsel==2.or.iDFTxcsel==84) then
-	call rks_x_pbe(ixcderv,1,rhoa1,sigmaaa1,Xzk,Xvrhoa,Xvsigmaaa,Xv2rhoa2,Xv2rhoasigmaaa,Xv2sigmaaa2)
-else if (iDFTxcsel==3.or.iDFTxcsel==85) then
-	call rks_x_pw91(ixcderv,1,rhoa1,sigmaaa1,Xzk,Xvrhoa,Xvsigmaaa,Xv2rhoa2,Xv2rhoasigmaaa,Xv2sigmaaa2)
+!!---- For closed-shell cases. Input rho, gradrho^2 (and optionally tau), return value and derivatives of selected XC functional
+!The global variable "iDFTxcsel" is used to select the XC functional, see comment of DFTxcfunc
+!ixcderv=0: only get value, =1: also get 1st derivatives, =2: also get 2nd derivatives
+!rho, sigma, tau: inputted rho, |grad(rho)|^2, and optional positive-definite kinetic energy density (with 1/2 factor)
+!value: outputted integrand of functional f_xc
+!d1rho, d1sig, d1tau: 1st partial derivatives of f_xc w.r.t. rho, sigma, tau
+!d2rho, d2rhosig, d2sig, d2rhotau, d2sigtau, d2tau2: 2nd partial derivatives of f_xc
+subroutine getXCdata_close(ixcderv,rho,sigma,value,d1rho,d1sig,d2rho,d2rhosig,d2sig,&
+	tau,d1tau,d2rhotau,d2sigtau,d2tau2)
+integer ixcderv,func_id,ierr
+real*8 rho,sigma,value,d1rho,d1sig,d2rho,d2rhosig,d2sig
+real*8, intent(in), optional :: tau
+real*8, optional :: d1tau,d2rhotau,d2sigtau,d2tau2
+call DFTxc_sel_to_id(iDFTxcsel,func_id,ierr)
+if (ierr/=0) then
+	write(*,"(a,i0,a)") " Error: Unsupported iDFTxcsel value (",iDFTxcsel,") in getXCdata_close!"
+	write(*,*) "Press ENTER button to exit program"
+	read(*,*)
+	stop
 end if
-!C part
-if (iDFTxcsel==30.or.iDFTxcsel==80) then
-	call rks_c_vwn5(ixcderv,1,rhoa1,sigmaaa1,Czk,Cvrhoa,Cvsigmaaa,Cv2rhoa2,Cv2rhoasigmaaa,Cv2sigmaaa2)
-else if (iDFTxcsel==31.or.iDFTxcsel==81) then
-	call rks_c_p86(ixcderv,1,rhoa1,sigmaaa1,Czk,Cvrhoa,Cvsigmaaa,Cv2rhoa2,Cv2rhoasigmaaa,Cv2sigmaaa2)
-else if (iDFTxcsel==32.or.iDFTxcsel==82) then
-	call rks_c_lyp(ixcderv,1,rhoa1,sigmaaa1,Czk,Cvrhoa,Cvsigmaaa,Cv2rhoa2,Cv2rhoasigmaaa,Cv2sigmaaa2)
-else if (iDFTxcsel==33.or.iDFTxcsel==83.or.iDFTxcsel==85) then
-	call rks_c_pw91(ixcderv,1,rhoa1,sigmaaa1,Czk,Cvrhoa,Cvsigmaaa,Cv2rhoa2,Cv2rhoasigmaaa,Cv2sigmaaa2)
-else if (iDFTxcsel==34.or.iDFTxcsel==84) then
-	call rks_c_pbe(ixcderv,1,rhoa1,sigmaaa1,Czk,Cvrhoa,Cvsigmaaa,Cv2rhoa2,Cv2rhoasigmaaa,Cv2sigmaaa2)
-end if
-!Whole XC
-if (iDFTxcsel==70) then
-	call rks_xc_b97(ixcderv,1,rhoa1,sigmaaa1,XCzk,XCvrhoa,XCvsigmaaa,XCv2rhoa2,XCv2rhoasigmaaa,XCv2sigmaaa2)
-else if (iDFTxcsel==71) then
-	call rks_xc_hcth407(ixcderv,1,rhoa1,sigmaaa1,XCzk,XCvrhoa,XCvsigmaaa,XCv2rhoa2,XCv2rhoasigmaaa,XCv2sigmaaa2)
-else if (iDFTxcsel>=80.and.iDFTxcsel<99) then
-	XCzk=Xzk+Czk
-	XCvrhoa=Xvrhoa+Cvrhoa
-	XCvsigmaaa=Xvsigmaaa+Cvsigmaaa
-	XCv2rhoa2=Xv2rhoa2+Cv2rhoa2
-	XCv2rhoasigmaaa=Xv2rhoasigmaaa+Cv2rhoasigmaaa
-	XCv2sigmaaa2=Xv2sigmaaa2+Cv2sigmaaa2
-end if
-!Note that the problem of derivative of the DFT repository is revised by dividing a factor, similarly hereinafter
-if (iDFTxcsel<30) then
-	value=Xzk(1)
-	d1rho=Xvrhoa(1)
-	d1sig=Xvsigmaaa(1)/4D0
-	d2rho=Xv2rhoa2(1)/2D0
-	d2rhosig=Xv2rhoasigmaaa(1)/4D0
-	d2sig=Xv2sigmaaa2(1)/16D0
-else if (iDFTxcsel<70) then
-	value=Czk(1)
-	d1rho=Cvrhoa(1)
-	d1sig=Cvsigmaaa(1)/4D0
-	d2rho=Cv2rhoa2(1)/2D0
-	d2rhosig=Cv2rhoasigmaaa(1)/4D0
-	d2sig=Cv2sigmaaa2(1)/16D0
-else if (iDFTxcsel<100) then
-	value=XCzk(1)
-	d1rho=XCvrhoa(1)
-	d1sig=XCvsigmaaa(1)/4D0
-	d2rho=XCv2rhoa2(1)/2D0
-	d2rhosig=XCv2rhoasigmaaa(1)/4D0
-	d2sig=XCv2sigmaaa2(1)/16D0
+if (ixcderv<=0) then
+	call DFTxc_point_rks(func_id,0,rho,sigma=sigma,tau=tau,zk=value)
+else if (ixcderv==1) then
+	call DFTxc_point_rks(func_id,1,rho,sigma=sigma,tau=tau,zk=value,&
+		vrho=d1rho,vsigma=d1sig,vtau=d1tau)
+else
+	call DFTxc_point_rks(func_id,2,rho,sigma=sigma,tau=tau,zk=value,&
+		vrho=d1rho,vsigma=d1sig,vtau=d1tau,&
+		v2rho2=d2rho,v2rhosigma=d2rhosig,v2rhotau=d2rhotau,&
+		v2sigma2=d2sig,v2sigmatau=d2sigtau,v2tau2=d2tau2)
 end if
 end subroutine
 
 
 
-!!------ Open-shell form of DFTxcfunc routine
+!!------ Open-shell form of DFTxcfunc routine (supports LDA, GGA, and meta-GGA)
 real*8 function DFTxcfunc_open(x,y,z)
-real*8 x,y,z
-call gendensgradab(x,y,z,adens,bdens,tdens,agrad,bgrad,tgrad,abgrad)
-call getXCdata_open(0,adens,bdens,agrad**2,bgrad**2,abgrad,DFTxcfunc_open,&
-sb,sb,sb,sb,sb,sb,sb,sb,sb,sb,sb,sb,sb,sb,sb,sb,sb,sb,sb,sb)
+real*8 x,y,z,wfnval(nmo),wfnderv(3,nmo),gradrhoa(3),gradrhob(3),gradtmp(3)
+real*8 adens,bdens,sigaa,sigbb,sigab,taua,taub,rhotmp,tautmp,dum(20)
+integer i
+call orbderv(2,1,nmo,x,y,z,wfnval,wfnderv)
+adens=0D0
+bdens=0D0
+gradrhoa=0D0
+gradrhob=0D0
+taua=0D0
+taub=0D0
+do i=1,nmo
+	if (MOocc(i)==0D0) cycle
+	rhotmp=MOocc(i)*wfnval(i)**2
+	gradtmp(:)=MOocc(i)*wfnval(i)*wfnderv(:,i)
+	tautmp=MOocc(i)*sum(wfnderv(:,i)**2)
+	if (MOtype(i)==1) then
+		adens=adens+rhotmp
+		gradrhoa(:)=gradrhoa(:)+gradtmp(:)
+		taua=taua+tautmp
+	else if (MOtype(i)==2) then
+		bdens=bdens+rhotmp
+		gradrhob(:)=gradrhob(:)+gradtmp(:)
+		taub=taub+tautmp
+	else if (MOtype(i)==0) then
+		adens=adens+0.5D0*rhotmp
+		bdens=bdens+0.5D0*rhotmp
+		gradrhoa(:)=gradrhoa(:)+0.5D0*gradtmp(:)
+		gradrhob(:)=gradrhob(:)+0.5D0*gradtmp(:)
+		taua=taua+0.5D0*tautmp
+		taub=taub+0.5D0*tautmp
+	end if
+end do
+gradrhoa=2D0*gradrhoa
+gradrhob=2D0*gradrhob
+sigaa=sum(gradrhoa(:)**2)
+sigbb=sum(gradrhob(:)**2)
+sigab=sum(gradrhoa(:)*gradrhob(:))
+taua=0.5D0*taua
+taub=0.5D0*taub
+call getXCdata_open(0,adens,bdens,sigaa,sigbb,sigab,DFTxcfunc_open,&
+	dum(1),dum(2),dum(3),dum(4),dum(5),dum(6),dum(7),dum(8),&
+	dum(9),dum(10),dum(11),dum(12),dum(13),dum(14),&
+	dum(15),dum(16),dum(17),dum(18),dum(19),dum(20),taua=taua,taub=taub)
 end function
 
 
-!!------ Open-shell form of DFTxcpot routine
-!For simplicity, this function uses numerical way to evaluate some intermediate derivatives
+!!------ Open-shell form of DFTxcpot routine (exact analytical LDA/GGA potential)
 !ispin=1: XC potential of alpha spin, =2: beta spin
 real*8 function DFTxcpot_open(x,y,z,ispin)
-integer ispin
-real*8 x,y,z
-real*8 rhoa,rhob,gradrhoa(3),gradrhob(3),laplrhoa,laplrhob
-real*8 tmpvec1(3),tmpvec2(3),rhoa_tmp,rhob_tmp,gradrhoa_tmp(3),gradrhob_tmp(3)
-
-diff=1E-5
-call gendens_gradvec_lapl_ab(x,y,z,rhoa,rhob,gradrhoa,gradrhob,sigaa,sigbb,sigab,laplrhoa,laplrhob)
-call getXCdata_open(1,rhoa,rhob,sigaa,sigbb,sigab,s,d1rhoa,d1rhob,d1sigaa,d1sigbb,d1sigab,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s) !Useless data assign to s
-!write(*,*) sigaa,sigbb,sigab
-!write(*,*) gradrhoa
-!write(*,*) gradrhob
-!write(*,*) gradrhoa+gradrhob
+integer ispin,i
+real*8 x,y,z,wfnval(nmo),wfnderv(3,nmo),wfnhess(3,3,nmo)
+real*8 rhoa,rhob,gradrhoa(3),gradrhob(3),hessrhoa(3,3),hessrhob(3,3)
+real*8 rhotmp,gradtmp(3),h11,h22,h33,h12,h23,h13
+real*8 laplrhoa,laplrhob,sigaa,sigbb,sigab
+real*8 gradsigaa(3),gradsigbb(3),gradsigab(3),grad_d1sig1(3),grad_d1sigab(3)
+real*8 value,d1rhoa,d1rhob,d1sigaa,d1sigbb,d1sigab
+real*8 d2rhoaa,d2rhobb,d2rhoab
+real*8 d2rhoasigaa,d2rhoasigab,d2rhoasigbb,d2rhobsigbb,d2rhobsigab,d2rhobsigaa
+real*8 d2sigaaaa,d2sigaaab,d2sigaabb,d2sigabab,d2sigabbb,d2sigbbbb
+call orbderv(4,1,nmo,x,y,z,wfnval,wfnderv,wfnhess)
+rhoa=0D0
+rhob=0D0
+gradrhoa=0D0
+gradrhob=0D0
+hessrhoa=0D0
+hessrhob=0D0
+do i=1,nmo
+	if (MOocc(i)==0D0) cycle
+	rhotmp=MOocc(i)*wfnval(i)**2
+	gradtmp(:)=MOocc(i)*wfnval(i)*wfnderv(:,i)
+	h11=MOocc(i)*(wfnderv(1,i)**2+wfnval(i)*wfnhess(1,1,i))
+	h22=MOocc(i)*(wfnderv(2,i)**2+wfnval(i)*wfnhess(2,2,i))
+	h33=MOocc(i)*(wfnderv(3,i)**2+wfnval(i)*wfnhess(3,3,i))
+	h12=MOocc(i)*(wfnderv(1,i)*wfnderv(2,i)+wfnval(i)*wfnhess(1,2,i))
+	h23=MOocc(i)*(wfnderv(2,i)*wfnderv(3,i)+wfnval(i)*wfnhess(2,3,i))
+	h13=MOocc(i)*(wfnderv(1,i)*wfnderv(3,i)+wfnval(i)*wfnhess(1,3,i))
+	if (MOtype(i)==1) then
+		rhoa=rhoa+rhotmp
+		gradrhoa(:)=gradrhoa(:)+gradtmp(:)
+		hessrhoa(1,1)=hessrhoa(1,1)+h11
+		hessrhoa(2,2)=hessrhoa(2,2)+h22
+		hessrhoa(3,3)=hessrhoa(3,3)+h33
+		hessrhoa(1,2)=hessrhoa(1,2)+h12
+		hessrhoa(2,3)=hessrhoa(2,3)+h23
+		hessrhoa(1,3)=hessrhoa(1,3)+h13
+	else if (MOtype(i)==2) then
+		rhob=rhob+rhotmp
+		gradrhob(:)=gradrhob(:)+gradtmp(:)
+		hessrhob(1,1)=hessrhob(1,1)+h11
+		hessrhob(2,2)=hessrhob(2,2)+h22
+		hessrhob(3,3)=hessrhob(3,3)+h33
+		hessrhob(1,2)=hessrhob(1,2)+h12
+		hessrhob(2,3)=hessrhob(2,3)+h23
+		hessrhob(1,3)=hessrhob(1,3)+h13
+	else if (MOtype(i)==0) then
+		rhoa=rhoa+0.5D0*rhotmp
+		rhob=rhob+0.5D0*rhotmp
+		gradrhoa(:)=gradrhoa(:)+0.5D0*gradtmp(:)
+		gradrhob(:)=gradrhob(:)+0.5D0*gradtmp(:)
+		hessrhoa(1,1)=hessrhoa(1,1)+0.5D0*h11
+		hessrhoa(2,2)=hessrhoa(2,2)+0.5D0*h22
+		hessrhoa(3,3)=hessrhoa(3,3)+0.5D0*h33
+		hessrhoa(1,2)=hessrhoa(1,2)+0.5D0*h12
+		hessrhoa(2,3)=hessrhoa(2,3)+0.5D0*h23
+		hessrhoa(1,3)=hessrhoa(1,3)+0.5D0*h13
+		hessrhob(1,1)=hessrhob(1,1)+0.5D0*h11
+		hessrhob(2,2)=hessrhob(2,2)+0.5D0*h22
+		hessrhob(3,3)=hessrhob(3,3)+0.5D0*h33
+		hessrhob(1,2)=hessrhob(1,2)+0.5D0*h12
+		hessrhob(2,3)=hessrhob(2,3)+0.5D0*h23
+		hessrhob(1,3)=hessrhob(1,3)+0.5D0*h13
+	end if
+end do
+gradrhoa=2D0*gradrhoa
+gradrhob=2D0*gradrhob
+hessrhoa(1,1)=2D0*hessrhoa(1,1); hessrhoa(2,2)=2D0*hessrhoa(2,2); hessrhoa(3,3)=2D0*hessrhoa(3,3)
+hessrhoa(1,2)=2D0*hessrhoa(1,2); hessrhoa(2,3)=2D0*hessrhoa(2,3); hessrhoa(1,3)=2D0*hessrhoa(1,3)
+hessrhoa(2,1)=hessrhoa(1,2);     hessrhoa(3,2)=hessrhoa(2,3);     hessrhoa(3,1)=hessrhoa(1,3)
+hessrhob(1,1)=2D0*hessrhob(1,1); hessrhob(2,2)=2D0*hessrhob(2,2); hessrhob(3,3)=2D0*hessrhob(3,3)
+hessrhob(1,2)=2D0*hessrhob(1,2); hessrhob(2,3)=2D0*hessrhob(2,3); hessrhob(1,3)=2D0*hessrhob(1,3)
+hessrhob(2,1)=hessrhob(1,2);     hessrhob(3,2)=hessrhob(2,3);     hessrhob(3,1)=hessrhob(1,3)
+laplrhoa=hessrhoa(1,1)+hessrhoa(2,2)+hessrhoa(3,3)
+laplrhob=hessrhob(1,1)+hessrhob(2,2)+hessrhob(3,3)
+sigaa=sum(gradrhoa(:)**2)
+sigbb=sum(gradrhob(:)**2)
+sigab=sum(gradrhoa(:)*gradrhob(:))
+gradsigaa=2D0*matmul(hessrhoa,gradrhoa)
+gradsigbb=2D0*matmul(hessrhob,gradrhob)
+gradsigab=matmul(hessrhoa,gradrhob)+matmul(hessrhob,gradrhoa)
+call getXCdata_open(2,rhoa,rhob,sigaa,sigbb,sigab,value,d1rhoa,d1rhob,d1sigaa,d1sigbb,d1sigab,&
+	d2rhoaa,d2rhobb,d2rhoab,&
+	d2rhoasigaa,d2rhoasigab,d2rhoasigbb,d2rhobsigbb,d2rhobsigab,d2rhobsigaa,&
+	d2sigaaaa,d2sigaaab,d2sigaabb,d2sigabab,d2sigabbb,d2sigbbbb)
+grad_d1sigab = d2rhoasigab*gradrhoa + d2rhobsigab*gradrhob &
+	+ d2sigaaab*gradsigaa + d2sigabab*gradsigab + d2sigabbb*gradsigbb
 if (ispin==1) then !Alpha
-	!tmpvec1(i)= Derivative of d1sigaa in direction i
-	!tmpvec2(i)= Derivative of d1sigab in direction i
-	!dx
-	call gendens_gradvec_lapl_ab(x+diff,y,z,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_xadd,d1sigbb_tmp,d1sigab_xadd,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	call gendens_gradvec_lapl_ab(x-diff,y,z,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_xmin,d1sigbb_tmp,d1sigab_xmin,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	tmpvec1(1)=(d1sigaa_xadd-d1sigaa_xmin)/(2*diff)
-	tmpvec2(1)=(d1sigab_xadd-d1sigab_xmin)/(2*diff)
-	!dy
-	call gendens_gradvec_lapl_ab(x,y+diff,z,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_yadd,d1sigbb_tmp,d1sigab_yadd,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	call gendens_gradvec_lapl_ab(x,y-diff,z,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_ymin,d1sigbb_tmp,d1sigab_ymin,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	tmpvec1(2)=(d1sigaa_yadd-d1sigaa_ymin)/(2*diff)
-	tmpvec2(2)=(d1sigab_yadd-d1sigab_ymin)/(2*diff)
-	!dz
-	call gendens_gradvec_lapl_ab(x,y,z+diff,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_zadd,d1sigbb_tmp,d1sigab_zadd,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	call gendens_gradvec_lapl_ab(x,y,z-diff,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_zmin,d1sigbb_tmp,d1sigab_zmin,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	tmpvec1(3)=(d1sigaa_zadd-d1sigaa_zmin)/(2*diff)
-	tmpvec2(3)=(d1sigab_zadd-d1sigab_zmin)/(2*diff)
-
-	DFTxcpot_open = d1rhoa - 2*(sum(tmpvec1(:)*gradrhoa(:)) + d1sigaa*laplrhoa) - (sum(tmpvec2(:)*gradrhob(:)) + d1sigab*laplrhob )
+	grad_d1sig1 = d2rhoasigaa*gradrhoa + d2rhobsigaa*gradrhob &
+		+ d2sigaaaa*gradsigaa + d2sigaaab*gradsigab + d2sigaabb*gradsigbb
+	DFTxcpot_open = d1rhoa - 2D0*(sum(grad_d1sig1(:)*gradrhoa(:)) + d1sigaa*laplrhoa) &
+		- (sum(grad_d1sigab(:)*gradrhob(:)) + d1sigab*laplrhob)
 else if (ispin==2) then !Beta
-	!tmpvec1(i)= Derivative of d1sigbb in direction i
-	!tmpvec2(i)= Derivative of d1sigab in direction i
-	!dx
-	call gendens_gradvec_lapl_ab(x+diff,y,z,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_tmp,d1sigbb_xadd,d1sigab_xadd,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	call gendens_gradvec_lapl_ab(x-diff,y,z,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_tmp,d1sigbb_xmin,d1sigab_xmin,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	tmpvec1(1)=(d1sigbb_xadd-d1sigbb_xmin)/(2*diff)
-	tmpvec2(1)=(d1sigab_xadd-d1sigab_xmin)/(2*diff)
-	!dy
-	call gendens_gradvec_lapl_ab(x,y+diff,z,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_tmp,d1sigbb_yadd,d1sigab_yadd,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	call gendens_gradvec_lapl_ab(x,y-diff,z,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_tmp,d1sigbb_ymin,d1sigab_ymin,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	tmpvec1(2)=(d1sigbb_yadd-d1sigbb_ymin)/(2*diff)
-	tmpvec2(2)=(d1sigab_yadd-d1sigab_ymin)/(2*diff)
-	!dz
-	call gendens_gradvec_lapl_ab(x,y,z+diff,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_tmp,d1sigbb_zadd,d1sigab_zadd,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	call gendens_gradvec_lapl_ab(x,y,z-diff,rhoa_tmp,rhob_tmp,gradrhoa_tmp,gradrhob_tmp,sigaa,sigbb,sigab,rnouse,rnouse)
-	call getXCdata_open(1,rhoa_tmp,rhob_tmp,sigaa,sigbb,sigab,s,s,s,d1sigaa_tmp,d1sigbb_zmin,d1sigab_zmin,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)
-	tmpvec1(3)=(d1sigbb_zadd-d1sigbb_zmin)/(2*diff)
-	tmpvec2(3)=(d1sigab_zadd-d1sigab_zmin)/(2*diff)
-
-	DFTxcpot_open = d1rhob - 2*(sum(tmpvec1(:)*gradrhob(:)) + d1sigbb*laplrhob) - (sum(tmpvec2(:)*gradrhoa(:)) + d1sigab*laplrhoa )
+	grad_d1sig1 = d2rhoasigbb*gradrhoa + d2rhobsigbb*gradrhob &
+		+ d2sigaabb*gradsigaa + d2sigabbb*gradsigab + d2sigbbbb*gradsigbb
+	DFTxcpot_open = d1rhob - 2D0*(sum(grad_d1sig1(:)*gradrhob(:)) + d1sigbb*laplrhob) &
+		- (sum(grad_d1sigab(:)*gradrhoa(:)) + d1sigab*laplrhoa)
+else
+	DFTxcpot_open = 0D0
 end if
 end function
 
 
-!!---- For open-shell cases. Input rho and gradrho^2, return the value and its derivative of selected XC (or X/C only) functional
-!The global variable "iDFTxcsel" is used to select the XC functional, see manual
+!!---- For open-shell cases. Input spin densities, gradient invariants (and optionally taua/taub),
+!return value and derivatives of selected XC (or X/C only) functional
+!The global variable "iDFTxcsel" is used to select the XC functional, see comment of DFTxcfunc
 !ixcderv=0: only get value, =1: also get 1st derv., =2: also get 2nd derv.
 !Input quantities:
-!rhoa=rho_alpha   rhob=rho_beta
-!sigaa=|gradrho_alpha|^2  sigbb=|gradrho_beta|^2
-!sigab=Dot product between gradrho_alpha and gradrho_beta
-subroutine getXCdata_open(ixcderv,rhoa,rhob,sigaa,sigbb,sigab,value,d1rhoa,d1rhob,d1sigaa,d1sigbb,d1sigab,d2rhoaa,d2rhobb,d2rhoab,&
-d2rhoasigaa,d2rhoasigab,d2rhoasigbb,d2rhobsigbb,d2rhobsigab,d2rhobsigaa,d2sigaaaa,d2sigaaab,d2sigaabb,d2sigabab,d2sigabbb,d2sigbbbb)
-integer ixcderv
-!Input arguments
+!rhoa=rho_alpha,  rhob=rho_beta
+!sigaa=|grad(rhoa)|^2,  sigbb=|grad(rhob)|^2,  sigab=grad(rhoa).grad(rhob)
+!taua, taub (optional): positive-definite spin kinetic energy densities (with 1/2 factor)
+subroutine getXCdata_open(ixcderv,rhoa,rhob,sigaa,sigbb,sigab,value,&
+	d1rhoa,d1rhob,d1sigaa,d1sigbb,d1sigab,d2rhoaa,d2rhobb,d2rhoab,&
+	d2rhoasigaa,d2rhoasigab,d2rhoasigbb,d2rhobsigbb,d2rhobsigab,d2rhobsigaa,&
+	d2sigaaaa,d2sigaaab,d2sigaabb,d2sigabab,d2sigabbb,d2sigbbbb,&
+	taua,taub,d1taua,d1taub,d2rhoataua,d2rhoataub,d2rhobtaua,d2rhobtaub,&
+	d2sigaataua,d2sigaataub,d2sigabtaua,d2sigabtaub,d2sigbbtaua,d2sigbbtaub,&
+	d2tauaa,d2tauab,d2taubb)
+integer ixcderv,func_id,ierr
 real*8 rhoa,rhob,sigaa,sigbb,sigab,value,d1rhoa,d1rhob,d1sigaa,d1sigbb,d1sigab,d2rhoaa,d2rhobb,d2rhoab,&
-d2rhoasigaa,d2rhoasigab,d2rhoasigbb,d2rhobsigbb,d2rhobsigab,d2rhobsigaa,d2sigaaaa,d2sigaaab,d2sigaabb,d2sigabab,d2sigabbb,d2sigbbbb
-!Inputted information
-real*8 rhoa1(1),rhob1(1),sigmaaa1(1),sigmabb1(1),sigmaab1(1)
-!Returned information
-real*8 Xzk(1),Xvrhoa(1),Xvrhob(1),Xvsigmaaa(1),Xvsigmabb(1),Xvsigmaab(1),Xv2rhoa2(1),Xv2rhob2(1),Xv2rhoab(1)&
-,Xv2rhoasigmaaa(1),Xv2rhoasigmaab(1),Xv2rhoasigmabb(1),Xv2rhobsigmabb(1),Xv2rhobsigmaab(1),Xv2rhobsigmaaa(1)&
-,Xv2sigmaaa2(1),Xv2sigmaaaab(1),Xv2sigmaaabb(1),Xv2sigmaab2(1),Xv2sigmaabbb(1),Xv2sigmabb2(1)
-real*8 Czk(1),Cvrhoa(1),Cvrhob(1),Cvsigmaaa(1),Cvsigmabb(1),Cvsigmaab(1),Cv2rhoa2(1),Cv2rhob2(1),Cv2rhoab(1)&
-,Cv2rhoasigmaaa(1),Cv2rhoasigmaab(1),Cv2rhoasigmabb(1),Cv2rhobsigmabb(1),Cv2rhobsigmaab(1),Cv2rhobsigmaaa(1)&
-,Cv2sigmaaa2(1),Cv2sigmaaaab(1),Cv2sigmaaabb(1),Cv2sigmaab2(1),Cv2sigmaabbb(1),Cv2sigmabb2(1)
-real*8 XCzk(1),XCvrhoa(1),XCvrhob(1),XCvsigmaaa(1),XCvsigmabb(1),XCvsigmaab(1),XCv2rhoa2(1),XCv2rhob2(1),XCv2rhoab(1)&
-,XCv2rhoasigmaaa(1),XCv2rhoasigmaab(1),XCv2rhoasigmabb(1),XCv2rhobsigmabb(1),XCv2rhobsigmaab(1),XCv2rhobsigmaaa(1)&
-,XCv2sigmaaa2(1),XCv2sigmaaaab(1),XCv2sigmaaabb(1),XCv2sigmaab2(1),XCv2sigmaabbb(1),XCv2sigmabb2(1)
-
-rhoa1(1)=rhoa
-rhob1(1)=rhob
-sigmaaa1(1)=sigaa
-sigmabb1(1)=sigbb
-sigmaab1(1)=sigab
-!X part
-if (iDFTxcsel==0.or.iDFTxcsel==80) then
-	call uks_x_lda(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,Xzk,Xvrhoa,Xvrhob,Xvsigmaaa,Xvsigmabb,Xvsigmaab,Xv2rhoa2,Xv2rhob2,Xv2rhoab,&
-	Xv2rhoasigmaaa,Xv2rhoasigmaab,Xv2rhoasigmabb,Xv2rhobsigmabb,Xv2rhobsigmaab,Xv2rhobsigmaaa,&
-	Xv2sigmaaa2,Xv2sigmaaaab,Xv2sigmaaabb,Xv2sigmaab2,Xv2sigmaabbb,Xv2sigmabb2)
-else if (iDFTxcsel==1.or.iDFTxcsel==81.or.iDFTxcsel==82.or.iDFTxcsel==83) then
-	call uks_x_b88(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,Xzk,Xvrhoa,Xvrhob,Xvsigmaaa,Xvsigmabb,Xvsigmaab,Xv2rhoa2,Xv2rhob2,Xv2rhoab,&
-	Xv2rhoasigmaaa,Xv2rhoasigmaab,Xv2rhoasigmabb,Xv2rhobsigmabb,Xv2rhobsigmaab,Xv2rhobsigmaaa,&
-	Xv2sigmaaa2,Xv2sigmaaaab,Xv2sigmaaabb,Xv2sigmaab2,Xv2sigmaabbb,Xv2sigmabb2)
-else if (iDFTxcsel==2.or.iDFTxcsel==84) then
-	call uks_x_pbe(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,Xzk,Xvrhoa,Xvrhob,Xvsigmaaa,Xvsigmabb,Xvsigmaab,Xv2rhoa2,Xv2rhob2,Xv2rhoab,&
-	Xv2rhoasigmaaa,Xv2rhoasigmaab,Xv2rhoasigmabb,Xv2rhobsigmabb,Xv2rhobsigmaab,Xv2rhobsigmaaa,&
-	Xv2sigmaaa2,Xv2sigmaaaab,Xv2sigmaaabb,Xv2sigmaab2,Xv2sigmaabbb,Xv2sigmabb2)
-else if (iDFTxcsel==3.or.iDFTxcsel==85) then
-	call uks_x_pw91(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,Xzk,Xvrhoa,Xvrhob,Xvsigmaaa,Xvsigmabb,Xvsigmaab,Xv2rhoa2,Xv2rhob2,Xv2rhoab,&
-	Xv2rhoasigmaaa,Xv2rhoasigmaab,Xv2rhoasigmabb,Xv2rhobsigmabb,Xv2rhobsigmaab,Xv2rhobsigmaaa,&
-	Xv2sigmaaa2,Xv2sigmaaaab,Xv2sigmaaabb,Xv2sigmaab2,Xv2sigmaabbb,Xv2sigmabb2)
+	d2rhoasigaa,d2rhoasigab,d2rhoasigbb,d2rhobsigbb,d2rhobsigab,d2rhobsigaa,&
+	d2sigaaaa,d2sigaaab,d2sigaabb,d2sigabab,d2sigabbb,d2sigbbbb
+real*8, intent(in), optional :: taua,taub
+real*8, optional :: d1taua,d1taub,d2rhoataua,d2rhoataub,d2rhobtaua,d2rhobtaub,&
+	d2sigaataua,d2sigaataub,d2sigabtaua,d2sigabtaub,d2sigbbtaua,d2sigbbtaub,&
+	d2tauaa,d2tauab,d2taubb
+call DFTxc_sel_to_id(iDFTxcsel,func_id,ierr)
+if (ierr/=0) then
+	write(*,"(a,i0,a)") " Error: Unsupported iDFTxcsel value (",iDFTxcsel,") in getXCdata_open!"
+	write(*,*) "Press ENTER button to exit program"
+	read(*,*)
+	stop
 end if
-!C part
-if (iDFTxcsel==30.or.iDFTxcsel==80) then
-	call uks_c_vwn5(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,Czk,Cvrhoa,Cvrhob,Cvsigmaaa,Cvsigmabb,Cvsigmaab,Cv2rhoa2,Cv2rhob2,Cv2rhoab,&
-	Cv2rhoasigmaaa,Cv2rhoasigmaab,Cv2rhoasigmabb,Cv2rhobsigmabb,Cv2rhobsigmaab,Cv2rhobsigmaaa,&
-	Cv2sigmaaa2,Cv2sigmaaaab,Cv2sigmaaabb,Cv2sigmaab2,Cv2sigmaabbb,Cv2sigmabb2)
-else if (iDFTxcsel==31.or.iDFTxcsel==81) then
-	call uks_c_p86(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,Czk,Cvrhoa,Cvrhob,Cvsigmaaa,Cvsigmabb,Cvsigmaab,Cv2rhoa2,Cv2rhob2,Cv2rhoab,&
-	Cv2rhoasigmaaa,Cv2rhoasigmaab,Cv2rhoasigmabb,Cv2rhobsigmabb,Cv2rhobsigmaab,Cv2rhobsigmaaa,&
-	Cv2sigmaaa2,Cv2sigmaaaab,Cv2sigmaaabb,Cv2sigmaab2,Cv2sigmaabbb,Cv2sigmabb2)
-else if (iDFTxcsel==32.or.iDFTxcsel==82) then
-	call uks_c_lyp(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,Czk,Cvrhoa,Cvrhob,Cvsigmaaa,Cvsigmabb,Cvsigmaab,Cv2rhoa2,Cv2rhob2,Cv2rhoab,&
-	Cv2rhoasigmaaa,Cv2rhoasigmaab,Cv2rhoasigmabb,Cv2rhobsigmabb,Cv2rhobsigmaab,Cv2rhobsigmaaa,&
-	Cv2sigmaaa2,Cv2sigmaaaab,Cv2sigmaaabb,Cv2sigmaab2,Cv2sigmaabbb,Cv2sigmabb2)
-else if (iDFTxcsel==33.or.iDFTxcsel==83.or.iDFTxcsel==85) then
-	call uks_c_pw91(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,Czk,Cvrhoa,Cvrhob,Cvsigmaaa,Cvsigmabb,Cvsigmaab,Cv2rhoa2,Cv2rhob2,Cv2rhoab,&
-	Cv2rhoasigmaaa,Cv2rhoasigmaab,Cv2rhoasigmabb,Cv2rhobsigmabb,Cv2rhobsigmaab,Cv2rhobsigmaaa,&
-	Cv2sigmaaa2,Cv2sigmaaaab,Cv2sigmaaabb,Cv2sigmaab2,Cv2sigmaabbb,Cv2sigmabb2)
-else if (iDFTxcsel==34.or.iDFTxcsel==84) then
-	call uks_c_pbe(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,Czk,Cvrhoa,Cvrhob,Cvsigmaaa,Cvsigmabb,Cvsigmaab,Cv2rhoa2,Cv2rhob2,Cv2rhoab,&
-	Cv2rhoasigmaaa,Cv2rhoasigmaab,Cv2rhoasigmabb,Cv2rhobsigmabb,Cv2rhobsigmaab,Cv2rhobsigmaaa,&
-	Cv2sigmaaa2,Cv2sigmaaaab,Cv2sigmaaabb,Cv2sigmaab2,Cv2sigmaabbb,Cv2sigmabb2)
-end if
-!Whole XC
-if (iDFTxcsel==70) then
-	call uks_xc_b97(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,XCzk,XCvrhoa,XCvrhob,XCvsigmaaa,XCvsigmabb,XCvsigmaab,XCv2rhoa2,XCv2rhob2,XCv2rhoab,&
-	XCv2rhoasigmaaa,XCv2rhoasigmaab,XCv2rhoasigmabb,XCv2rhobsigmabb,XCv2rhobsigmaab,XCv2rhobsigmaaa,&
-	XCv2sigmaaa2,XCv2sigmaaaab,XCv2sigmaaabb,XCv2sigmaab2,XCv2sigmaabbb,XCv2sigmabb2)
-else if (iDFTxcsel==71) then
-	call uks_xc_hcth407(ixcderv,1,rhoa1,rhob1,sigmaaa1,sigmabb1,sigmaab1,XCzk,XCvrhoa,XCvrhob,XCvsigmaaa,XCvsigmabb,XCvsigmaab,XCv2rhoa2,XCv2rhob2,XCv2rhoab,&
-	XCv2rhoasigmaaa,XCv2rhoasigmaab,XCv2rhoasigmabb,XCv2rhobsigmabb,XCv2rhobsigmaab,XCv2rhobsigmaaa,&
-	XCv2sigmaaa2,XCv2sigmaaaab,XCv2sigmaaabb,XCv2sigmaab2,XCv2sigmaabbb,XCv2sigmabb2)
-else if (iDFTxcsel>=80.and.iDFTxcsel<99) then
-	XCzk=Xzk+Czk
-	XCvrhoa=Xvrhoa+Cvrhoa
-	XCvrhob=Xvrhob+Cvrhob
-	XCvsigmaaa=Xvsigmaaa+Cvsigmaaa
-	XCvsigmabb=Xvsigmabb+Cvsigmabb
-	XCvsigmaab=Xvsigmaab+Cvsigmaab
-	XCv2rhoa2=Xv2rhoa2+Cv2rhoa2
-	XCv2rhob2=Xv2rhob2+Cv2rhob2
-	XCv2rhoab=Xv2rhoab+Cv2rhoab
-	XCv2rhoasigmaaa=Xv2rhoasigmaaa+Cv2rhoasigmaaa
-	XCv2rhoasigmaab=Xv2rhoasigmaab+Cv2rhoasigmaab
-	XCv2rhoasigmabb=Xv2rhoasigmabb+Cv2rhoasigmabb
-	XCv2rhobsigmabb=Xv2rhobsigmabb+Cv2rhobsigmabb
-	XCv2rhobsigmaab=Xv2rhobsigmaab+Cv2rhobsigmaab
-	XCv2rhobsigmaaa=Xv2rhobsigmaaa+Cv2rhobsigmaaa
-	XCv2sigmaaa2= Xv2sigmaaa2+Cv2sigmaaa2
-	XCv2sigmaaaab=Xv2sigmaaaab+Cv2sigmaaaab
-	XCv2sigmaaabb=Xv2sigmaaabb+Cv2sigmaaabb
-	XCv2sigmaab2= Xv2sigmaab2+Cv2sigmaab2
-	XCv2sigmaabbb=Xv2sigmaabbb+Cv2sigmaabbb
-	XCv2sigmabb2= Xv2sigmabb2+Cv2sigmabb2
-end if
-
-if (iDFTxcsel<30) then
-	value=Xzk(1)
-	d1rhoa=Xvrhoa(1)
-	d1rhob=Xvrhob(1)
-	d1sigaa=Xvsigmaaa(1)
-	d1sigbb=Xvsigmabb(1)
-	d1sigab=Xvsigmaab(1)
-	d2rhoaa=Xv2rhoa2(1)
-	d2rhobb=Xv2rhob2(1)
-	d2rhoab=Xv2rhoab(1)
-	d2rhoasigaa=Xv2rhoasigmaaa(1)
-	d2rhoasigab=Xv2rhoasigmaab(1)
-	d2rhoasigbb=Xv2rhoasigmabb(1)
-	d2rhobsigbb=Xv2rhobsigmabb(1)
-	d2rhobsigab=Xv2rhobsigmaab(1)
-	d2rhobsigaa=Xv2rhobsigmaaa(1)
-	d2sigaaaa=Xv2sigmaaa2(1)
-	d2sigaaab=Xv2sigmaaaab(1)
-	d2sigaabb=Xv2sigmaaabb(1)
-	d2sigabab=Xv2sigmaab2(1)
-	d2sigabbb=Xv2sigmaabbb(1)
-	d2sigbbbb=Xv2sigmabb2(1)
-else if (iDFTxcsel<70) then
-	value=Czk(1)
-	d1rhoa=Cvrhoa(1)
-	d1rhob=Cvrhob(1)
-	d1sigaa=Cvsigmaaa(1)
-	d1sigbb=Cvsigmabb(1)
-	d1sigab=Cvsigmaab(1)
-	d2rhoaa=Cv2rhoa2(1)
-	d2rhobb=Cv2rhob2(1)
-	d2rhoab=Cv2rhoab(1)
-	d2rhoasigaa=Cv2rhoasigmaaa(1)
-	d2rhoasigab=Cv2rhoasigmaab(1)
-	d2rhoasigbb=Cv2rhoasigmabb(1)
-	d2rhobsigbb=Cv2rhobsigmabb(1)
-	d2rhobsigab=Cv2rhobsigmaab(1)
-	d2rhobsigaa=Cv2rhobsigmaaa(1)
-	d2sigaaaa=Cv2sigmaaa2(1)
-	d2sigaaab=Cv2sigmaaaab(1)
-	d2sigaabb=Cv2sigmaaabb(1)
-	d2sigabab=Cv2sigmaab2(1)
-	d2sigabbb=Cv2sigmaabbb(1)
-	d2sigbbbb=Cv2sigmabb2(1)
-else if (iDFTxcsel<100) then
-	value=XCzk(1)
-	d1rhoa=XCvrhoa(1)
-	d1rhob=XCvrhob(1)
-	d1sigaa=XCvsigmaaa(1)
-	d1sigbb=XCvsigmabb(1)
-	d1sigab=XCvsigmaab(1)
-	d2rhoaa=XCv2rhoa2(1)
-	d2rhobb=XCv2rhob2(1)
-	d2rhoab=XCv2rhoab(1)
-	d2rhoasigaa=XCv2rhoasigmaaa(1)
-	d2rhoasigab=XCv2rhoasigmaab(1)
-	d2rhoasigbb=XCv2rhoasigmabb(1)
-	d2rhobsigbb=XCv2rhobsigmabb(1)
-	d2rhobsigab=XCv2rhobsigmaab(1)
-	d2rhobsigaa=XCv2rhobsigmaaa(1)
-	d2sigaaaa=XCv2sigmaaa2(1)
-	d2sigaaab=XCv2sigmaaaab(1)
-	d2sigaabb=XCv2sigmaaabb(1)
-	d2sigabab=XCv2sigmaab2(1)
-	d2sigabbb=XCv2sigmaabbb(1)
-	d2sigbbbb=XCv2sigmabb2(1)
+if (ixcderv<=0) then
+	call DFTxc_point_uks(func_id,0,rhoa,rhob,sigmaaa=sigaa,sigmaab=sigab,sigmabb=sigbb,&
+		taua=taua,taub=taub,zk=value)
+else if (ixcderv==1) then
+	call DFTxc_point_uks(func_id,1,rhoa,rhob,sigmaaa=sigaa,sigmaab=sigab,sigmabb=sigbb,&
+		taua=taua,taub=taub,zk=value,&
+		vrhoa=d1rhoa,vrhob=d1rhob,vsigmaaa=d1sigaa,vsigmaab=d1sigab,vsigmabb=d1sigbb,&
+		vtaua=d1taua,vtaub=d1taub)
+else
+	call DFTxc_point_uks(func_id,2,rhoa,rhob,sigmaaa=sigaa,sigmaab=sigab,sigmabb=sigbb,&
+		taua=taua,taub=taub,zk=value,&
+		vrhoa=d1rhoa,vrhob=d1rhob,vsigmaaa=d1sigaa,vsigmaab=d1sigab,vsigmabb=d1sigbb,&
+		vtaua=d1taua,vtaub=d1taub,&
+		v2rhoa2=d2rhoaa,v2rhoab=d2rhoab,v2rhob2=d2rhobb,&
+		v2rhoasigmaaa=d2rhoasigaa,v2rhoasigmaab=d2rhoasigab,v2rhoasigmabb=d2rhoasigbb,&
+		v2rhobsigmaaa=d2rhobsigaa,v2rhobsigmaab=d2rhobsigab,v2rhobsigmabb=d2rhobsigbb,&
+		v2rhoataua=d2rhoataua,v2rhoataub=d2rhoataub,v2rhobtaua=d2rhobtaua,v2rhobtaub=d2rhobtaub,&
+		v2sigmaaa2=d2sigaaaa,v2sigmaaaab=d2sigaaab,v2sigmaaabb=d2sigaabb,&
+		v2sigmaab2=d2sigabab,v2sigmaabbb=d2sigabbb,v2sigmabb2=d2sigbbbb,&
+		v2sigmaaataua=d2sigaataua,v2sigmaaataub=d2sigaataub,&
+		v2sigmaabtaua=d2sigabtaua,v2sigmaabtaub=d2sigabtaub,&
+		v2sigmabbtaua=d2sigbbtaua,v2sigmabbtaub=d2sigbbtaub,&
+		v2taua2=d2tauaa,v2tauab=d2tauab,v2taub2=d2taubb)
 end if
 end subroutine
 

@@ -263,7 +263,7 @@ integer :: shtype2nbas(-5:5)=(/ 11,9,7,5,4,1,3,6,10,15,21 /)
 integer :: ibasmode=0 !0/1 = GTO/STO is used in current wavefunction
 integer :: nmo=0,nprims=0,ncenter=0,ncenter_org=0,nmo_org=0,nprims_org=0 !Number of orbitals, primitive functions, nuclei
 integer :: idxHOMO=0,idxHOMOb=0 !shtype of total/alpha and beta-HOMO. Can be determined by subroutine getHOMOidx
-integer :: ifiletype=0 !Plain text=0, fch/fchk=1, wfn=2, wfx=3, chg/pqr=4, pdb/xyz=5, NBO .31=6, cube/VASP grid=7, grd/dx/vti=8, molden=9, gms=10, MDL mol/sdf=11, gjf or ORCA inp or mop =12, mol2=13, mwfn=14, gro=15, cp2k input=16, cif=17, POSCAR=18, QE input=19
+integer :: ifiletype=0 !Plain text=0, fch/fchk=1, wfn=2, wfx=3, chg/pqr=4, pdb/xyz=5, NBO .31=6, cube/VASP grid=7, grd/dx/vti=8, molden=9, gms=10, MDL mol/sdf=11, gjf or ORCA inp or mop =12, mol2=13, mwfn/bmwfn=14, gro=15, cp2k input=16, cif=17, POSCAR=18, QE input=19, CP2K mokp=20
 integer :: wfntype=0 !0/1/2= R/U/RO single determinant wavefunction, 3/4=R/U multiconfiguration wavefunction
 real*8 :: totenergy=0,virialratio=2,nelec=0,naelec=0,nbelec=0
 integer :: loadmulti=-99,loadcharge=-99 !Spin multiplicity and net charge, loaded directly from input file (e.g. from .gjf, Gaussian .out, ORCA .inp, title line of .xyz), only utilized in rare cases. -99 means unloaded
@@ -350,6 +350,19 @@ integer,allocatable :: neighGTF(:,:,:,:),neighnGTF(:,:,:) !neighGTF(1:neighnGTF(
 integer,allocatable :: neighGTFcell(:,:,:,:,:) !neighGTF(1/2/3,m,i,j,k) is cell index in direction 1/2/3 of the m GTF neighbouring to reduced grid (i,j,k)
 real*8 spcred !Spacing of reduced grids
 real*8 orgx_neigh,orgy_neigh,orgz_neigh !Starting position of reduced grids
+
+!-------- Wavefunction of k-points
+integer :: nkp_tot=0 !Number of total k-points
+integer :: nkp_ir=0 !Number of irreducible k-points, if =nkp_tot that means no symmetry is considered
+real*8,allocatable :: kpweight(:) !(1:nkp_tot): Weight of full k-points
+real*8,allocatable :: kpcrd(:,:) !(1:3,1:nkp_tot): Fractional coordinate of full k-points in reciprocal space
+integer,allocatable :: ikpmap(:) !(1:nkp_tot): Mapping from full k-point index to irreducible k-point index (1..nkp_ir)
+integer,allocatable :: ikpir2tot(:) !(1:nkp_ir): Mapping from irreducible k-point index to full k-point index (1..nkp_tot)
+integer,allocatable :: kpirr(:) !(1:nkp_tot): Whether a k-point is irreducible (1=yes, 0=no), corresponding to is_irr in .mwfn
+real*8,allocatable :: CObasar_kp(:,:,:),CObasai_kp(:,:,:) !(1:nbasis,1:nbasis,1:nkp_ir): Real/imaginary part of CObasa for irreducible k-points
+real*8,allocatable :: CObasbr_kp(:,:,:),CObasbi_kp(:,:,:) !(1:nbasis,1:nbasis,1:nkp_ir): Real/imaginary part of CObasb for irreducible k-points
+real*8,allocatable :: COr_kp(:,:,:),COi_kp(:,:,:) !(1:nmo,1:nprims,1:nkp_ir): Real/imaginary part of CO for irreducible k-points
+real*8,allocatable :: MOocc_kp(:,:),MOene_kp(:,:) !(1:nmo,1:nkp_ir): Occupation number and energy of orbitals for irreducible k-points
 
 !-------- Connectivity matrix
 !Loaded from .mol/mol2 using readmol/readmol2 or readmolconn (from mol), value is formal bond order; can also be guessed via genconnmat, value is 1/0 (connected, not connected)

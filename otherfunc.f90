@@ -198,6 +198,7 @@ if (allocated(cubmat)) then
 end if
 write(*,*) "38 Output current structure to .mol file"
 write(*,*) "39 Output current structure to .mol2 file"
+write(*,*) "40 Output current wavefunction as .bmwfn file"
 write(*,*) "                Generate input file of computational codes:"
 if (allocated(CObasa)) then
     write(*,*) "10 Gaussian"
@@ -389,6 +390,8 @@ else if (isel==38) then
     call outmol_wrapper
 else if (isel==39) then
     call outmol2_wrapper
+else if (isel==40) then
+    call outbmwfn_wrapper
 end if
 end subroutine
 
@@ -1665,7 +1668,7 @@ end subroutine
 !the integration grid is directly controlled by sphpot and radpot in settings.ini, since integrand may be not proportional to electron density,
 !the grid will not be adjusted automatically (parm always=1) as proposed by Becke for more efficient integration of XC functional
 !
-!For periodic systems, evenly diestributed grids are used
+!For periodic systems, evenly distributed grids are used
 subroutine intfunc(ifunc)
 use functions
 use util
@@ -1775,7 +1778,7 @@ if (outmedinfo==1) then
 	close(10)
     write(*,*) "integrate.txt has been exported to current folder"
     write(*,*) "Column 1: Index of integration points"
-    write(*,*) "Columns 2~4: X, Y, Z of integration points in Bohr"
+    write(*,*) "Columns 2-4: X, Y, Z of integration points in Bohr"
     write(*,*) "Column 5: Function value"
     write(*,*) "Column 6: Lebedev integration weighting"
     write(*,*) "Column 7: Atom weighting function"

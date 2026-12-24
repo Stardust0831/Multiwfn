@@ -7,7 +7,6 @@ Common steps of compilation of Multiwfn:
 1 Uncompress the source code package to your favorite path, I assume the path is /sob/Multiwfn. In the package you can find the following files:
 a lot of .f90 files (except for dislin_d.f90) // Source code of Multiwfn
 Lebedev-Laikov.F // A file containing the routines for generating Lebedev integration points
-DFTxclib.F // A file containing the routines for calculating DFT exchange-correlation functionals
 dislin_d.f90 and dislin_d-11.0.a // Module file and static library of Dislin graphical library
 "noGUI" folder // Special files used for compiling noGUI version
 "ext" folder // Some external files

@@ -640,6 +640,9 @@ atmmono=0
 xinttot=0D0;yinttot=0D0;zinttot=0D0 !For calculating system multiple moment
 xxinttot=0D0;yyinttot=0D0;zzinttot=0D0;xyinttot=0D0;yzinttot=0D0;xzinttot=0D0
 xxxinttot=0D0;yyyinttot=0D0;zzzinttot=0D0;yzzinttot=0D0;xzzinttot=0D0;xxzinttot=0D0;yyzinttot=0D0;xxyinttot=0D0;xyyinttot=0D0;xyzinttot=0D0
+xxxxinttot=0D0;yyyyinttot=0D0;zzzzinttot=0D0;xxxyinttot=0D0;xxxzinttot=0D0
+yyyxinttot=0D0;yyyzinttot=0D0;zzzxinttot=0D0;zzzyinttot=0D0;xxyyinttot=0D0
+xxzzinttot=0D0;yyzzinttot=0D0;xxyzinttot=0D0;yyxzinttot=0D0;zzxyinttot=0D0
 
 if (ipartition==2.or.ifunc==-2) call setpromol !In this routine reload first molecule at the end
 if (iwork/=11) then
@@ -965,55 +968,92 @@ do iatm=1,ncenter
 		xint=0D0;yint=0D0;zint=0D0
 		xxint=0D0;yyint=0D0;zzint=0D0;xyint=0D0;yzint=0D0;xzint=0D0
 		xxxint=0D0;yyyint=0D0;zzzint=0D0;yzzint=0D0;xzzint=0D0;xxzint=0D0;yyzint=0D0;xxyint=0D0;xyyint=0D0;xyzint=0D0
+		xxxxint=0D0;yyyyint=0D0;zzzzint=0D0;xxxyint=0D0;xxxzint=0D0
+		yyyxint=0D0;yyyzint=0D0;zzzxint=0D0;zzzyint=0D0;xxyyint=0D0
+		xxzzint=0D0;yyzzint=0D0;xxyzint=0D0;yyxzint=0D0;zzxyint=0D0
 		do i=1+iradcut*sphpot,radpot*sphpot
 			tmpmul=atmspcweight(i)*funcval(i)*gridatm(i)%value
 			eleint=eleint-tmpmul !Monopole
-            !Calculate atomic dipole/quadruple/octopole, the coordinates are w.r.t. nucleus
+            !Calculate atomic dipole/quadrupole/octopole/hexadecapole, the coordinates are w.r.t. nucleus
 			rx=gridatm(i)%x-a(iatm)%x
 			ry=gridatm(i)%y-a(iatm)%y
 			rz=gridatm(i)%z-a(iatm)%z
+			rx2=rx*rx;ry2=ry*ry;rz2=rz*rz
+			rx3=rx2*rx;ry3=ry2*ry;rz3=rz2*rz
 			xint=xint+rx*tmpmul !Dipole moments
 			yint=yint+ry*tmpmul
 			zint=zint+rz*tmpmul
-			xxint=xxint+rx*rx*tmpmul !Quadruple moments
-			yyint=yyint+ry*ry*tmpmul
-			zzint=zzint+rz*rz*tmpmul
+			xxint=xxint+rx2*tmpmul !Quadrupole moments
+			yyint=yyint+ry2*tmpmul
+			zzint=zzint+rz2*tmpmul
 			xyint=xyint+rx*ry*tmpmul
 			yzint=yzint+ry*rz*tmpmul
 			xzint=xzint+rx*rz*tmpmul
-			xxxint=xxxint+rx*rx*rx*tmpmul !Octopole moments
-			yyyint=yyyint+ry*ry*ry*tmpmul
-			zzzint=zzzint+rz*rz*rz*tmpmul
-			yzzint=yzzint+ry*rz*rz*tmpmul
-			xzzint=xzzint+rx*rz*rz*tmpmul
-			xxzint=xxzint+rx*rx*rz*tmpmul
-			yyzint=yyzint+ry*ry*rz*tmpmul
-			xxyint=xxyint+rx*rx*ry*tmpmul
-			xyyint=xyyint+rx*ry*ry*tmpmul
+			xxxint=xxxint+rx3*tmpmul !Octopole moments
+			yyyint=yyyint+ry3*tmpmul
+			zzzint=zzzint+rz3*tmpmul
+			yzzint=yzzint+ry*rz2*tmpmul
+			xzzint=xzzint+rx*rz2*tmpmul
+			xxzint=xxzint+rx2*rz*tmpmul
+			yyzint=yyzint+ry2*rz*tmpmul
+			xxyint=xxyint+rx2*ry*tmpmul
+			xyyint=xyyint+rx*ry2*tmpmul
 			xyzint=xyzint+rx*ry*rz*tmpmul
-            !Calculate molecular dipole/quadruple/octopole, the coordinates are w.r.t. origin
+			xxxxint=xxxxint+rx2*rx2*tmpmul !Hexadecapole moments
+			yyyyint=yyyyint+ry2*ry2*tmpmul
+			zzzzint=zzzzint+rz2*rz2*tmpmul
+			xxxyint=xxxyint+rx3*ry*tmpmul
+			xxxzint=xxxzint+rx3*rz*tmpmul
+			yyyxint=yyyxint+ry3*rx*tmpmul
+			yyyzint=yyyzint+ry3*rz*tmpmul
+			zzzxint=zzzxint+rz3*rx*tmpmul
+			zzzyint=zzzyint+rz3*ry*tmpmul
+			xxyyint=xxyyint+rx2*ry2*tmpmul
+			xxzzint=xxzzint+rx2*rz2*tmpmul
+			yyzzint=yyzzint+ry2*rz2*tmpmul
+			xxyzint=xxyzint+rx2*ry*rz*tmpmul
+			yyxzint=yyxzint+ry2*rx*rz*tmpmul
+			zzxyint=zzxyint+rz2*rx*ry*tmpmul
+            !Calculate molecular dipole/quadrupole/octopole/hexadecapole, the coordinates are w.r.t. origin
 			rx=gridatm(i)%x
             ry=gridatm(i)%y
             rz=gridatm(i)%z
+			rx2=rx*rx;ry2=ry*ry;rz2=rz*rz
+			rx3=rx2*rx;ry3=ry2*ry;rz3=rz2*rz
 			xinttot=xinttot-rx*tmpmul
 			yinttot=yinttot-ry*tmpmul
 			zinttot=zinttot-rz*tmpmul
-			xxinttot=xxinttot-rx*rx*tmpmul
-			yyinttot=yyinttot-ry*ry*tmpmul
-			zzinttot=zzinttot-rz*rz*tmpmul
+			xxinttot=xxinttot-rx2*tmpmul
+			yyinttot=yyinttot-ry2*tmpmul
+			zzinttot=zzinttot-rz2*tmpmul
 			xyinttot=xyinttot-rx*ry*tmpmul
 			yzinttot=yzinttot-ry*rz*tmpmul
 			xzinttot=xzinttot-rx*rz*tmpmul
-			xxxinttot=xxxinttot-rx*rx*rx*tmpmul
-			yyyinttot=yyyinttot-ry*ry*ry*tmpmul
-			zzzinttot=zzzinttot-rz*rz*rz*tmpmul
-			yzzinttot=yzzinttot-ry*rz*rz*tmpmul
-			xzzinttot=xzzinttot-rx*rz*rz*tmpmul
-			xxzinttot=xxzinttot-rx*rx*rz*tmpmul
-			yyzinttot=yyzinttot-ry*ry*rz*tmpmul
-			xxyinttot=xxyinttot-rx*rx*ry*tmpmul
-			xyyinttot=xyyinttot-rx*ry*ry*tmpmul
+			xxxinttot=xxxinttot-rx3*tmpmul
+			yyyinttot=yyyinttot-ry3*tmpmul
+			zzzinttot=zzzinttot-rz3*tmpmul
+			yzzinttot=yzzinttot-ry*rz2*tmpmul
+			xzzinttot=xzzinttot-rx*rz2*tmpmul
+			xxzinttot=xxzinttot-rx2*rz*tmpmul
+			yyzinttot=yyzinttot-ry2*rz*tmpmul
+			xxyinttot=xxyinttot-rx2*ry*tmpmul
+			xyyinttot=xyyinttot-rx*ry2*tmpmul
 			xyzinttot=xyzinttot-rx*ry*rz*tmpmul
+			xxxxinttot=xxxxinttot-rx2*rx2*tmpmul
+			yyyyinttot=yyyyinttot-ry2*ry2*tmpmul
+			zzzzinttot=zzzzinttot-rz2*rz2*tmpmul
+			xxxyinttot=xxxyinttot-rx3*ry*tmpmul
+			xxxzinttot=xxxzinttot-rx3*rz*tmpmul
+			yyyxinttot=yyyxinttot-ry3*rx*tmpmul
+			yyyzinttot=yyyzinttot-ry3*rz*tmpmul
+			zzzxinttot=zzzxinttot-rz3*rx*tmpmul
+			zzzyinttot=zzzyinttot-rz3*ry*tmpmul
+			xxyyinttot=xxyyinttot-rx2*ry2*tmpmul
+			xxzzinttot=xxzzinttot-rx2*rz2*tmpmul
+			yyzzinttot=yyzzinttot-ry2*rz2*tmpmul
+			xxyzinttot=xxyzinttot-rx2*ry*rz*tmpmul
+			yyxzinttot=yyxzinttot-ry2*rx*rz*tmpmul
+			zzxyinttot=zzxyinttot-rz2*rx*ry*tmpmul
 		end do
 		rrint=xxint+yyint+zzint
 		rrxint=xxxint+xyyint+xzzint
@@ -1067,12 +1107,6 @@ do iatm=1,ncenter
 		write(iout,"(' Q_2,0 =',f11.6,'   Q_2,-1=',f11.6,'   Q_2,1=',f11.6)") R20,R2n1,R2p1
 		write(iout,"(' Q_2,-2=',f11.6,'   Q_2,2 =',f11.6)") R2n2,R2p2
 		write(iout,"( ' Magnitude: |Q_2|=',f12.6)") dsqrt(R20**2+R2n1**2+R2p1**2+R2n2**2+R2p2**2)
-        AESEx=xxint
-        AESEy=yyint
-        AESEz=zzint
-        AESE=rrint
-		write(iout,"(a,f14.6)") " Atomic electronic spatial extent <r^2>:",AESE
-		write(iout,"(' Components of <r^2>:  X=',f14.6,'  Y=',f14.6,'  Z=',f14.6)") AESEx,AESEy,AESEz
 		R30=-(5*zzzint-3*rrzint)/2D0
 		R3n1=-dsqrt(3D0/8D0)*(5*yzzint-rryint)
 		R3p1=-dsqrt(3D0/8D0)*(5*xzzint-rrxint)
@@ -1084,6 +1118,27 @@ do iatm=1,ncenter
 		write(iout,"(' Q_3,0 =',f11.6,'  Q_3,-1=',f11.6,'  Q_3,1 =',f11.6)") R30,R3n1,R3p1
 		write(iout,"(' Q_3,-2=',f11.6,'  Q_3,2 =',f11.6,'  Q_3,-3=',f11.6,'  Q_3,3 =',f11.6)") R3n2,R3p2,R3n3,R3p3
 		write(iout,"( ' Magnitude: |Q_3|=',f12.6)") dsqrt(R30**2+R3n1**2+R3p1**2+R3n2**2+R3p2**2+R3n3**2+R3p3**2)
+		R40=-(8*zzzzint+3*xxxxint+3*yyyyint+6*xxyyint-24*xxzzint-24*yyzzint)/8D0
+		R4n1=-dsqrt(5D0/8D0)*(4*zzzyint-3*xxyzint-3*yyyzint)
+		R4p1=-dsqrt(5D0/8D0)*(4*zzzxint-3*xxxzint-3*yyxzint)
+		R4n2=-dsqrt(5D0)/2D0*(6*zzxyint-xxxyint-yyyxint)
+		R4p2=-dsqrt(5D0)/4D0*(6*xxzzint-6*yyzzint-xxxxint+yyyyint)
+		R4n3=-dsqrt(35D0/8D0)*(3*xxyzint-yyyzint)
+		R4p3=-dsqrt(35D0/8D0)*(xxxzint-3*yyxzint)
+		R4n4=-dsqrt(35D0)/2D0*(xxxyint-yyyxint)
+		R4p4=-dsqrt(35D0)/8D0*(xxxxint-6*xxyyint+yyyyint)
+		write(iout,"(' Atomic hexadecapole moments (Spherical harmonic form):')")
+		write(iout,"(' Q_4,0 =',f11.6,'  Q_4,-1=',f11.6,'  Q_4,1 =',f11.6)") R40,R4n1,R4p1
+		write(iout,"(' Q_4,-2=',f11.6,'  Q_4,2 =',f11.6)") R4n2,R4p2
+		write(iout,"(' Q_4,-3=',f11.6,'  Q_4,3 =',f11.6)") R4n3,R4p3
+		write(iout,"(' Q_4,-4=',f11.6,'  Q_4,4 =',f11.6)") R4n4,R4p4
+		write(iout,"( ' Magnitude: |Q_4|=',f12.6)") dsqrt(R40**2+R4n1**2+R4p1**2+R4n2**2+R4p2**2+R4n3**2+R4p3**2+R4n4**2+R4p4**2)
+        AESEx=xxint
+        AESEy=yyint
+        AESEz=zzint
+        AESE=rrint
+		write(iout,"(a,f14.6)") " Atomic electronic spatial extent <r^2>:",AESE
+		write(iout,"(' Components of <r^2>:  X=',f14.6,'  Y=',f14.6,'  Z=',f14.6)") AESEx,AESEy,AESEz
 		write(iout,*)
         !Output dipole and quadrupole moments
         if (iout==20) then
@@ -1599,6 +1654,21 @@ else if (isel==2) then !Multipole moment
 		xxyinttot=xxyinttot+a(iatm)%x*a(iatm)%x*a(iatm)%y*a(iatm)%index
 		xyyinttot=xyyinttot+a(iatm)%x*a(iatm)%y*a(iatm)%y*a(iatm)%index
 		xyzinttot=xyzinttot+a(iatm)%x*a(iatm)%y*a(iatm)%z*a(iatm)%index
+		xxxxinttot=xxxxinttot+a(iatm)%x*a(iatm)%x*a(iatm)%x*a(iatm)%x*a(iatm)%index
+		yyyyinttot=yyyyinttot+a(iatm)%y*a(iatm)%y*a(iatm)%y*a(iatm)%y*a(iatm)%index
+		zzzzinttot=zzzzinttot+a(iatm)%z*a(iatm)%z*a(iatm)%z*a(iatm)%z*a(iatm)%index
+		xxxyinttot=xxxyinttot+a(iatm)%x*a(iatm)%x*a(iatm)%x*a(iatm)%y*a(iatm)%index
+		xxxzinttot=xxxzinttot+a(iatm)%x*a(iatm)%x*a(iatm)%x*a(iatm)%z*a(iatm)%index
+		yyyxinttot=yyyxinttot+a(iatm)%y*a(iatm)%y*a(iatm)%y*a(iatm)%x*a(iatm)%index
+		yyyzinttot=yyyzinttot+a(iatm)%y*a(iatm)%y*a(iatm)%y*a(iatm)%z*a(iatm)%index
+		zzzxinttot=zzzxinttot+a(iatm)%z*a(iatm)%z*a(iatm)%z*a(iatm)%x*a(iatm)%index
+		zzzyinttot=zzzyinttot+a(iatm)%z*a(iatm)%z*a(iatm)%z*a(iatm)%y*a(iatm)%index
+		xxyyinttot=xxyyinttot+a(iatm)%x*a(iatm)%x*a(iatm)%y*a(iatm)%y*a(iatm)%index
+		xxzzinttot=xxzzinttot+a(iatm)%x*a(iatm)%x*a(iatm)%z*a(iatm)%z*a(iatm)%index
+		yyzzinttot=yyzzinttot+a(iatm)%y*a(iatm)%y*a(iatm)%z*a(iatm)%z*a(iatm)%index
+		xxyzinttot=xxyzinttot+a(iatm)%x*a(iatm)%x*a(iatm)%y*a(iatm)%z*a(iatm)%index
+		yyxzinttot=yyxzinttot+a(iatm)%y*a(iatm)%y*a(iatm)%x*a(iatm)%z*a(iatm)%index
+		zzxyinttot=zzxyinttot+a(iatm)%z*a(iatm)%z*a(iatm)%x*a(iatm)%y*a(iatm)%index
     end do
 	rrinttot=xxinttot+yyinttot+zzinttot
 	rrxinttot=xxxinttot+xyyinttot+xzzinttot
@@ -1636,8 +1706,6 @@ else if (isel==2) then !Multipole moment
 	write(iout,"(' Q_2,0 =',f12.4,'   Q_2,-1=',f12.4,'   Q_2,1=',f12.4)") R20,R2n1,R2p1
 	write(iout,"(' Q_2,-2=',f12.4,'   Q_2,2 =',f12.4)") R2n2,R2p2
 	write(iout,"(' Magnitude: |Q_2|=',f12.4)") dsqrt(R20**2+R2n1**2+R2p1**2+R2n2**2+R2p2**2)
-	write(iout,"(a,f16.6)") " Molecular electronic spatial extent <r^2>:",ESE
-	write(iout,"(' Components of <r^2>:  X=',f15.6,'  Y=',f15.6,'  Z=',f15.6)") ESEx,ESEy,ESEz
 	R30=(5*zzzinttot-3*rrzinttot)/2D0
 	R3n1=dsqrt(3D0/8D0)*(5*yzzinttot-rryinttot)
 	R3p1=dsqrt(3D0/8D0)*(5*xzzinttot-rrxinttot)
@@ -1656,6 +1724,31 @@ else if (isel==2) then !Multipole moment
 	write(iout,"(' Q_3,0 =',f11.4,'  Q_3,-1=',f11.4,'  Q_3,1 =',f11.4)") R30,R3n1,R3p1
 	write(iout,"(' Q_3,-2=',f11.4,'  Q_3,2 =',f11.4,'  Q_3,-3=',f11.4,'  Q_3,3 =',f11.4)") R3n2,R3p2,R3n3,R3p3
 	write(iout,"(' Magnitude: |Q_3|=',f12.4)") dsqrt(R30**2+R3n1**2+R3p1**2+R3n2**2+R3p2**2+R3n3**2+R3p3**2)
+	write(iout,"(' Molecular hexadecapole moments (Cartesian form):')")
+    fac=1
+    !fac=au2debye*b2a*b2a*b2a !If using this, result will be identical to "Hexadecapole moment (field-independent basis, Debye-Ang**3):" printed by Gaussian
+	write(iout,"(' XXXX=',f16.4,'  YYYY=',f16.4,'  ZZZZ=',f16.4)") xxxxinttot*fac,yyyyinttot*fac,zzzzinttot*fac
+	write(iout,"(' XXXY=',f16.4,'  XXXZ=',f16.4,'  YYYX=',f16.4)") xxxyinttot*fac,xxxzinttot*fac,yyyxinttot*fac
+	write(iout,"(' YYYZ=',f16.4,'  ZZZX=',f16.4,'  ZZZY=',f16.4)") yyyzinttot*fac,zzzxinttot*fac,zzzyinttot*fac
+	write(iout,"(' XXYY=',f16.4,'  XXZZ=',f16.4,'  YYZZ=',f16.4)") xxyyinttot*fac,xxzzinttot*fac,yyzzinttot*fac
+	write(iout,"(' XXYZ=',f16.4,'  YYXZ=',f16.4,'  ZZXY=',f16.4)") xxyzinttot*fac,yyxzinttot*fac,zzxyinttot*fac
+	R40=(8*zzzzinttot+3*xxxxinttot+3*yyyyinttot+6*xxyyinttot-24*xxzzinttot-24*yyzzinttot)/8D0
+	R4n1=dsqrt(5D0/8D0)*(4*zzzyinttot-3*xxyzinttot-3*yyyzinttot)
+	R4p1=dsqrt(5D0/8D0)*(4*zzzxinttot-3*xxxzinttot-3*yyxzinttot)
+	R4n2=dsqrt(5D0)/2D0*(6*zzxyinttot-xxxyinttot-yyyxinttot)
+	R4p2=dsqrt(5D0)/4D0*(6*xxzzinttot-6*yyzzinttot-xxxxinttot+yyyyinttot)
+	R4n3=dsqrt(35D0/8D0)*(3*xxyzinttot-yyyzinttot)
+	R4p3=dsqrt(35D0/8D0)*(xxxzinttot-3*yyxzinttot)
+	R4n4=dsqrt(35D0)/2D0*(xxxyinttot-yyyxinttot)
+	R4p4=dsqrt(35D0)/8D0*(xxxxinttot-6*xxyyinttot+yyyyinttot)
+	write(iout,"(' Molecular hexadecapole moments (Spherical harmonic form):')")
+	write(iout,"(' Q_4,0 =',f14.4,'  Q_4,-1=',f14.4,'  Q_4,1 =',f14.4)") R40,R4n1,R4p1
+	write(iout,"(' Q_4,-2=',f14.4,'  Q_4,2 =',f14.4)") R4n2,R4p2
+	write(iout,"(' Q_4,-3=',f14.4,'  Q_4,3 =',f14.4)") R4n3,R4p3
+	write(iout,"(' Q_4,-4=',f14.4,'  Q_4,4 =',f14.4)") R4n4,R4p4
+	write(iout,"(' Magnitude: |Q_4|=',f15.4)") dsqrt(R40**2+R4n1**2+R4p1**2+R4n2**2+R4p2**2+R4n3**2+R4p3**2+R4n4**2+R4p4**2)
+	write(iout,"(a,f16.6)") " Molecular electronic spatial extent <r^2>:",ESE
+	write(iout,"(' Components of <r^2>:  X=',f15.6,'  Y=',f15.6,'  Z=',f15.6)") ESEx,ESEy,ESEz
     if (iout==20) then
 		close(20)
 		close(21)

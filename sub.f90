@@ -49,6 +49,7 @@ do while(.true.)
 	write(*,*) "36 Invert phase of some orbitals"
 	write(*,*) "37 Split spatial orbitals as alpha and beta spin orbitals"
     write(*,*) "38 Make orbital occupations integer and satisfy Aufbau principle"
+	if (allocated(CObasa)) write(*,*) "39 Determine irreducible representation of orbitals"
 	read(*,*) isel
 	
 	if (isel==-1) then
@@ -979,6 +980,8 @@ do while(.true.)
         imodwfn=1
         write(*,*) "Finished!"
 	
+	else if (isel==39) then
+		call det_orb_irrep
 	else if (isel==38) then
 		call make_occ_integer_Aufbau
         imodwfn=1
@@ -1353,8 +1356,15 @@ subroutine wfnsanity
 use defvar
 use util
 implicit real*8 (a-h,o-z)
-real*8 GTFSmat(nprims*(nprims+1)/2)
-real*8,allocatable :: tmpmat(:,:)
+real*8,allocatable :: GTFSmat(:),tmpmat(:,:)
+
+if (nkp_ir>0) then
+    call wfnsanity_kp
+    write(*,*)
+    write(*,*) "Press ENTER button to continue"
+    read(*,*)
+    return
+end if
 
 itype=1
 if (allocated(CObasa)) then
@@ -1373,6 +1383,7 @@ if (itype==1) then
         read(*,*)
         return
     end if
+    allocate(GTFSmat(nprims*(nprims+1)/2))
     call genGTFSmat(GTFSmat,nprims*(nprims+1)/2)
     do imo=1,nmo
 	    tmp=0
@@ -1446,6 +1457,180 @@ end if
 write(*,*)
 write(*,*) "Press ENTER button to continue"
 read(*,*)
+end subroutine
+
+
+
+!!-------- Fast sanity check for PBC wavefunction with k-points
+!Checks orbital normalization C^H*S(k)*C = 1 over all irreducible k-points and BZ-integrated Tr(P*S) = nelec
+subroutine wfnsanity_kp
+use defvar
+use util
+implicit real*8 (a-h,o-z)
+real*8 Amat(3,3),Bmat(3,3),dispvec(3),r1(3),r2(3)
+real*8,allocatable :: w_ir(:),basminexp(:),R_vec(:,:),R_cos(:,:),R_sin(:,:)
+real*8,allocatable :: Sbasr_kp(:,:,:),Sbasi_kp(:,:,:),Sr(:,:),Si(:,:),M1(:,:),M2(:,:),M3(:,:)
+real*8,allocatable :: sr_loc(:),si_loc(:)
+integer,allocatable :: bascenCar(:)
+real*8,external :: doSintactual_disp
+
+!Compute effective weight for each irreducible k-point
+allocate(w_ir(nkp_ir))
+w_ir=0D0
+do ikp=1,nkp_tot
+    w_ir(ikpmap(ikp))=w_ir(ikpmap(ikp))+kpweight(ikp)
+end do
+
+!Automatically determine safe lattice summation bounds (nx, ny, nz) from minimum GTF exponent and cell vectors
+amin=minval(b(:)%exp)
+dmax=0D0
+do i=1,ncenter
+    do j=i+1,ncenter
+        d2=(a(i)%x-a(j)%x)**2+(a(i)%y-a(j)%y)**2+(a(i)%z-a(j)%z)**2
+        if (d2>dmax) dmax=d2
+    end do
+end do
+rcut=dsqrt(60D0/amin)+dsqrt(dmax)
+Amat(:,1)=cellv1;Amat(:,2)=cellv2;Amat(:,3)=cellv3
+Bmat=invmat_3x3(Amat)
+nx=0;ny=0;nz=0
+if (ifdoPBCx==1) nx=max(PBCnx,ceiling(dsqrt(sum(Bmat(1,:)**2))*rcut))
+if (ifdoPBCy==1) ny=max(PBCny,ceiling(dsqrt(sum(Bmat(2,:)**2))*rcut))
+if (ifdoPBCz==1) nz=max(PBCnz,ceiling(dsqrt(sum(Bmat(3,:)**2))*rcut))
+write(*,"(' Checking PBC k-point wavefunction (',i0,' total, ',i0,' irreducible k-points)...')") nkp_tot,nkp_ir
+write(*,"(' Auto-extended periodic image range along a/b/c: ',i0,', ',i0,', ',i0)") nx,ny,nz
+
+!Precompute lattice vectors and Fourier phase factors cos(2*pi*n.f), sin(2*pi*n.f)
+nR=(2*nx+1)*(2*ny+1)*(2*nz+1)
+allocate(R_vec(3,nR),R_cos(nkp_ir,nR),R_sin(nkp_ir,nR))
+iR=0
+do icell=-nx,nx
+    do jcell=-ny,ny
+        do kcell=-nz,nz
+            iR=iR+1
+            call tvec_PBC(icell,jcell,kcell,R_vec(:,iR))
+            do ikpir=1,nkp_ir
+                kidx=ikpir2tot(ikpir)
+                ang=2D0*pi*(icell*kpcrd(1,kidx)+jcell*kpcrd(2,kidx)+kcell*kpcrd(3,kidx))
+                R_cos(ikpir,iR)=cos(ang)
+                R_sin(ikpir,iR)=sin(ang)
+            end do
+        end do
+    end do
+end do
+
+!Build complex Hermitian overlap matrices S(k) = sum_R exp(+i*k.R)*S(R) in Cartesian basis once for all k-points
+allocate(basminexp(nbasisCar),bascenCar(nbasisCar),Sbasr_kp(nbasisCar,nbasisCar,nkp_ir),Sbasi_kp(nbasisCar,nbasisCar,nkp_ir))
+do i=1,nbasisCar
+    basminexp(i)=minval(b(primstart(i):primend(i))%exp)
+    bascenCar(i)=b(primstart(i))%center
+end do
+Sbasr_kp=0D0;Sbasi_kp=0D0
+!$OMP PARALLEL SHARED(Sbasr_kp,Sbasi_kp,R_vec,R_cos,R_sin,basminexp,bascenCar,primstart,primend,primconnorm,a,b) &
+!$OMP PRIVATE(i,j,iR,ii,jj,r1,r2,dispvec,d2,efac,sval,tmp,sr_loc,si_loc) NUM_THREADS(nthreads)
+allocate(sr_loc(nkp_ir),si_loc(nkp_ir))
+!$OMP DO schedule(dynamic)
+do i=1,nbasisCar
+    r1=(/ a(bascenCar(i))%x,a(bascenCar(i))%y,a(bascenCar(i))%z /)
+    do j=i,nbasisCar
+        r2=(/ a(bascenCar(j))%x,a(bascenCar(j))%y,a(bascenCar(j))%z /)
+        efac=basminexp(i)*basminexp(j)/(basminexp(i)+basminexp(j))
+        sr_loc=0D0;si_loc=0D0
+        do iR=1,nR
+            dispvec=R_vec(:,iR)
+            d2=(r1(1)-r2(1)-dispvec(1))**2+(r1(2)-r2(2)-dispvec(2))**2+(r1(3)-r2(3)-dispvec(3))**2
+            if (efac*d2>40D0) cycle
+            sval=0D0
+            do ii=primstart(i),primend(i)
+                tmp=0D0
+                do jj=primstart(j),primend(j)
+                    if (b(ii)%exp*b(jj)%exp/(b(ii)%exp+b(jj)%exp)*d2>40D0) cycle
+                    tmp=tmp+primconnorm(jj)*doSintactual_disp(ii,jj,0,0,0,0,0,0,dispvec)
+                end do
+                sval=sval+primconnorm(ii)*tmp
+            end do
+            if (abs(sval)>1D-14) then
+                sr_loc(:)=sr_loc(:)+sval*R_cos(:,iR)
+                si_loc(:)=si_loc(:)+sval*R_sin(:,iR)
+            end if
+        end do
+        Sbasr_kp(i,j,:)=sr_loc(:)
+        Sbasi_kp(i,j,:)=si_loc(:)
+    end do
+end do
+!$OMP END DO
+deallocate(sr_loc,si_loc)
+!$OMP END PARALLEL
+do ikpir=1,nkp_ir
+    do i=1,nbasisCar
+        Sbasi_kp(i,i,ikpir)=0D0
+        do j=i+1,nbasisCar
+            Sbasr_kp(j,i,ikpir)=Sbasr_kp(i,j,ikpir)
+            Sbasi_kp(j,i,ikpir)=-Sbasi_kp(i,j,ikpir)
+        end do
+    end do
+end do
+deallocate(R_vec,R_cos,R_sin,basminexp,bascenCar)
+
+!Check orbital normalization C^H*S(k)*C = 1 and BZ-weighted Tr(P*S) = nelec
+allocate(Sr(nbasis,nbasis),Si(nbasis,nbasis),M1(nbasis,nbasis),M2(nbasis,nbasis),M3(nbasis,nbasis))
+rmaxdevA=0D0;rmaxdevB=0D0
+imaxkA=0;imaxoA=0;imaxkB=0;imaxoB=0
+trPS_tot=0D0;trPS_a=0D0;trPS_b=0D0
+occ_tot=0D0;occ_a=0D0;occ_b=0D0
+do ikpir=1,nkp_ir
+    if (isphergau==0) then
+        Sr=Sbasr_kp(:,:,ikpir)
+        Si=Sbasi_kp(:,:,ikpir)
+    else
+        call matCar2curr(Sbasr_kp(:,:,ikpir),Sr)
+        call matCar2curr(Sbasi_kp(:,:,ikpir),Si)
+    end if
+    M1=matmul_blas(Sr,CObasar_kp(:,:,ikpir),nbasis,nbasis)
+    M2=matmul_blas(Sr,CObasai_kp(:,:,ikpir),nbasis,nbasis)
+    M3=matmul_blas(Si,CObasai_kp(:,:,ikpir),nbasis,nbasis)
+    do imo=1,nbasis
+        if (all(CObasar_kp(:,imo,ikpir)==0D0).and.all(CObasai_kp(:,imo,ikpir)==0D0)) cycle
+        val=sum(CObasar_kp(:,imo,ikpir)*M1(:,imo)+CObasai_kp(:,imo,ikpir)*M2(:,imo)-2D0*CObasar_kp(:,imo,ikpir)*M3(:,imo))
+        dev=abs(val-1D0)
+        if (dev>rmaxdevA) then
+            rmaxdevA=dev;imaxkA=ikpir;imaxoA=imo
+        end if
+        trPS_a=trPS_a+w_ir(ikpir)*MOocc_kp(imo,ikpir)*val
+        occ_a=occ_a+w_ir(ikpir)*MOocc_kp(imo,ikpir)
+    end do
+    if (allocated(CObasbr_kp)) then
+        M1=matmul_blas(Sr,CObasbr_kp(:,:,ikpir),nbasis,nbasis)
+        M2=matmul_blas(Sr,CObasbi_kp(:,:,ikpir),nbasis,nbasis)
+        M3=matmul_blas(Si,CObasbi_kp(:,:,ikpir),nbasis,nbasis)
+        do imo=1,nbasis
+            if (all(CObasbr_kp(:,imo,ikpir)==0D0).and.all(CObasbi_kp(:,imo,ikpir)==0D0)) cycle
+            val=sum(CObasbr_kp(:,imo,ikpir)*M1(:,imo)+CObasbi_kp(:,imo,ikpir)*M2(:,imo)-2D0*CObasbr_kp(:,imo,ikpir)*M3(:,imo))
+            dev=abs(val-1D0)
+            if (dev>rmaxdevB) then
+                rmaxdevB=dev;imaxkB=ikpir;imaxoB=imo
+            end if
+            trPS_b=trPS_b+w_ir(ikpir)*MOocc_kp(nbasis+imo,ikpir)*val
+            occ_b=occ_b+w_ir(ikpir)*MOocc_kp(nbasis+imo,ikpir)
+        end do
+    end if
+end do
+trPS_tot=trPS_a+trPS_b
+occ_tot=occ_a+occ_b
+
+write(*,*)
+if (.not.allocated(CObasbr_kp)) then
+    write(*,"(' Max |C^H*S(k)*C - 1|:',f16.10,'  (irred. k-point ',i0,', orb ',i0,')')") rmaxdevA,imaxkA,imaxoA
+    write(*,"(' Weighted Tr(P*S):    ',f12.6,'      (Expected: ',f0.6,')')") trPS_tot,nelec
+    write(*,"(' Weighted occupations:',f12.6)") occ_tot
+else
+    write(*,"(' Alpha max |C^H*S(k)*C - 1|:',f16.10,'  (irred. k-point ',i0,', orb ',i0,')')") rmaxdevA,imaxkA,imaxoA
+    write(*,"(' Beta  max |C^H*S(k)*C - 1|:',f16.10,'  (irred. k-point ',i0,', orb ',i0,')')") rmaxdevB,imaxkB,imaxoB
+    write(*,"(' Total weighted Tr(P*S):    ',f12.6,'      (Expected: ',f0.6,')')") trPS_tot,nelec
+    write(*,"(' Alpha weighted Tr(P*S):    ',f12.6,'      (Expected: ',f0.6,')')") trPS_a,naelec
+    write(*,"(' Beta  weighted Tr(P*S):    ',f12.6,'      (Expected: ',f0.6,')')") trPS_b,nbelec
+    write(*,"(' Weighted occ. (Tot/A/B):   ',f12.6,'      (',f0.6,' / ',f0.6,')')") occ_tot,occ_a,occ_b
+end if
 end subroutine
 
 
@@ -2857,7 +3042,8 @@ end subroutine
 
 !!-------- Deallocate all arrays about wavefunction except for the _org ones, and re-initialize some variables
 !imode=0: Deallocate all global arrays
-!imode=1: Same as 1 but do not deallocate frag1, frag2 and fragatm, which may be used later
+!imode=1: Same as 0 but do not deallocate frag1, frag2 and fragatm, which may be used later
+!imode=2: Deallocate all wavefunction/basis/analysis info while keeping geometry, connectivity, charge, PBC, fragments
 subroutine dealloall(imode)
 use defvar
 integer imode
@@ -2865,14 +3051,16 @@ integer imode
 call delvirorb_back(0) !If delvirorb has taken effect, use this routine to deallocate relevant arrays
 call del_GTFuniq
 call dealloEDF !Deallocate EDF information
-if (allocated(a)) deallocate(a)
+if (imode/=2) then
+    if (allocated(a)) deallocate(a)
+    if (allocated(connmat)) deallocate(connmat)
+end if
 if (allocated(b)) deallocate(b)
 if (allocated(CO)) deallocate(CO)
 if (allocated(MOocc)) deallocate(MOocc)
 if (allocated(MOsym)) deallocate(MOsym)
 if (allocated(MOene)) deallocate(MOene)
 if (allocated(MOtype)) deallocate(MOtype)
-if (allocated(connmat)) deallocate(connmat)
 if (allocated(bndordmat)) deallocate(bndordmat)
 if (allocated(AOM)) deallocate(AOM)
 if (allocated(AOMb)) deallocate(AOMb)
@@ -2912,9 +3100,21 @@ end if
 
 !Arrays used by delvirorb for backing up original MO information
 if (allocated(CO_back)) deallocate(CO_back,MOene_back,MOocc_back,MOtype_back)
+if (imode==2) then
+    nmo_org=0
+    nprims_org=0
+    if (allocated(b_org)) deallocate(b_org,CO_org,MOocc_org,MOene_org)
+    if (allocated(Sbas_org)) deallocate(Sbas_org)
+    if (allocated(CObasa_org)) deallocate(CObasa_org)
+    if (allocated(CObasb_org)) deallocate(CObasb_org)
+end if
 
-loadmulti=-99
-loadcharge=-99
+if (imode/=2) then
+    loadmulti=-99
+    loadcharge=-99
+    ncenter=0
+    iresinfo=0
+end if
 totenergy=0
 virialratio=2
 nelec=0
@@ -2922,14 +3122,24 @@ naelec=0
 nbelec=0
 nmo=0
 nprims=0
-ncenter=0
-iresinfo=0
 nbasis=0
 nindbasis=0
 kp1crd=0;kp2crd=0;kp3crd=0
+nkp_tot=0;nkp_ir=0
+if (allocated(kpweight)) deallocate(kpweight)
+if (allocated(kpcrd)) deallocate(kpcrd)
+if (allocated(ikpmap)) deallocate(ikpmap)
+if (allocated(ikpir2tot)) deallocate(ikpir2tot)
+if (allocated(kpirr)) deallocate(kpirr)
+if (allocated(CObasar_kp)) deallocate(CObasar_kp,CObasai_kp)
+if (allocated(CObasbr_kp)) deallocate(CObasbr_kp,CObasbi_kp)
+if (allocated(COr_kp)) deallocate(COr_kp,COi_kp)
+if (allocated(MOocc_kp)) deallocate(MOocc_kp,MOene_kp)
 
-ifPBC=0
-cellv1=0;cellv2=0;cellv3=0
+if (imode/=2) then
+    ifPBC=0
+    cellv1=0;cellv2=0;cellv3=0
+end if
 if (allocated(Sbas_PBC)) deallocate(Sbas_PBC)
 
 call deallo_excitinfo !Deallocate excited state information
@@ -5066,81 +5276,6 @@ do i=1,ncenter
     a(i)%y=xyz2(2,i)
     a(i)%z=xyz2(3,i)
 end do
-end subroutine
-
-
-
-!!------- Get point group and list of symmetry-equivalence atoms by invoking SYVA routines
-!The tolerance affects if symmetry-equivalence atoms and point group could be successfully recognized, the value
-!should not be too large, otherwise the recognition may be completely failed!
-!  Input variables:
-!natoms: The number of inputted atoms
-!nat(1:natoms): Element index of all inputted atoms
-!coord(1:3,1:natoms): x,y,z of all inputted atoms, must be in Angstrom, otherwise point group determination may be incorrect!
-!delta: Representing the distortion of the geometry. 0.01 is aproximately identical to "default" in gview, 0.1 corresponds to loose
-!  Returned variables:
-!pglabel: Point group label
-!nclass: The number of equivalent classes, should have size of "natoms"
-!classnatm(i): The number of atoms in equivalent class i, should have size of "natoms"
-!classidx(:,i): The atom indices in equivalent class i, both dimension should have size of "natoms"
-subroutine PG_eqvatm(natoms,nat,coord,delta,pglabel,nclass,classnatm,classidx)
-implicit real*8 (a-h,o-z)
-common /data/ wt(90),symb(90)
-common /chartab/ nir(2,55),chtab(14,322),nsymop(14,4,55),nrotharm(3,322),pgsymb(57),irsymb(322)
-common /subgroups/ nsgb(2,57),nsgr(406)
-character symb*2,pglabel*3,pgsymb*3,irsymb*4
-integer natoms,nclass
-integer classnatm(natoms),classidx(natoms,natoms)
-integer,parameter :: nmax=200 !nmat: maximum number of symmetic operation
-real*8 coord(3,natoms),delta,pc(3),symn(3,nmax)
-integer nat(natoms),nper(natoms,250),nscl(natoms,natoms),nccl(natoms),nsym(nmax,5)
-ncr=0
-nsr=0
-nsg=0
-nout=0 !Suppress almost all output of SYVA routines
-
-if (natoms==1) then
-    nclass=1
-    classnatm(1)=1
-    classidx(1,1)=1
-    pglabel="C1"
-    return
-end if
-
-!Check atoms passed-in
-!write(*,'(1x,a,10x,a1,16x,a1,15x,a1,15x,a1)') 'number','x','y','z','w'
-!do i=1,natoms
-!   write(*,'(1x,i3,2x,4f16.6)') nat(i),(coord(j,i),j=1,3),wt(nat(i))
-!end do
-
-!Calculation of the COM (centre of mass) of the molecule
-call syva_cmass(natoms,nat,wt,coord,wmol,cmx,cmy,cmz)
-pc(1)=cmx;pc(2)=cmy;pc(3)=cmz
-
-!Shift the origin of the Cartesian system to COM
-call syva_cshift(natoms,coord,pc)
-
-!Find symmetry operations
-call sym_elements(natoms,nat,coord,symb,delta,ng,ni,nsg,ncr,nsr, np,symn,nsym,nout,nprm,nper,nseq,nccl,nscl)
-
-!Detemines the equivalence classes defined by the symmetry operations
-call symclass(natoms,nprm,nper,nseq,nccl,nscl,nat,symb,nout)
-
-!write(*,*) "Symmetry-equivalence classes of atoms: ",nseq
-!do i=1,nseq
-!   write(*,'(/5x,a,i3,a7,a2,a1)') '#',i,' (atom ',symb(nat(nscl(1,i))),')'
-!   write(*,'(5x,15i4)') (nscl(j,i),j=1,nccl(i))
-!end do
-
-!Assign SYVA variables to returned variables
-nclass=nseq
-classnatm(1:nclass)=nccl(1:nclass)
-do i=1,nclass
-    classidx(:nccl(i),i)=nscl(:nccl(i),i)
-end do
-
-!Determine point group and framework group
-call syva_point_group(ng,ni,nsg,ncr,nsr,np,pglabel,nout)
 end subroutine
 
 
